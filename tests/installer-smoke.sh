@@ -38,6 +38,24 @@ EOF
 configure_env
 [[ "$(env_get YAEMIPASTE_IMAGE_TAG "")" == "main" ]]
 
+# Fresh installs have no quota, the retired default migrates away, and an
+# operator's own quota survives an update.
+[[ "$(INSTALL_DIR="$temp_dir/fresh-install" env_get MAX_UPLOAD_DIR_SIZE "")" == "0" ]]
+INSTALL_DIR="$temp_dir/legacy-quota-install"
+mkdir -p "$INSTALL_DIR"
+cp "$ROOT/.env.example" "$INSTALL_DIR/.env.example"
+cat > "$INSTALL_DIR/.env" <<'EOF'
+PASTE_URL=http://example.test:8080
+MAX_UPLOAD_DIR_SIZE=10GiB
+JWT_SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+AUTH_ADMIN_BEARER=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+EOF
+configure_env
+[[ "$(env_get MAX_UPLOAD_DIR_SIZE "")" == "0" ]]
+sed -i 's/^MAX_UPLOAD_DIR_SIZE=.*/MAX_UPLOAD_DIR_SIZE=500GiB/' "$INSTALL_DIR/.env"
+configure_env
+[[ "$(env_get MAX_UPLOAD_DIR_SIZE "")" == "500GiB" ]]
+
 INSTALL_DIR="$temp_dir/claim-install"
 mkdir -p "$INSTALL_DIR"
 touch "$INSTALL_DIR/$COMPOSE_FILE"

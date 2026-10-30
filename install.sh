@@ -1042,6 +1042,12 @@ configure_env() {
     image_tag="$BRANCH"
   fi
   upsert_env YAEMIPASTE_IMAGE_TAG "$image_tag"
+  # Existing installs carry the retired 10GiB default, which overrides the
+  # unlimited Compose default. Preserve any quota an operator chose themselves.
+  if [[ "$(env_get MAX_UPLOAD_DIR_SIZE "")" == "10GiB" ]]; then
+    upsert_env MAX_UPLOAD_DIR_SIZE "0"
+    warn "Removed the former default 10GiB upload quota. Set MAX_UPLOAD_DIR_SIZE in ${ENV_FILE} to enforce one."
+  fi
   upsert_env AUTH_ADMIN_BASE_URL "$admin_base"
   upsert_env AUTH_BOOTSTRAP_PATH "$bootstrap_path"
   upsert_env AUTH_TOKEN_CREATE_PATH "$token_create_path"
@@ -1090,6 +1096,12 @@ clone_or_update_repo() {
   run git clone --branch "$BRANCH" --single-branch "$REPO_URL" "$INSTALL_DIR"
 }
 
+print_large_file_notes() {
+  log "Upload size is limited only by disk space and the admin file size limit."
+  log "External reverse proxies must not cap request bodies; remove any older Caddy 'request_body max_size' or Nginx 'client_max_body_size' setting."
+  log "Cloudflare-proxied hosts cap request bodies by plan (100 MB on Free), so large uploads need a DNS-only API host. See docs/deployment/cloudflare.md."
+}
+
 stack_install_or_update() {
   section "Yaemipaste Install"
   ensure_runtime_prereqs
@@ -1133,6 +1145,7 @@ stack_install_or_update() {
     init_admin_claim 0
   fi
   success "Yaemipaste install/update completed."
+  print_large_file_notes
 }
 
 stack_start() {
