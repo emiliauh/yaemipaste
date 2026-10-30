@@ -166,7 +166,7 @@ async function resolveFileRecord(token) {
 
   for (const entry of rootEntries) {
     if (!entry.isDirectory()) continue
-    if (['oneshot', 'oneshot_url', 'url'].includes(entry.name)) continue
+    if (['.rpmeta', '.rptmp', 'oneshot', 'oneshot_url', 'url'].includes(entry.name)) continue
     for (const name of await findMatchesInDirectory(join(UPLOAD_DIR, entry.name), cleanToken)) {
       matches.push({ fileName: name, canonicalFileName: stripGeneratedSuffix(name), ownerToken: entry.name })
     }

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
-import { request as httpRequest } from 'node:http'
+import { createHash } from 'node:crypto'
+import fs, { closeSync, mkdtempSync, openSync, readdirSync, readlinkSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { createServer, request as httpRequest } from 'node:http'
+import type { ClientRequest, IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { isInstallerSecret } from '../src/auth.service.js'
@@ -23,6 +26,10 @@ process.env.PASTE_API = 'https://upload.example/api'
 process.env.PASSKEYS_ENABLED = '0'
 
 const { createApp } = await import('../src/main.js')
+const { ApiController } = await import('../src/api.controller.js')
+const { AuthService } = await import('../src/auth.service.js')
+const { StorageService } = await import('../src/storage.service.js')
+const { saveRemoteBody } = await import('../src/temp-files.js')
 const { app, config } = await createApp()
 await app.listen(0, '127.0.0.1')
 const base = `http://127.0.0.1:${(app.getHttpServer().address() as any).port}`
@@ -81,6 +88,7 @@ after(async () => {
   server.closeIdleConnections?.()
   server.unref?.()
   await Promise.race([app.close(), new Promise(resolve => setTimeout(resolve, 250))])
+  rmSync(root, { recursive: true, force: true })
 })
 
 describe('NestJS API compatibility', { concurrency: false }, () => {
@@ -616,5 +624,569 @@ describe('NestJS API security boundaries', { concurrency: false }, () => {
   test('does not reflect an unapproved CORS origin', async () => {
     const response = await request('/auth/admin/public-settings', { headers: { Origin: 'https://evil.example' } })
     assert.equal(response.response.headers.get('access-control-allow-origin'), null)
+  })
+})
+
+describe('large file handling', { concurrency: false }, () => {
+  const uploads = join(root, 'uploads')
+  const tempDir = join(uploads, '.rptmp')
+  const tempFiles = () => readdirSync(tempDir)
+  const authHeader = () => ({ Authorization: `Bearer ${adminJwt}`, 'Content-Type': 'application/json' })
+  const openFiles = (needle: string) => readdirSync('/proc/self/fd').filter(fd => {
+    try { return readlinkSync(`/proc/self/fd/${fd}`).includes(needle) } catch { return false }
+  })
+  const originalLimits = { maxContentLength: config.value.maxContentLength, maxUploadDirSize: config.value.maxUploadDirSize }
+
+  async function waitFor(check: () => boolean, label: string) {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (check()) return
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.fail(`timed out waiting for ${label}`)
+  }
+
+  async function uploadParts(parts: Array<[string, string, string]>, headers: Record<string, string> = {}) {
+    const form = new FormData()
+    for (const [field, content, name] of parts) form.append(field, new Blob([content]), name)
+    return request('/', { method: 'POST', headers, body: form })
+  }
+
+  /** POST a multipart body of a known length without buffering it, returning the live request. */
+  function streamUpload(name: string, bytes: number, tail: Buffer, onResponse: (response: IncomingMessage) => void, headers: Record<string, string> = {}, stopAfter = Infinity): ClientRequest {
+    const boundary = `----yaemipaste-large-${name}`
+    const head = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\nContent-Type: application/octet-stream\r\n\r\n`)
+    const foot = Buffer.from(`\r\n--${boundary}--\r\n`)
+    const upload = httpRequest(base, {
+      method: 'POST',
+      headers: { Connection: 'close', 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': String(head.length + bytes + foot.length), ...headers },
+    }, onResponse)
+    upload.on('error', () => undefined)
+    // A write that loses the race with an early rejection fails before the client reads
+    // the response, so tests of early rejections must have stopped writing by then.
+    if (stopAfter === 0) {
+      upload.flushHeaders()
+      return upload
+    }
+    const zeros = Buffer.alloc(1024 * 1024)
+    let left = bytes - tail.length
+    let sent = 0
+    const pump = () => {
+      while (left > 0 && sent < stopAfter && !upload.destroyed) {
+        const chunk = zeros.subarray(0, Math.min(left, stopAfter - sent, zeros.length))
+        left -= chunk.length
+        sent += chunk.length
+        if (!upload.write(chunk)) return void upload.once('drain', pump)
+      }
+      if (left === 0 && !upload.destroyed) upload.end(Buffer.concat([tail, foot]))
+    }
+    upload.write(head)
+    pump()
+    return upload
+  }
+
+  async function responseOf(upload: (done: (response: IncomingMessage) => void) => ClientRequest) {
+    const incoming = await new Promise<IncomingMessage>((resolve, reject) => {
+      upload(resolve).once('close', () => reject(new Error('connection closed without a response')))
+    })
+    let body = ''
+    for await (const chunk of incoming) body += chunk
+    return { status: incoming.statusCode, body }
+  }
+
+  before(() => {
+    config.value.maxContentLength = undefined
+    config.value.maxUploadDirSize = undefined
+  })
+
+  after(() => Object.assign(config.value, originalLimits))
+
+  test('round-trips a file over 2 GiB and serves its tail by offset', async () => {
+    const size = 2 ** 31 + 1024 * 1024
+    const tail = Buffer.from('end-of-large-file')
+    const expected = createHash('sha256')
+    const block = Buffer.alloc(1024 * 1024)
+    for (let left = size - tail.length; left > 0; left -= block.length) expected.update(left >= block.length ? block : block.subarray(0, left))
+    expected.update(tail)
+    const uploaded = await responseOf(done => streamUpload('huge.bin', size, tail, done))
+    assert.equal(uploaded.status, 200, uploaded.body)
+    assert.deepEqual(tempFiles(), [])
+
+    const hash = createHash('sha256')
+    const { received, status } = await new Promise<{ received: number; status?: number }>((resolve, reject) => {
+      httpRequest(`${base}/huge.bin?download=1`, { headers: { Connection: 'close' } }, incoming => {
+        let total = 0
+        incoming.on('data', (chunk: Buffer) => { total += chunk.length; hash.update(chunk) })
+        incoming.on('end', () => resolve({ received: total, status: incoming.statusCode }))
+        incoming.on('error', reject)
+      }).on('error', reject).end()
+    })
+    assert.equal(status, 200)
+    assert.equal(received, size)
+    assert.equal(hash.digest('hex'), expected.digest('hex'))
+
+    const end = await request('/huge.bin?download=1', { headers: { Range: `bytes=${size - tail.length}-` } })
+    assert.equal(end.response.status, 206)
+    assert.equal(end.response.headers.get('content-range'), `bytes ${size - tail.length}-${size - 1}/${size}`)
+    assert.equal(end.text, tail.toString())
+    rmSync(join(uploads, 'huge.bin'))
+  })
+
+  test('honours Range on raw and download responses and ignores malformed ranges', async () => {
+    assert.equal((await uploadParts([['file', '0123456789', 'ranges.bin']])).response.status, 200)
+    for (const path of ['/ranges.bin?raw=1', '/ranges.bin?download=1']) {
+      const partial = await request(path, { headers: { Range: 'bytes=2-5' } })
+      assert.equal(partial.response.status, 206)
+      assert.equal(partial.response.headers.get('content-range'), 'bytes 2-5/10')
+      assert.equal(partial.response.headers.get('content-length'), '4')
+      assert.equal(partial.text, '2345')
+      const clamped = await request(path, { headers: { Range: 'bytes=8-999999999999999999999' } })
+      assert.equal(clamped.response.status, 206)
+      assert.equal(clamped.text, '89')
+      assert.equal((await request(path, { headers: { Range: 'bytes=-3' } })).text, '789')
+      assert.equal((await request(path, { headers: { Range: 'BYTES=9-' } })).text, '9')
+      for (const unsatisfiable of ['bytes=-0', 'bytes=10-', 'bytes=999-1000']) {
+        const rejected = await request(path, { headers: { Range: unsatisfiable } })
+        assert.equal(rejected.response.status, 416, unsatisfiable)
+        assert.equal(rejected.response.headers.get('content-range'), 'bytes */10')
+      }
+      for (const ignored of ['bytes=-', 'bytes=5-3', 'bytes=abc', 'bytes=0-1,3-4', 'items=0-1']) {
+        const full = await request(path, { headers: { Range: ignored } })
+        assert.equal(full.response.status, 200, ignored)
+        assert.equal(full.text, '0123456789')
+      }
+    }
+    const etag = (await request('/ranges.bin?raw=1')).response.headers.get('etag') ?? ''
+    assert.match(etag, /^"[0-9a-f]+-[0-9a-f]+"$/)
+    assert.equal((await request('/ranges.bin?raw=1', { headers: { Range: 'bytes=0-1', 'If-Range': etag } })).response.status, 206)
+    assert.equal((await request('/ranges.bin?raw=1', { headers: { Range: 'bytes=0-1', 'If-Range': '"stale"' } })).response.status, 200)
+  })
+
+  test('answers HEAD from metadata and never consumes one-shot entries', async () => {
+    assert.equal((await uploadParts([['oneshot', 'head body', 'head-shot.txt']], { Authorization: pasteToken })).response.status, 200)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const head = await request('/head-shot.txt?download=1', { method: 'HEAD', headers: { Authorization: pasteToken } })
+      assert.equal(head.response.status, 200)
+      assert.equal(head.response.headers.get('content-length'), '9')
+      assert.equal(head.response.headers.get('accept-ranges'), 'bytes')
+      assert.equal(head.text, '')
+    }
+    assert.equal((await request('/head-shot.txt?raw=1', { headers: { Authorization: pasteToken } })).text, 'head body')
+    assert.equal((await request('/head-shot.txt?raw=1', { headers: { Authorization: pasteToken } })).response.status, 404)
+
+    const form = new FormData(); form.append('oneshot_url', 'https://example.com/once')
+    assert.equal((await request('/', { method: 'POST', headers: { Authorization: pasteToken, Filename: 'head-link' }, body: form })).response.status, 200)
+    assert.equal((await request('/head-link', { method: 'HEAD', headers: { Authorization: pasteToken } })).response.status, 302)
+    assert.equal((await request('/head-link', { headers: { Authorization: pasteToken } })).response.status, 302)
+    assert.equal((await request('/head-link', { headers: { Authorization: pasteToken } })).response.status, 404)
+  })
+
+  test('consumes a one-shot file only once its last byte is delivered', async () => {
+    const size = 64 * 1024 * 1024
+    const auth = { Authorization: pasteToken }
+    const form = new FormData()
+    form.append('oneshot', new Blob([Buffer.alloc(size)]), 'partial-shot.bin')
+    assert.equal((await request('/', { method: 'POST', headers: auth, body: form })).response.status, 200)
+
+    const sniff = await request('/partial-shot.bin?raw=1', { headers: { ...auth, Range: 'bytes=0-15' } })
+    assert.equal(sniff.response.status, 206)
+    assert.equal(sniff.text.length, 16)
+
+    await new Promise<void>((resolve, reject) => {
+      const download = httpRequest(`${base}/partial-shot.bin?download=1`, { headers: { ...auth, Connection: 'close' } }, incoming => {
+        incoming.once('data', () => { download.destroy(); resolve() })
+      })
+      download.on('error', () => undefined)
+      download.on('close', () => resolve())
+      download.once('timeout', reject)
+      download.end()
+    })
+    await waitFor(() => openFiles('partial-shot.bin').length === 0, 'the read stream to close')
+    assert.equal((await request('/partial-shot.bin?raw=1', { headers: { ...auth, Range: 'bytes=0-0' } })).response.status, 206)
+
+    const complete = await request('/partial-shot.bin?download=1', { headers: auth })
+    assert.equal(complete.response.status, 200)
+    assert.equal(complete.text.length, size)
+    await waitFor(() => !readdirSync(join(uploads, Buffer.from(pasteToken).toString('base64url'), 'oneshot')).includes('partial-shot.bin'), 'the one-shot to be consumed')
+    assert.equal((await request('/partial-shot.bin?raw=1', { headers: auth })).response.status, 404)
+  })
+
+  test('restores a one-shot file when its last chunk is never delivered', async () => {
+    const auth = { Authorization: pasteToken }
+    const storage = app.get(StorageService)
+    assert.equal((await uploadParts([['oneshot', 'never arrives', 'lost-shot.txt']], auth)).response.status, 200)
+    const consume = storage.renameForOneshot
+    storage.renameForOneshot = located => {
+      consume.call(storage, located)
+      app.getHttpServer().closeAllConnections()
+    }
+    try {
+      await assert.rejects(request('/lost-shot.txt?raw=1', { headers: auth }))
+    } finally { storage.renameForOneshot = consume }
+    await waitFor(() => readdirSync(join(uploads, Buffer.from(pasteToken).toString('base64url'), 'oneshot')).includes('lost-shot.txt'), 'the one-shot to be restored')
+    assert.equal((await request('/lost-shot.txt?raw=1', { headers: auth })).text, 'never arrives')
+    assert.equal((await request('/lost-shot.txt?raw=1', { headers: auth })).response.status, 404)
+  })
+
+  test('removes temp files after success, rejection, and multi-file failures', async () => {
+    assert.equal((await uploadParts([['file', 'kept', 'temp-ok.txt']])).response.status, 200)
+    assert.deepEqual(tempFiles(), [])
+    assert.equal((await uploadParts([['file', '', 'temp-empty.txt']])).response.status, 400)
+    assert.deepEqual(tempFiles(), [])
+    const failed = await uploadParts([['file', 'first', 'temp-first.txt'], ['file', 'clash', 'temp-ok.txt'], ['file', 'third', 'temp-third.txt'], ['file', 'fourth', 'temp-fourth.txt']])
+    assert.equal(failed.response.status, 409)
+    assert.deepEqual(tempFiles(), [])
+    assert.equal((await uploadParts(Array.from({ length: 5 }, (_, index) => ['file', 'x', `temp-many-${index}.txt`] as [string, string, string]))).response.status, 400)
+    assert.deepEqual(tempFiles(), [])
+    const blacklist = config.value.mimeBlacklist
+    config.value.mimeBlacklist = ['image/png']
+    try {
+      assert.equal((await uploadParts([['file', 'x', 'temp-blocked.png']])).response.status, 415)
+      assert.deepEqual(tempFiles(), [])
+    } finally { config.value.mimeBlacklist = blacklist }
+  })
+
+  test('removes the temp file and its descriptor when a client aborts mid-upload', async () => {
+    const upload = streamUpload('aborted.bin', 256 * 1024 * 1024, Buffer.from('x'), () => assert.fail('aborted upload got a response'), {}, 8 * 1024 * 1024)
+    await waitFor(() => tempFiles().length === 1 && openFiles('.rptmp').length === 1, 'the temp file to appear')
+    upload.destroy()
+    await waitFor(() => tempFiles().length === 0 && openFiles('.rptmp').length === 0, 'the temp file to be removed')
+    assert.equal((await request('/aborted.bin?raw=1')).response.status, 404)
+  })
+
+  test('rejects an unauthenticated upload before writing anything', async () => {
+    assert.equal((await request('/auth/admin/settings', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ upload_access_mode: 'private' }) })).response.status, 200)
+    try {
+      let spooled = false
+      const watcher = setInterval(() => { spooled ||= tempFiles().length > 0 }, 1)
+      const rejected = await responseOf(done => streamUpload('anonymous.bin', 1024 * 1024 * 1024, Buffer.from('x'), done, {}, 0))
+      clearInterval(watcher)
+      assert.equal(rejected.status, 401)
+      assert.equal(spooled, false)
+      assert.deepEqual(tempFiles(), [])
+      assert.equal(readdirSync(uploads).includes('anonymous.bin'), false)
+      const accepted = await uploadParts([['file', 'token upload', 'with-token.txt']], { Authorization: pasteToken })
+      assert.equal(accepted.response.status, 200)
+    } finally {
+      await request('/auth/admin/settings', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ upload_access_mode: 'public' }) })
+    }
+  })
+
+  test('answers an over-limit upload at once, with CORS headers and one response', async () => {
+    await request('/auth/admin/settings', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ file_size_limit_bytes: 1024, file_size_limit_unlimited: false }) })
+    const finished: number[] = []
+    const countFinish = (_incoming: IncomingMessage, outgoing: import('node:http').ServerResponse) => { if (outgoing.req.method === 'POST') outgoing.once('finish', () => finished.push(outgoing.statusCode)) }
+    app.getHttpServer().prependListener('request', countFinish)
+    try {
+      // The client stops after 2 KiB of a declared 16 MiB, so a server that drained the body would never answer.
+      let upload!: ClientRequest
+      const incoming = await new Promise<IncomingMessage>((resolve, reject) => {
+        upload = streamUpload('over-limit.bin', 16 * 1024 * 1024, Buffer.from('x'), resolve, { Connection: 'keep-alive', Origin: 'https://allowed.example' }, 2048)
+        upload.once('close', () => reject(new Error('connection closed without a response')))
+      })
+      assert.equal(incoming.statusCode, 413)
+      assert.equal(incoming.headers.connection, 'close')
+      assert.equal(incoming.headers['access-control-allow-origin'], 'https://allowed.example')
+      let body = ''
+      for await (const chunk of incoming) body += chunk
+      assert.equal(JSON.parse(body).detail, 'file exceeds the configured file size limit')
+      await waitFor(() => upload.destroyed && tempFiles().length === 0 && openFiles('.rptmp').length === 0, 'the connection and temp file to go')
+      await new Promise(resolve => setTimeout(resolve, 50))
+      assert.deepEqual(finished, [413])
+    } finally {
+      app.getHttpServer().off('request', countFinish)
+      await request('/auth/admin/settings', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ file_size_limit_bytes: 0, file_size_limit_unlimited: true }) })
+    }
+  })
+
+  test('rejects by Content-Length before reading a body that cannot fit', async () => {
+    await request('/auth/admin/settings', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ file_size_limit_bytes: 1024 * 1024, file_size_limit_unlimited: false }) })
+    try {
+      const declared = String(7 * 1024 * 1024 * 1024)
+      const rejected = await responseOf(done => streamUpload('huge-declared.bin', 1024 * 1024, Buffer.from('x'), done, { 'Content-Length': declared }, 0))
+      assert.equal(rejected.status, 413, rejected.body)
+      assert.deepEqual(tempFiles(), [])
+      // Two files of one MiB declare more than the limit but each is allowed.
+      const allowed = await uploadParts([['file', 'x'.repeat(1024 * 1024), 'within-a.txt'], ['file', 'y'.repeat(1024 * 1024), 'within-b.txt']])
+      assert.equal(allowed.response.status, 200, allowed.text)
+    } finally {
+      await request('/auth/admin/settings', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ file_size_limit_bytes: 0, file_size_limit_unlimited: true }) })
+    }
+  })
+
+  test('rejects early against the remaining quota and keeps the exact check in store', async () => {
+    const used = (await request('/auth/admin/dashboard', { headers: authHeader() })).json.total_disk_usage_bytes as number
+    config.value.maxUploadDirSize = used + 1024 * 1024
+    try {
+      const rejected = await responseOf(done => streamUpload('over-quota.bin', 1024 * 1024, Buffer.from('x'), done, { 'Content-Length': String(1024 * 1024 * 1024) }, 0))
+      assert.equal(rejected.status, 507, rejected.body)
+      assert.deepEqual(tempFiles(), [])
+      assert.equal((await uploadParts([['file', 'x'.repeat(2 * 1024 * 1024), 'quota-store.txt']])).response.status, 507)
+      assert.deepEqual(tempFiles(), [])
+    } finally { config.value.maxUploadDirSize = undefined }
+  })
+
+  test('maps a full disk while spooling to 507 without waiting for the body', async () => {
+    const original = fs.createWriteStream
+    fs.createWriteStream = ((path: string, options: any) => original(String(path).startsWith(tempDir) ? '/dev/full' : path, { ...options, flags: 'w' })) as typeof fs.createWriteStream
+    syncBuiltinESMExports()
+    try {
+      const rejected = await responseOf(done => streamUpload('disk-full.bin', 512 * 1024 * 1024, Buffer.from('x'), done, {}, 2048))
+      assert.equal(rejected.status, 507, rejected.body)
+      assert.equal(JSON.parse(rejected.body).detail, 'insufficient storage')
+    } finally {
+      fs.createWriteStream = original
+      syncBuiltinESMExports()
+    }
+  })
+
+  test('counts multipart variants that Multer accepts against the per-client limit', async () => {
+    const clientHeaders = { 'X-Forwarded-For': '198.51.100.26' }
+    const boundary = 'loose'
+    const held = Array.from({ length: 4 }, () => {
+      const upload = httpRequest(base, { method: 'POST', headers: { ...clientHeaders, Connection: 'close', 'Content-Type': `multipart/form-data ; boundary=${boundary}` } })
+      upload.on('error', () => undefined)
+      upload.write(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="held.txt"\r\n\r\nheld`)
+      return upload
+    })
+    try {
+      await waitFor(() => tempFiles().length === 4, 'the held uploads to start')
+      const form = new FormData(); form.append('file', new Blob(['probe']), 'loose-probe.txt')
+      assert.equal((await request('/', { method: 'POST', headers: clientHeaders, body: form })).response.status, 429)
+    } finally { held.forEach(upload => upload.destroy()) }
+    await waitFor(() => tempFiles().length === 0, 'the held uploads to clear')
+  })
+
+  test('closes the connection on a 429 and leaves it readable cross-origin', async () => {
+    const clientHeaders = { 'X-Forwarded-For': '198.51.100.28' }
+    const held = Array.from({ length: 4 }, (_, index) => streamUpload(`busy-${index}.bin`, 64 * 1024 * 1024, Buffer.from('x'), () => undefined, clientHeaders, 2048))
+    try {
+      await waitFor(() => tempFiles().length === 4, 'the held uploads to start')
+      // The body is declared but never sent, so a server waiting for it would not answer.
+      let probe!: ClientRequest
+      const incoming = await new Promise<IncomingMessage>((resolve, reject) => {
+        probe = streamUpload('busy-probe.bin', 1024 * 1024 * 1024, Buffer.from('x'), resolve, { ...clientHeaders, Connection: 'keep-alive', Origin: 'https://allowed.example' }, 0)
+        probe.once('close', () => reject(new Error('connection closed without a response')))
+      })
+      assert.equal(incoming.statusCode, 429)
+      assert.equal(incoming.headers.connection, 'close')
+      assert.equal(incoming.headers['access-control-allow-origin'], 'https://allowed.example')
+      let body = ''
+      for await (const chunk of incoming) body += chunk
+      assert.deepEqual(JSON.parse(body), { code: 'rate_limited', detail: 'too many concurrent uploads' })
+      await waitFor(() => probe.destroyed, 'the rejected connection to close')
+    } finally { held.forEach(upload => upload.destroy()) }
+    await waitFor(() => tempFiles().length === 0, 'the held uploads to clear')
+  })
+
+  test('drops an idle upload, freeing its temp file and per-client slot', async () => {
+    const server = app.getHttpServer()
+    const clientHeaders = { 'X-Forwarded-For': '198.51.100.27' }
+    server.timeout = 300
+    try {
+      const stalled = Array.from({ length: 4 }, (_, index) => streamUpload(`stalled-${index}.bin`, 64 * 1024 * 1024, Buffer.from('x'), () => assert.fail('stalled upload got a response'), clientHeaders, 2 * 1024 * 1024))
+      await waitFor(() => tempFiles().length === 4, 'the stalled uploads to spool')
+      await waitFor(() => tempFiles().length === 0 && openFiles('.rptmp').length === 0, 'the idle timeout to clear them')
+      assert.equal(stalled.every(upload => upload.destroyed || upload.socket?.destroyed !== false), true)
+      assert.equal((await uploadParts([['file', 'slot released', 'after-stall.txt']], clientHeaders)).response.status, 200)
+    } finally { server.timeout = 0 }
+  })
+
+  test('keeps an active upload past the idle timeout and a silent handler alive', async () => {
+    const server = app.getHttpServer()
+    const storage = app.get(StorageService)
+    const store = storage.store
+    server.timeout = 300
+    try {
+      // Each gap is well under the timeout; the whole upload is well over it.
+      const trickled = await new Promise<number | undefined>((resolve, reject) => {
+        const boundary = 'trickle'
+        const upload = httpRequest(base, { method: 'POST', headers: { Connection: 'close', 'Content-Type': `multipart/form-data; boundary=${boundary}` } }, incoming => { incoming.resume(); resolve(incoming.statusCode) })
+        upload.on('error', reject)
+        upload.write(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="trickled.txt"\r\n\r\n`)
+        let sent = 0
+        const timer = setInterval(() => {
+          if (++sent < 10) return void upload.write('x')
+          clearInterval(timer)
+          upload.end(`\r\n--${boundary}--\r\n`)
+        }, 100)
+      })
+      assert.equal(trickled, 200)
+
+      storage.store = async function (this: unknown, ...args: Parameters<typeof store>) {
+        await new Promise(resolve => setTimeout(resolve, 800))
+        return store.apply(storage, args)
+      } as typeof store
+      assert.equal((await uploadParts([['file', 'slow handler', 'silent-handler.txt']])).response.status, 200)
+    } finally {
+      storage.store = store
+      server.timeout = 0
+    }
+  })
+
+  test('counts neither temp files nor the upload itself twice against the quota', async () => {
+    const used = (await request('/auth/admin/dashboard', { headers: authHeader() })).json.total_disk_usage_bytes as number
+    writeFileSync(join(tempDir, 'in-flight'), Buffer.alloc(1024 * 1024))
+    config.value.maxUploadDirSize = used + 512 * 1024
+    try {
+      assert.equal((await uploadParts([['file', 'fits', 'quota-fits.txt']])).response.status, 200)
+    } finally {
+      config.value.maxUploadDirSize = undefined
+      rmSync(join(tempDir, 'in-flight'))
+    }
+  })
+
+  test('keeps the temp directory out of every listing and admin path', async () => {
+    writeFileSync(join(tempDir, 'hidden.txt'), 'secret')
+    try {
+      assert.equal((await request('/hidden.txt?raw=1')).response.status, 404)
+      assert.equal((await request('/resolve/hidden')).response.status, 404)
+      const rows = await request('/auth/admin/uploads', { headers: authHeader() })
+      assert.equal(rows.json.some((row: any) => row.path.includes('.rptmp')), false)
+      assert.equal((await request('/auth/admin/uploads/content?path=.rptmp/hidden.txt', { headers: authHeader() })).response.status, 400)
+      assert.equal((await request('/auth/admin/uploads?path=.rptmp/hidden.txt', { method: 'DELETE', headers: authHeader() })).response.status, 400)
+    } finally { rmSync(join(tempDir, 'hidden.txt')) }
+  })
+
+  test('refuses dot paths on the admin content route', async () => {
+    const form = new FormData()
+    form.append('meta', JSON.stringify({ uploader: 'dot-owner' }))
+    form.append('file', new Blob(['sidecar']), 'dot-source.txt')
+    assert.equal((await request('/', { method: 'POST', body: form })).response.status, 200)
+    assert.equal(readdirSync(join(uploads, '.rpmeta')).includes('dot-source.txt.json'), true)
+    assert.equal((await request('/pins', { method: 'PUT', headers: { Authorization: pasteToken, 'Content-Type': 'application/json' }, body: JSON.stringify({ pins: ['x'] }) })).response.status, 200)
+    const tokenDirectory = Buffer.from(pasteToken).toString('base64url')
+    for (const path of ['.rpmeta/dot-source.txt.json', `${tokenDirectory}/.pins.json`, `${tokenDirectory}/.rpmeta/none.json`]) {
+      assert.equal((await request(`/auth/admin/uploads/content?path=${encodeURIComponent(path)}`, { headers: authHeader() })).response.status, 404, path)
+    }
+    assert.equal((await request('/auth/admin/uploads/content?path=dot-source.txt', { headers: authHeader() })).response.status, 200)
+    assert.equal((await request('/auth/admin/uploads/content?path=../users.db', { headers: authHeader() })).response.status, 400)
+  })
+
+  test('clears temp leftovers at startup', () => {
+    writeFileSync(join(tempDir, 'leftover'), 'stale')
+    new StorageService(config, app.get(AuthService)).onModuleDestroy()
+    assert.deepEqual(tempFiles(), [])
+  })
+
+  test('serves non-Latin-1 names with an ASCII fallback and RFC 5987 form', async () => {
+    const form = new FormData()
+    form.append('meta', JSON.stringify({ keepFileName: true, originalName: '報告書 "final" 100%.txt' }))
+    form.append('file', new Blob(['unicode name']), 'unicode-name.txt')
+    assert.equal((await request('/', { method: 'POST', body: form })).response.status, 200)
+    for (const [path, type] of [['/unicode-name.txt?download=1', 'attachment'], ['/unicode-name.txt?raw=1', 'inline']]) {
+      const served = await request(path)
+      assert.equal(served.response.status, 200)
+      assert.equal(served.text, 'unicode name')
+      const header = served.response.headers.get('content-disposition') ?? ''
+      assert.equal(header, `${type}; filename="___ final 100_.txt"; filename*=UTF-8''%E5%A0%B1%E5%91%8A%E6%9B%B8%20final%20100%25.txt`)
+      assert.match(header, /^[\x20-\x7e]+$/)
+    }
+  })
+
+  test('skips unequal sizes and hashes large stored files without reading them whole', async () => {
+    const storage = app.get(StorageService)
+    const metadata = { keep_file_name: false, original_name: '', uploader: '', source: '' }
+    const sparse = join(uploads, 'sparse-stored.bin')
+    closeSync(openSync(sparse, 'w'))
+    truncateSync(sparse, 2 ** 31)
+    const incoming = join(tempDir, 'sparse-incoming')
+    closeSync(openSync(incoming, 'w'))
+    truncateSync(incoming, 2 ** 31)
+    config.value.duplicateFiles = false
+    try {
+      const small = await storage.store('remote', Buffer.from('not a duplicate'), 'dedupe-small.txt', undefined, undefined, metadata)
+      assert.equal(small.fileName, 'dedupe-small.txt')
+      const duplicate = await storage.store('remote', { path: incoming }, 'sparse-copy.bin', undefined, undefined, metadata)
+      assert.equal(duplicate.fileName, 'sparse-stored.bin')
+      assert.equal(duplicate.size, 2 ** 31)
+    } finally {
+      config.value.duplicateFiles = true
+      rmSync(sparse)
+      rmSync(incoming)
+    }
+  })
+
+  test('caps link values before they can be read into memory', async () => {
+    const oversized = 'https://example.com/'.padEnd(64 * 1024 + 1, 'x')
+    for (const field of ['url', 'oneshot_url', 'remote']) {
+      const form = new FormData()
+      form.append(field, new Blob([oversized]), 'link')
+      const rejected = await request('/', { method: 'POST', headers: { Authorization: pasteToken, Filename: `big-${field}` }, body: form })
+      assert.equal(rejected.response.status, 413, field)
+      assert.deepEqual(tempFiles(), [])
+    }
+    const form = new FormData(); form.append('url', 'https://example.com/normal-link')
+    assert.equal((await request('/', { method: 'POST', headers: { Authorization: pasteToken, Filename: 'normal-link' }, body: form })).response.status, 200)
+    assert.equal((await request('/normal-link', { headers: { Authorization: pasteToken } })).response.headers.get('location'), 'https://example.com/normal-link')
+  })
+
+  test('streams remote bodies to disk and stops at the limit', async () => {
+    const remote = createServer((incoming, outgoing) => {
+      if (incoming.url === '/declared') return outgoing.writeHead(200, { 'Content-Length': '2048' }).end(Buffer.alloc(2048))
+      if (incoming.url === '/cut') { outgoing.writeHead(200, { 'Content-Length': '2048' }); return outgoing.write(Buffer.alloc(16), () => outgoing.destroy()) }
+      outgoing.writeHead(200)
+      outgoing.write(Buffer.alloc(1024))
+      outgoing.end(Buffer.alloc(1024))
+    })
+    await new Promise<void>(resolve => remote.listen(0, '127.0.0.1', () => resolve()))
+    const fetchTo = (path: string) => new Promise<IncomingMessage>((resolve, reject) => httpRequest(`http://127.0.0.1:${(remote.address() as any).port}${path}`, resolve).on('error', reject).end())
+    const target = join(tempDir, 'remote-body')
+    try {
+      await assert.rejects(saveRemoteBody(await fetchTo('/declared'), target, 1024), { status: 413 })
+      await assert.rejects(saveRemoteBody(await fetchTo('/chunked'), target, 1024), { status: 413 })
+      await assert.rejects(saveRemoteBody(await fetchTo('/cut'), `${target}-cut`, Infinity))
+      await saveRemoteBody(await fetchTo('/chunked'), `${target}-ok`, Infinity)
+      assert.equal(readdirSync(tempDir).includes('remote-body-ok'), true)
+    } finally {
+      remote.close()
+      for (const name of readdirSync(tempDir)) rmSync(join(tempDir, name))
+    }
+  })
+
+  test('hashes for file.uploaded only when subscribed and survives hash failures', async () => {
+    const auth = app.get(AuthService)
+    const dispatched: Array<Record<string, unknown>> = []
+    const hashes = () => dispatched.map(payload => payload.sha256)
+    const dispatch = auth.dispatchWebhook
+    auth.dispatchWebhook = (_event, payload) => { dispatched.push(payload) }
+    try {
+      assert.equal((await uploadParts([['file', 'no hook', 'hook-none.txt']])).response.status, 200)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      assert.deepEqual(hashes(), [])
+      const hook = await request('/auth/admin/webhooks', { method: 'POST', headers: authHeader(), body: JSON.stringify({ url: 'https://example.com/hook', events: ['file.uploaded'] }) })
+      assert.equal(hook.response.status, 200)
+      assert.equal((await uploadParts([['file', 'hooked', 'hook-some.txt']])).response.status, 200)
+      await waitFor(() => dispatched.length === 1, 'the webhook dispatch')
+      assert.deepEqual(hashes(), [createHash('sha256').update('hooked').digest('hex')])
+      ;(app.get(ApiController) as any).notifyUploaded({ fileName: 'gone.txt', path: join(uploads, 'gone.txt'), size: 1 }, { uploader: '', source: '' }, 'Anonymous')
+      await waitFor(() => dispatched.length === 2, 'the failed hash dispatch')
+      assert.equal(hashes()[1], null)
+      await request(`/auth/admin/webhooks/${hook.json.id}`, { method: 'DELETE', headers: authHeader() })
+    } finally { auth.dispatchWebhook = dispatch }
+  })
+
+  test('streams admin content with Range support', async () => {
+    assert.equal((await uploadParts([['file', 'admin range body', 'admin-range.txt']])).response.status, 200)
+    const path = '/auth/admin/uploads/content?path=admin-range.txt'
+    const partial = await request(path, { headers: { ...authHeader(), Range: 'bytes=6-10' } })
+    assert.equal(partial.response.status, 206)
+    assert.equal(partial.text, 'range')
+    const full = await request(path, { headers: authHeader() })
+    assert.equal(full.response.status, 200)
+    assert.equal(full.text, 'admin range body')
+    assert.match(full.response.headers.get('content-type') ?? '', /^text\/plain/)
+    const head = await request(path, { method: 'HEAD', headers: authHeader() })
+    assert.equal(head.response.headers.get('content-length'), '16')
+    assert.equal((await request(path, { headers: { ...authHeader(), Range: 'bytes=99-' } })).response.status, 416)
+  })
+
+  test('allows Range and exposes range headers to the split UI origin', async () => {
+    const preflight = await request('/hello.txt', { method: 'OPTIONS', headers: { Origin: 'https://allowed.example', 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'range' } })
+    assert.equal(preflight.response.headers.get('access-control-allow-origin'), 'https://allowed.example')
+    assert.match(preflight.response.headers.get('access-control-allow-headers') ?? '', /\bRange\b/)
+    const served = await request('/hello.txt?raw=1', { headers: { Origin: 'https://allowed.example', Range: 'bytes=0-1' } })
+    assert.equal(served.response.status, 206)
+    const exposed = served.response.headers.get('access-control-expose-headers') ?? ''
+    for (const header of ['Content-Range', 'Accept-Ranges', 'Content-Length', 'Content-Disposition']) assert.match(exposed, new RegExp(header))
   })
 })

@@ -27,6 +27,15 @@ backend requests to the native NestJS service in `backend/nestjs`.
 Persist both `DB_PATH` and `SERVER__UPLOAD_PATH`. The first stores SQLite auth
 and administrator data. The second stores uploaded bytes and metadata.
 
+In-flight uploads are written to `.rptmp` inside `SERVER__UPLOAD_PATH`, so the
+same volume needs free space for them, and finished uploads are renamed into
+place. The API empties `.rptmp` at startup, so do not run two API instances
+against one upload directory.
+
+Transfers have no total time limit, but the API drops a connection after 10
+minutes without traffic. That frees the temp file of a stalled upload. A paused
+download is cut the same way and resumes with a Range request.
+
 ## Split host
 
 Use `https://paste.example.com` for the UI and `https://api.example.com` for

@@ -14,9 +14,11 @@ configuration as the public HTTPS origin. Check `/`, `/history`, `/api/`, and
 `/auth/admin/public-settings` through the tunnel and the public hostname.
 Keep `/api/meta/*` uncacheable so old metadata does not remain at the edge.
 
-Cloudflare upload limits depend on the plan. Use a DNS-only API hostname or a
-plan that supports the required upload size. Restrict origin ports with a
-firewall. Keep the origin certificate valid. Register Turnstile keys for the
+Cloudflare caps proxied request bodies by plan (100 MB on Free and Pro, 200 MB
+on Business, 500 MB on Enterprise by default), and rejects anything larger with
+`413` before it reaches the origin. Uploads must use a non-proxied API host: set
+the API record to DNS-only and use it for `PASTE_PUBLIC_API` and `VITE_PASTE_API`.
+Restrict origin ports with a firewall. Keep the origin certificate valid. Register Turnstile keys for the
 public UI hostname.
 
 See `docs/deployment/caddy.md` for origin and edge checks.

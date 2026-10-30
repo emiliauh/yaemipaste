@@ -472,6 +472,10 @@ export class AuthService {
     return { detail: 'Logged out of all devices' }
   }
 
+  hasWebhookFor(event: string): boolean {
+    return this.db.query<{ events: string }>('SELECT events FROM webhooks WHERE enabled=1').some(hook => hook.events.split(',').map(value => value.trim()).includes(event))
+  }
+
   dispatchWebhook(event: string, payload: Record<string, unknown>) {
     void (async () => {
       const hooks = this.db.query<{ id: number; url: string; events: string }>('SELECT id,url,events FROM webhooks WHERE enabled=1')

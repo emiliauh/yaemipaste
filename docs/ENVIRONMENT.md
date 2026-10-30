@@ -81,7 +81,7 @@ metadata under `SERVER__UPLOAD_PATH`.
 | `CSP_TURNSTILE_SRC` | Turnstile CSP origin when enabled | empty |
 | `API_UPSTREAM` | UI container API/raw upstream | `http://paste-api:8000` |
 | `MAX_CONCURRENT_UPLOADS_PER_CLIENT` | Maximum in-flight multipart uploads per trusted client IP | `4` |
-| `MAX_UPLOAD_DIR_SIZE` | Total upload-directory quota; use `0` only with an external quota | `10GiB` |
+| `MAX_UPLOAD_DIR_SIZE` | Total upload-directory quota in bytes or with a unit such as `500GiB`; `0` disables it. Overrides `max_upload_dir_size` in `config.toml`, which also ships as `0` | `0` in Docker Compose, otherwise `10GiB` |
 | `RESOLVER_ENABLED` | Enable the optional migration-only compatibility resolver | `0` |
 | `RESOLVER_PORT` | Migration resolver loopback port | `3101` |
 | `RESOLVER_PUBLIC_ORIGIN` | Public origin used by migration resolver redirects | `http://localhost:8080` |

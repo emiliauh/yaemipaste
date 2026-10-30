@@ -10,6 +10,7 @@ import { ConfigService } from './config.service.js'
 import { apiError } from './errors.js'
 import { StorageService } from './storage.service.js'
 import { assertPublicHttpUrl } from './safe-http.js'
+import { streamFile } from './serve-file.js'
 
 const CONFIRM_DELETE_USER = 'DELETE USER'
 const CONFIRM_PURGE_UPLOADS = 'PURGE UPLOADS'
@@ -225,7 +226,7 @@ export class AdminController {
 
   private deleteRelative(path: string) { const file = this.storage.resolveAdminPath(path); if (!existsSync(file) || !statSync(file).isFile()) return 0; const size = statSync(file).size; unlinkSync(file); return size }
 
-  @Get('uploads/content') uploadContent(@Req() request: Request, @Res() response: Response, @Query('path') path?: string) { this.actor(request); if (!path) throw apiError(400, 'path is required'); const file = this.storage.resolveAdminPath(path); if (!existsSync(file) || !statSync(file).isFile()) throw apiError(404, 'File not found'); return response.sendFile(file) }
+  @Get('uploads/content') uploadContent(@Req() request: Request, @Res() response: Response, @Query('path') path?: string) { this.actor(request); if (!path) throw apiError(400, 'path is required'); const file = this.storage.resolveAdminPath(path, false); if (!existsSync(file) || !statSync(file).isFile()) throw apiError(404, 'File not found'); response.set({ 'Content-Type': this.storage.contentType(basename(file)), 'X-Content-Type-Options': 'nosniff' }); return streamFile(request, response, file) }
   @Delete('uploads') deleteUpload(@Req() request: Request, @Query('path') path?: string) { const actor = this.actor(request); if (!path) throw apiError(400, 'path is required'); const bytes = this.deleteRelative(path); if (!bytes) throw apiError(404, 'File not found'); this.auth.audit(actor.username, 'admin.upload.delete', path, 'success'); return { detail: 'Upload deleted', bytes_removed: bytes } }
 
   @Post('uploads/bulk-delete')

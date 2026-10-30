@@ -1,18 +1,17 @@
-import { Body, Controller, Delete, Get, Headers, HttpCode, Param, Post, Put, Query, Req, Res, UploadedFiles, UseInterceptors } from '@nestjs/common'
+import { Body, CanActivate, Controller, Delete, ExecutionContext, Get, Headers, HttpCode, HttpException, Injectable, Param, Post, Put, Query, Req, Res, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common'
 import { AnyFilesInterceptor } from '@nestjs/platform-express'
 import type { Request, Response } from 'express'
-import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream, readFileSync } from 'node:fs'
-import { readFile, unlink } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { basename } from 'node:path'
-import { tmpdir } from 'node:os'
-import { diskStorage } from 'multer'
 import { AuthService } from './auth.service.js'
 import { ConfigService } from './config.service.js'
 import { apiError } from './errors.js'
 import { requestPinnedHttp } from './safe-http.js'
-import { StorageService, type UploadMetadata } from './storage.service.js'
+import { contentDisposition, streamFile } from './serve-file.js'
+import { StorageService, maxLinkBytes, type StoredFile, type UploadMetadata } from './storage.service.js'
+import { diskFull, maxUploadFiles, removeTempFile, saveRemoteBody, sha256File, tempFilePath, uploadOverheadBytes, uploadSizeLimit } from './temp-files.js'
 
 function flag(value: unknown) { return ['1', 'true', 'yes'].includes(String(value ?? '').trim().toLowerCase()) }
 function jsonBody(value: unknown): Record<string, any> {
@@ -35,22 +34,16 @@ function accentThemeColor(value: unknown): string {
   return '#' + v.toLowerCase()
 }
 
-async function readRemoteBody(response: IncomingMessage, maximumBytes?: number): Promise<Buffer> {
-  const chunks: Buffer[] = []
-  let total = 0
-  for await (const value of response) {
-    const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value)
-    total += chunk.length
-    if (maximumBytes != null && total > maximumBytes) {
-      response.destroy()
-      throw apiError(413, 'payload too large')
-    }
-    chunks.push(chunk)
-  }
-  return Buffer.concat(chunks, total)
+type UploadPart = { fieldname: string; buffer?: Buffer; path?: string; originalname: string }
+
+async function remoteTarget(part: UploadPart): Promise<URL> {
+  const size = part.path ? (await stat(part.path)).size : part.buffer?.length ?? 0
+  if (size > maxLinkBytes) throw apiError(413, 'url is too long')
+  const value = part.path ? await readFile(part.path) : part.buffer ?? Buffer.alloc(0)
+  try { return new URL(value.toString('utf8').trim()) } catch { throw apiError(400, 'invalid URL') }
 }
 
-async function fetchRemoteFile(start: URL, timeoutMs: number, maximumBytes?: number): Promise<{ data: Buffer; name: string }> {
+async function fetchRemoteFile(start: URL, path: string, timeoutMs: number, maximumBytes: number): Promise<string> {
   let current = start
   for (let attempt = 0; attempt < 5; attempt++) {
     let response: IncomingMessage
@@ -75,9 +68,38 @@ async function fetchRemoteFile(start: URL, timeoutMs: number, maximumBytes?: num
       response.resume()
       throw apiError(502, 'remote upload failed')
     }
-    return { data: await readRemoteBody(response, maximumBytes), name: basename(current.pathname) || 'file' }
+    await saveRemoteBody(response, path, maximumBytes).catch(error => {
+      if (error instanceof HttpException) throw error
+      throw error?.code === 'ENOSPC' ? diskFull() : apiError(502, 'remote upload failed')
+    })
+    return basename(current.pathname) || 'file'
   }
   throw apiError(502, 'too many remote upload redirects')
+}
+
+/** Runs before Multer so a rejected client never gets a byte onto disk. Length checks only reject what can't possibly fit; store() has the exact ones. */
+@Injectable()
+class UploadAccessGuard implements CanActivate {
+  constructor(private readonly auth: AuthService, private readonly storage: StorageService) {}
+
+  canActivate(context: ExecutionContext) {
+    const http = context.switchToHttp()
+    const request = http.getRequest<Request & { [uploadSizeLimit]?: number }>()
+    try {
+      this.auth.requireUploadAccess(request)
+      const limit = this.auth.fileSizeLimit()
+      const length = Number(request.headers['content-length'])
+      if (limit != null && length > limit * maxUploadFiles + uploadOverheadBytes) throw apiError(413, 'file exceeds the configured file size limit')
+      const remaining = this.storage.remainingQuota()
+      if (remaining != null && length > remaining + uploadOverheadBytes) throw apiError(507, 'upload directory size limit exceeded')
+      request[uploadSizeLimit] = limit
+      return true
+    } catch (error) {
+      // The body stays unread, so don't let it hold the connection open.
+      http.getResponse<Response>().set('Connection', 'close')
+      throw error
+    }
+  }
 }
 
 @Controller()
@@ -235,7 +257,7 @@ export class ApiController {
     const forceDownload = flag(download)
     if ((located.kind === 'url' || located.kind === 'oneshot_url')) {
       const destination = this.storage.read(located).toString('utf8')
-      if (located.kind === 'oneshot_url') this.storage.renameForOneshot(located)
+      if (located.kind === 'oneshot_url' && request.method !== 'HEAD') this.storage.renameForOneshot(located)
       return response.redirect(302, destination)
     }
     const acceptsHtml = String(request.headers.accept ?? '').includes('text/html')
@@ -248,116 +270,81 @@ export class ApiController {
     const contentType = forceDownload ? 'application/octet-stream' : this.storage.contentType(meta?.display_name ?? requested)
     const unsafeInline = ['text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/javascript', 'text/javascript'].includes(contentType)
     const downloadName = basename(meta?.display_name ?? requested).replace(/[\u0000-\u001f\u007f"]/g, '') || 'file'
-    response.set({ 'Content-Type': contentType, 'Content-Disposition': `${forceDownload || unsafeInline ? 'attachment' : 'inline'}; filename="${downloadName}"`, 'X-Content-Type-Options': 'nosniff' })
-    return this.streamFile(request, response, located, forceDownload)
+    response.set({ 'Content-Type': contentType, 'Content-Disposition': contentDisposition(forceDownload || unsafeInline ? 'attachment' : 'inline', downloadName), 'X-Content-Type-Options': 'nosniff' })
+    return streamFile(request, response, located.path, located.kind === 'oneshot' ? this.oneshotDelivery(located) : undefined)
   }
 
-  /**
-   * Stream a stored file, honouring HTTP Range requests so media can seek and
-   * play in browsers that require partial-content support (iOS Safari, Firefox).
-   */
-  private streamFile(request: Request, response: Response, located: ReturnType<StorageService['locate']>, forceDownload: boolean) {
-    const size = this.storage.fileStat(located).size
-    const rangeHeader = String(request.headers.range ?? '')
-    const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/)
-    const isSingle = !!match
-    if (!forceDownload && isSingle) {
-      const startText = match[1]
-      const endText = match[2]
-      let start = 0
-      let end = size - 1
-      if (startText) {
-        start = Number(startText)
-        if (!Number.isFinite(start)) start = 0
-      } else if (endText) {
-        const suffix = Number(endText)
-        if (Number.isFinite(suffix) && suffix > 0) start = Math.max(0, size - suffix)
-      }
-      if (endText && startText) {
-        end = Number(endText)
-        if (!Number.isFinite(end)) end = size - 1
-      }
-      if (start >= size || end < start) {
-        response.set({ 'Content-Range': 'bytes */' + size })
-        return response.status(416).end()
-      }
-      end = Math.min(end, size - 1)
-      const length = end - start + 1
-      response.set({
-        'Accept-Ranges': 'bytes',
-        'Content-Range': 'bytes ' + start + '-' + end + '/' + size,
-        'Content-Length': String(length),
-      })
-      const stream = createReadStream(located.path, { start, end })
-      if (located.kind === 'oneshot' && end >= size - 1) stream.once('end', () => this.storage.renameForOneshot(located))
-      stream.once('error', () => response.destroy())
-      response.status(206); stream.pipe(response); return response
+  /** These run outside any request handler, and a concurrent download may have got there first. */
+  private oneshotDelivery(located: ReturnType<StorageService['locate']>) {
+    let consumed = false
+    return {
+      sending: () => { try { this.storage.renameForOneshot(located); consumed = true } catch { /* already consumed or removed */ } },
+      failed: () => { try { if (consumed) this.storage.restoreOneshot(located) } catch { /* removed meanwhile */ } },
     }
-
-    response.set({ 'Accept-Ranges': 'bytes', 'Content-Length': String(size) })
-    const stream = createReadStream(located.path)
-    if (located.kind === 'oneshot') stream.once('end', () => this.storage.renameForOneshot(located))
-    stream.once('error', () => response.destroy())
-    stream.pipe(response); return response
   }
 
   @Post('/')
   @HttpCode(200)
-  @UseInterceptors(AnyFilesInterceptor({
-    storage: diskStorage({
-      destination: tmpdir(),
-      filename: (_request, file, callback) => callback(null, `yaemipaste-${randomUUID()}-${basename(file.originalname || 'file')}`),
-    }),
-    limits: { files: 4 },
-  }))
-  async upload(@Req() request: Request, @Res() response: Response, @UploadedFiles() files: Array<{ fieldname: string; buffer?: Buffer; path?: string; originalname: string }>) {
-    const token = this.auth.requireUploadAccess(request)
-    const body = request.body ?? {}
-    const meta = jsonBody(body.meta)
-    const uploader = String(body.uploader ?? meta.uploader ?? (request.headers['x-upload-client'] ? this.auth.uploadOwner(request) : '')).trim()
-    const source = String(body.source ?? meta.source ?? (String(request.headers['x-upload-client'] ?? '').toLowerCase() === 'sharex' ? 'ShareX' : '')).trim()
-    const metadata: UploadMetadata = {
-      keep_file_name: flag(body.keepFileName ?? body.keep_file_name ?? meta.keepFileName ?? meta.keep_file_name),
-      original_name: String(body.originalName ?? body.original_name ?? meta.originalName ?? meta.original_name ?? ''),
-      uploader,
-      source,
-      password_salt: String(body.passwordSalt ?? body.password_salt ?? meta.passwordSalt ?? meta.password_salt ?? ''),
-    }
-    const expiry = this.storage.parseExpiry(String(request.headers.expire ?? ''))
-    const headerName = request.headers.filename ? String(request.headers.filename) : undefined
-    const results: string[] = []
-    const candidates = files?.length ? files : Object.entries(body).filter(([key]) => ['file', 'remote', 'url', 'oneshot', 'oneshot_url'].includes(key)).map(([fieldname, value]) => ({ fieldname, buffer: Buffer.from(String(value)), originalname: fieldname })) as any
-    if (!candidates.length) throw apiError(400, 'file data not present')
-    for (const file of candidates) {
-      const tempPath = typeof file.path === 'string' ? file.path : ''
-      try {
+  @UseGuards(UploadAccessGuard)
+  @UseInterceptors(AnyFilesInterceptor())
+  async upload(@Req() request: Request, @Res() response: Response, @UploadedFiles() files?: UploadPart[]) {
+    const tempPaths = (files ?? []).flatMap(file => file.path ?? [])
+    // The body is in. The client now just waits, which may be a long, silent remote fetch or hash.
+    request.socket.setTimeout(0)
+    try {
+      const token = this.auth.requireUploadAccess(request)
+      const body = request.body ?? {}
+      const meta = jsonBody(body.meta)
+      const uploader = String(body.uploader ?? meta.uploader ?? (request.headers['x-upload-client'] ? this.auth.uploadOwner(request) : '')).trim()
+      const source = String(body.source ?? meta.source ?? (String(request.headers['x-upload-client'] ?? '').toLowerCase() === 'sharex' ? 'ShareX' : '')).trim()
+      const metadata: UploadMetadata = {
+        keep_file_name: flag(body.keepFileName ?? body.keep_file_name ?? meta.keepFileName ?? meta.keep_file_name),
+        original_name: String(body.originalName ?? body.original_name ?? meta.originalName ?? meta.original_name ?? ''),
+        uploader,
+        source,
+        password_salt: String(body.passwordSalt ?? body.password_salt ?? meta.passwordSalt ?? meta.password_salt ?? ''),
+      }
+      const expiry = this.storage.parseExpiry(String(request.headers.expire ?? ''))
+      const headerName = request.headers.filename ? String(request.headers.filename) : undefined
+      const results: string[] = []
+      const candidates: UploadPart[] = files?.length ? files : Object.entries(body).filter(([key]) => ['file', 'remote', 'url', 'oneshot', 'oneshot_url'].includes(key)).map(([fieldname, value]) => ({ fieldname, buffer: Buffer.from(String(value)), originalname: fieldname }))
+      if (!candidates.length) throw apiError(400, 'file data not present')
+      for (const file of candidates) {
         const field = String(file.fieldname)
-        let type: 'file' | 'remote' | 'oneshot' | 'url' | 'oneshot_url' = field === 'remote' || field === 'url' || field === 'oneshot' || field === 'oneshot_url' ? field : 'file'
-        let data = file.buffer ? Buffer.from(file.buffer) : tempPath ? await readFile(tempPath) : Buffer.alloc(0)
+        const type: 'file' | 'remote' | 'oneshot' | 'url' | 'oneshot_url' = field === 'remote' || field === 'url' || field === 'oneshot' || field === 'oneshot_url' ? field : 'file'
+        let input: Buffer | { path: string } = file.path ? { path: file.path } : file.buffer ?? Buffer.alloc(0)
         let name = file.originalname || 'file'
         if (type === 'remote') {
           if (!this.config.value.remoteUploadsEnabled) throw apiError(403, 'remote uploads are disabled')
-          let url: URL
-          try { url = new URL(data.toString('utf8').trim()) } catch { throw apiError(400, 'invalid URL') }
-          const remote = await fetchRemoteFile(url, this.config.value.timeoutMs, this.config.value.maxContentLength)
-          data = remote.data
-          name = remote.name
+          const url = await remoteTarget(file)
+          const remotePath = tempFilePath(this.storage.tempRoot)
+          tempPaths.push(remotePath)
+          name = await fetchRemoteFile(url, remotePath, this.config.value.timeoutMs, Math.min(this.auth.fileSizeLimit() ?? Infinity, this.config.value.maxContentLength ?? Infinity))
+          input = { path: remotePath }
         }
-        const stored = await this.storage.store(type, data, name, expiry, headerName, metadata, token)
+        const stored = await this.storage.store(type, input, name, expiry, headerName, metadata, token)
         results.push(`${this.config.value.publicUrl}${this.storage.publicPath(stored.fileName)}\n`)
-        this.auth.dispatchWebhook('file.uploaded', {
-          file: stored.fileName,
-          url: `${this.config.value.publicUrl}${this.storage.publicPath(stored.fileName)}`,
-          uploader: metadata.uploader || this.auth.uploadOwner(request),
-          source: metadata.source || null,
-          size_bytes: stored.size,
-          sha256: createHash('sha256').update(data).digest('hex'),
-        })
-      } finally {
-        if (tempPath) await unlink(tempPath).catch(() => undefined)
+        this.notifyUploaded(stored, metadata, this.auth.uploadOwner(request))
       }
+      return response.type('text/plain').send(results.join(''))
+    } finally {
+      await Promise.all(tempPaths.map(removeTempFile))
     }
-    return response.type('text/plain').send(results.join(''))
+  }
+
+  /** Hashing a large file takes a while, so this never holds up the upload response. */
+  private notifyUploaded(stored: StoredFile, metadata: UploadMetadata, owner: string) {
+    void (async () => {
+      if (!this.auth.hasWebhookFor('file.uploaded')) return
+      this.auth.dispatchWebhook('file.uploaded', {
+        file: stored.fileName,
+        url: `${this.config.value.publicUrl}${this.storage.publicPath(stored.fileName)}`,
+        uploader: metadata.uploader || owner,
+        source: metadata.source || null,
+        size_bytes: stored.size,
+        sha256: await sha256File(stored.path).catch(() => null),
+      })
+    })().catch(() => { /* webhook delivery is best-effort */ })
   }
 
   @Delete('*file')

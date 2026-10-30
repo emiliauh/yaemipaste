@@ -1,15 +1,20 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, join, relative, resolve } from 'node:path'
 import { ConfigService, type RandomUrlConfig } from './config.service.js'
 import { apiError } from './errors.js'
 import { AuthService } from './auth.service.js'
+import { sha256File, tempDirName } from './temp-files.js'
 
 export type UploadMetadata = { keep_file_name: boolean; original_name: string; uploader: string; source: string; password_salt?: string }
 export type LocatedFile = { path: string; root: string; name: string; kind: 'file' | 'url' | 'oneshot' | 'oneshot_url' }
 
-const hiddenDirs = new Set(['.rpmeta', 'url', 'oneshot', 'oneshot_url'])
+export type StoredFile = { fileName: string; storedName: string; root: string; path: string; size: number }
+
+const hiddenDirs = new Set(['.rpmeta', tempDirName, 'url', 'oneshot', 'oneshot_url'])
+/** Link targets are read into memory when served, so they stay small. */
+export const maxLinkBytes = 64 * 1024
 
 function parseDuration(value: string | undefined): number | undefined {
   if (!value?.trim()) return undefined
@@ -69,9 +74,13 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     this.root = resolve(config.value.uploadPath)
     mkdirSync(this.root, { recursive: true })
     for (const directory of ['', 'url', 'oneshot', 'oneshot_url']) mkdirSync(join(this.root, directory), { recursive: true })
+    // Anything still here was abandoned by a previous process.
+    rmSync(this.tempRoot, { recursive: true, force: true })
+    mkdirSync(this.tempRoot, { recursive: true })
   }
 
   get uploadRoot() { return this.root }
+  get tempRoot() { return join(this.root, tempDirName) }
 
   onModuleInit() {
     if (this.config.value.cleanupEnabled) {
@@ -83,10 +92,18 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy() { if (this.cleanupTimer) clearInterval(this.cleanupTimer) }
 
-  resolveAdminPath(value: string): string {
+  /** Bytes left under the upload quota, or undefined when there is no quota. */
+  remainingQuota(): number | undefined {
+    const quota = this.config.value.maxUploadDirSize
+    return quota == null ? undefined : quota - this.directorySize(this.root)
+  }
+
+  resolveAdminPath(value: string, allowDotfiles = true): string {
     const clean = value.replaceAll('\\', '/')
     const candidate = resolve(this.root, clean)
-    if (relative(this.root, candidate).startsWith('..')) throw apiError(400, 'invalid upload path')
+    const path = relative(this.root, candidate)
+    if (path.startsWith('..') || path.split('/')[0] === tempDirName) throw apiError(400, 'invalid upload path')
+    if (!allowDotfiles && path.split('/').some(segment => segment.startsWith('.'))) throw apiError(404, 'File not found')
     if (existsSync(candidate)) {
       const target = realpathSync(candidate)
       if (relative(realpathSync(this.root), target).startsWith('..')) throw apiError(400, 'invalid upload path')
@@ -160,23 +177,25 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     return undefined
   }
 
-  async store(type: 'file' | 'remote' | 'oneshot' | 'url' | 'oneshot_url', input: Buffer | string, originalName: string, expiry: number | undefined, headerName: string | undefined, metadata: UploadMetadata, token?: string): Promise<{ fileName: string; storedName: string; root: string; size: number }> {
+  async store(type: 'file' | 'remote' | 'oneshot' | 'url' | 'oneshot_url', input: Buffer | string | { path: string }, originalName: string, expiry: number | undefined, headerName: string | undefined, metadata: UploadMetadata, token?: string): Promise<StoredFile> {
     const root = this.rootForToken(token)
     const directory = type === 'file' || type === 'remote' ? root : join(root, type)
     mkdirSync(directory, { recursive: true })
-    const data = typeof input === 'string' ? Buffer.from(input) : input
+    const source = typeof input === 'object' && !Buffer.isBuffer(input) ? input.path : undefined
+    const data = source == null ? Buffer.from(input as Buffer | string) : undefined
+    const size = data?.length ?? statSync(source as string).size
     const guessedMime = mimeFromName(originalName)
     if (this.config.value.mimeBlacklist.includes(guessedMime)) throw apiError(415, 'this file type is not permitted')
-    if (data.length === 0) throw apiError(400, 'invalid file size')
+    if (size === 0) throw apiError(400, 'invalid file size')
     const limit = this.auth.fileSizeLimit()
-    if (limit != null && data.length > limit) throw apiError(413, 'file exceeds the configured file size limit')
-    if (this.config.value.maxContentLength && data.length > this.config.value.maxContentLength) throw apiError(413, 'payload too large')
+    if (limit != null && size > limit) throw apiError(413, 'file exceeds the configured file size limit')
+    if (this.config.value.maxContentLength && size > this.config.value.maxContentLength) throw apiError(413, 'payload too large')
+    if ((type === 'url' || type === 'oneshot_url') && size > maxLinkBytes) throw apiError(413, 'url is too long')
     if (type === 'remote' && !this.config.value.duplicateFiles && expiry == null) {
-      const digest = createHash('sha256').update(data).digest('hex')
-      const existing = this.allUploadFiles().find(item => !expiryFromName(item.name) && createHash('sha256').update(readFileSync(item.path)).digest('hex') === digest)
-      if (existing) return { fileName: stripExpiry(existing.name), storedName: existing.name, root: existing.root, size: statSync(existing.path).size }
+      const existing = await this.findDuplicate(data ?? (source as string), size)
+      if (existing) return { fileName: stripExpiry(existing.name), storedName: existing.name, root: existing.root, path: existing.path, size }
     }
-    if (this.config.value.maxUploadDirSize != null && this.directorySize(this.root) + data.length > this.config.value.maxUploadDirSize) throw apiError(507, 'upload directory size limit exceeded')
+    if (this.config.value.maxUploadDirSize != null && this.directorySize(this.root) + size > this.config.value.maxUploadDirSize) throw apiError(507, 'upload directory size limit exceeded')
     let name = type === 'url' || type === 'oneshot_url' ? (headerName || (this.config.value.randomUrl ? randomName(this.config.value.randomUrl) : type)) : this.applyNameRules(headerName || originalName)
     if (headerName) name = basename(headerName)
     const path = safeChild(directory, name)
@@ -184,9 +203,20 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     const storedName = expiry ? `${name}.${expiry}` : name
     const storedPath = safeChild(directory, storedName)
     if (existsSync(storedPath)) throw apiError(409, 'file already exists')
-    writeFileSync(storedPath, data)
+    if (source == null) writeFileSync(storedPath, data as Buffer)
+    else renameSync(source, storedPath)
     this.writeMetadata(root, storedName, metadata)
-    return { fileName: name, storedName, root, size: data.length }
+    return { fileName: name, storedName, root, path: storedPath, size }
+  }
+
+  private async findDuplicate(input: Buffer | string, size: number) {
+    const sameSize = this.allUploadFiles().filter(item => {
+      try { return !expiryFromName(item.name) && statSync(item.path).size === size } catch { return false }
+    })
+    if (!sameSize.length) return undefined
+    const digest = typeof input === 'string' ? await sha256File(input) : createHash('sha256').update(input).digest('hex')
+    for (const item of sameSize) if (await sha256File(item.path).catch(() => undefined) === digest) return item
+    return undefined
   }
 
   private candidateNames(directory: string, requested: string): string[] {
@@ -271,6 +301,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   fileStat(located: LocatedFile) { return statSync(located.path) }
   read(located: LocatedFile) { return readFileSync(located.path) }
   renameForOneshot(located: LocatedFile) { renameSync(located.path, `${located.path}.consumed`) }
+  restoreOneshot(located: LocatedFile) { renameSync(`${located.path}.consumed`, located.path) }
   listFiles(root: string) {
     const rows: any[] = []
     for (const entry of readdirSync(root, { withFileTypes: true })) {
@@ -288,7 +319,8 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     if (!existsSync(path)) return 0
     return readdirSync(path, { withFileTypes: true }).reduce((total, entry) => {
       const child = join(path, entry.name)
-      if (entry.isDirectory()) return total + this.directorySize(child)
+      // In-flight temp files are not stored yet; store() adds the incoming size itself.
+      if (entry.isDirectory()) return entry.name === tempDirName ? total : total + this.directorySize(child)
       try { return total + statSync(child).size } catch { return total }
     }, 0)
   }

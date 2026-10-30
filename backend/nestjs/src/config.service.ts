@@ -156,7 +156,8 @@ export class ConfigService {
       deleteTokens: [...(Array.isArray(server.tokens) ? server.tokens.map(String) : []), ...(Array.isArray(server.delete_tokens) ? server.delete_tokens.map(String) : [])],
       corsOrigins: configuredOrigins.length ? configuredOrigins : (Array.isArray(cors.allowed_origins) ? cors.allowed_origins.map(String) : []),
       corsMethods: Array.isArray(cors.allowed_methods) ? cors.allowed_methods.map(String) : ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      corsHeaders: Array.isArray(cors.allowed_headers) ? cors.allowed_headers.map(String) : ['Authorization', 'Content-Type', 'Expire', 'Cache-Control'],
+      // Range is forced on: the shipped config.toml pins allowed_headers and split deployments need it.
+      corsHeaders: [...new Set([...(Array.isArray(cors.allowed_headers) ? cors.allowed_headers.map(String) : ['Authorization', 'Content-Type', 'Expire', 'Cache-Control']), 'Range'])],
       cleanupEnabled: truthy(cleanup.enabled, false),
       cleanupIntervalMs: Math.max(1_000, durationMs(cleanup.interval) ?? 3_600_000),
     }
