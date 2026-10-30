@@ -1,6 +1,18 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { encryptFileWithPassword } from '../../src/lib/e2ee'
+import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import {
+  decryptBlobWithPassword,
+  decryptEncryptedBlob,
+  encryptFile,
+  encryptFileWithPassword,
+  ENCRYPTED_PREFIX_BYTES,
+  isEncryptedBlob,
+  resolveDecryptionKey,
+  verifyEncryptedPrefix,
+} from '../../src/lib/e2ee'
 import { decodeLegacyOrModernFileToken } from '../../src/lib/fileTokens'
 
 const APP_ORIGIN = (process.env.PLAYWRIGHT_BASE_URL ?? 'http://127.0.0.1:5173').replace(/\/$/, '')
@@ -6127,4 +6139,812 @@ test('custom site title is cached and restored on reload without flashing the de
   })
   await page.reload()
   await expect.poll(() => page.title()).toBe('My Paste')
+})
+
+const CHUNK_BYTES = 4 * 1024 * 1024
+const SEALED_CHUNK_BYTES = CHUNK_BYTES + 16
+const GIB = 1024 ** 3
+const PREFIX_RANGE = `bytes=0-${ENCRYPTED_PREFIX_BYTES - 1}`
+
+function binaryFile(bytes: Uint8Array, name = 'payload.bin', type = 'application/octet-stream'): File {
+  return new File([bytes as BlobPart], name, { type })
+}
+
+async function blobBytes(blob: Blob): Promise<Uint8Array> {
+  return new Uint8Array(await blob.arrayBuffer())
+}
+
+function v2BodyOffset(bytes: Uint8Array): number {
+  return 7 + 4 + new DataView(bytes.buffer, bytes.byteOffset + 7, 4).getUint32(0)
+}
+
+/** Builds a real RPENC1 payload the way the previous release did. */
+async function encryptV1(plaintext: Uint8Array, key: CryptoKey, metadata: Record<string, unknown>): Promise<Blob> {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const header = new TextEncoder().encode(JSON.stringify({
+    v: 1,
+    alg: 'AES-GCM',
+    iv: Buffer.from(iv).toString('base64url'),
+    ...metadata,
+  }))
+  const headerLength = new Uint8Array(4)
+  new DataView(headerLength.buffer).setUint32(0, header.byteLength)
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext as BufferSource)
+  return new Blob([new TextEncoder().encode('RPENC1\n'), headerLength, header, ciphertext], { type: 'application/octet-stream' })
+}
+
+async function rawKeyV1(): Promise<{ key: CryptoKey; rawKey: string }> {
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])
+  return { key, rawKey: Buffer.from(await crypto.subtle.exportKey('raw', key)).toString('base64url') }
+}
+
+test.describe('chunked encryption format', () => {
+  test('v2 round trips a multi-chunk file and reports progress', async () => {
+    const plaintext = new Uint8Array(randomBytes(10 * 1024 * 1024 + 123))
+    const progress: number[] = []
+    const encrypted = await encryptFile(binaryFile(plaintext), 'tester', (percent) => progress.push(percent))
+    const sealed = await blobBytes(encrypted.blob)
+
+    expect(new TextDecoder().decode(sealed.subarray(0, 7))).toBe('RPENC2\n')
+    expect(sealed.byteLength - v2BodyOffset(sealed)).toBe(plaintext.byteLength + 3 * 16)
+    expect(progress.at(-1)).toBe(100)
+    expect(progress).toEqual([...progress].sort((a, b) => a - b))
+
+    const decrypted = await decryptEncryptedBlob(encrypted.blob, encrypted.key)
+    expect(Buffer.compare(await blobBytes(decrypted.blob), plaintext)).toBe(0)
+    expect(decrypted.metadata).toEqual(encrypted.metadata)
+  })
+
+  test('v2 round trips sizes around the chunk boundary and empty files', async () => {
+    for (const size of [0, 1, CHUNK_BYTES - 1, CHUNK_BYTES, CHUNK_BYTES + 1, 2 * CHUNK_BYTES]) {
+      const plaintext = new Uint8Array(randomBytes(size))
+      const encrypted = await encryptFile(binaryFile(plaintext), 'tester')
+      const decrypted = await decryptEncryptedBlob(encrypted.blob, encrypted.key)
+      expect(decrypted.blob.size).toBe(size)
+      expect(Buffer.compare(await blobBytes(decrypted.blob), plaintext)).toBe(0)
+    }
+  })
+
+  test('v2 password flow round trips and rejects the wrong password', async () => {
+    const plaintext = new Uint8Array(randomBytes(CHUNK_BYTES + 5))
+    const encrypted = await encryptFileWithPassword(binaryFile(plaintext), 'correct horse', 'tester')
+    const decrypted = await decryptBlobWithPassword(encrypted.blob, 'correct horse', encrypted.salt)
+    expect(Buffer.compare(await blobBytes(decrypted.blob), plaintext)).toBe(0)
+    await expect(decryptBlobWithPassword(encrypted.blob, 'wrong', encrypted.salt)).rejects.toThrow('key or password is incorrect')
+  })
+
+  test('v1 payloads still decrypt with a key and with a password', async () => {
+    const plaintext = new TextEncoder().encode('legacy share link body')
+    const metadata = { name: 'legacy.txt', type: 'text/plain', size: plaintext.byteLength, createdAt: '2026-01-01T00:00:00.000Z', uploader: 'old' }
+    const { key, rawKey } = await rawKeyV1()
+    const blob = await encryptV1(plaintext, key, metadata)
+    expect(await isEncryptedBlob(blob)).toBe(true)
+    const decrypted = await decryptEncryptedBlob(blob, rawKey)
+    expect(await decrypted.blob.text()).toBe('legacy share link body')
+    expect(decrypted.metadata).toEqual(metadata)
+
+    const salt = crypto.getRandomValues(new Uint8Array(16))
+    const material = await crypto.subtle.importKey('raw', new TextEncoder().encode('pw'), 'PBKDF2', false, ['deriveKey'])
+    const passwordKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 200_000, hash: 'SHA-256' },
+      material,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    )
+    const passwordBlob = await encryptV1(plaintext, passwordKey, metadata)
+    const opened = await decryptBlobWithPassword(passwordBlob, 'pw', Buffer.from(salt).toString('base64url'))
+    expect(await opened.blob.text()).toBe('legacy share link body')
+  })
+
+  test('v2 rejects truncation, reordering, substitution and header edits', async () => {
+    const plaintext = new Uint8Array(randomBytes(2 * CHUNK_BYTES + 1000))
+    const encrypted = await encryptFile(binaryFile(plaintext), 'tester')
+    const other = await encryptFile(binaryFile(new Uint8Array(randomBytes(plaintext.byteLength))), 'tester')
+    const sealed = await blobBytes(encrypted.blob)
+    const body = v2BodyOffset(sealed)
+    const open = (bytes: Uint8Array) => decryptEncryptedBlob(new Blob([bytes as BlobPart]), encrypted.key)
+
+    // Sanity check: the untouched copy opens, so each rejection below is the tamper.
+    await expect(open(sealed)).resolves.toBeTruthy()
+
+    await expect(open(sealed.slice(0, sealed.byteLength - 1))).rejects.toThrow('Decryption failed')
+    // Dropping the whole final chunk leaves valid chunks, but none marked final.
+    await expect(open(sealed.slice(0, body + 2 * SEALED_CHUNK_BYTES))).rejects.toThrow('corrupted or incomplete')
+    await expect(open(sealed.slice(0, body))).rejects.toThrow('corrupted or incomplete')
+    // A cut leaving fewer bytes than a tag in the last chunk.
+    await expect(open(sealed.slice(0, body + 2 * SEALED_CHUNK_BYTES + 5))).rejects.toThrow('corrupted or incomplete')
+
+    const swapped = sealed.slice()
+    swapped.set(sealed.subarray(body + SEALED_CHUNK_BYTES, body + 2 * SEALED_CHUNK_BYTES), body)
+    swapped.set(sealed.subarray(body, body + SEALED_CHUNK_BYTES), body + SEALED_CHUNK_BYTES)
+    await expect(open(swapped)).rejects.toThrow('Decryption failed')
+
+    const flipped = sealed.slice()
+    flipped[body + SEALED_CHUNK_BYTES + 20] ^= 1
+    await expect(open(flipped)).rejects.toThrow('corrupted or incomplete')
+
+    const appended = new Uint8Array(sealed.byteLength + 32)
+    appended.set(sealed)
+    await expect(open(appended)).rejects.toThrow('Decryption failed')
+
+    // The header is bound as additional data: renaming the file must fail too.
+    const renamed = sealed.slice()
+    const nameAt = Buffer.from(renamed).indexOf('payload.bin')
+    expect(nameAt).toBeGreaterThan(0)
+    renamed[nameAt] = 'P'.charCodeAt(0)
+    await expect(open(renamed)).rejects.toThrow('Decryption failed')
+
+    // A chunk from another file with the same layout does not authenticate.
+    const foreign = await blobBytes(other.blob)
+    const substituted = sealed.slice()
+    substituted.set(foreign.subarray(v2BodyOffset(foreign), v2BodyOffset(foreign) + SEALED_CHUNK_BYTES), body)
+    await expect(open(substituted)).rejects.toThrow('Decryption failed')
+
+    await expect(decryptEncryptedBlob(new Blob(['not encrypted at all']), encrypted.key)).rejects.toThrow('not a supported encrypted file')
+  })
+
+  test('prefix verification uses the same final-chunk rule as decryption', async () => {
+    for (const size of [0, 10, CHUNK_BYTES, CHUNK_BYTES + 1]) {
+      const encrypted = await encryptFile(binaryFile(new Uint8Array(randomBytes(size))), 'tester')
+      const sealed = await blobBytes(encrypted.blob)
+      const prefix = sealed.slice(0, ENCRYPTED_PREFIX_BYTES)
+      const whole = prefix.byteLength === sealed.byteLength
+      const right = await resolveDecryptionKey({ rawKey: encrypted.key })
+      const wrong = await resolveDecryptionKey({ rawKey: Buffer.alloc(32, 7).toString('base64url') })
+      await expect(verifyEncryptedPrefix(prefix, right, whole)).resolves.toBeUndefined()
+      await expect(verifyEncryptedPrefix(prefix, wrong, whole)).rejects.toThrow('key or password is incorrect')
+    }
+  })
+
+  test('prefix verification distrusts the header', async () => {
+    const encrypted = await encryptFile(binaryFile(new Uint8Array(100)), 'tester')
+    const key = await resolveDecryptionKey({ rawKey: encrypted.key })
+    const sealedCopy = await blobBytes(encrypted.blob)
+    const withHeader = (changes: Record<string, unknown>) => {
+      const sealed = Buffer.from(sealedCopy)
+      const header = JSON.stringify({ ...JSON.parse(sealed.subarray(11, v2BodyOffset(sealed)).toString()), ...changes })
+      const length = Buffer.alloc(4)
+      length.writeUInt32BE(Buffer.byteLength(header))
+      return Buffer.concat([sealed.subarray(0, 7), length, Buffer.from(header), sealed.subarray(v2BodyOffset(sealed))])
+    }
+
+    await expect(verifyEncryptedPrefix(withHeader({ chunkSize: 2 ** 40 }), key, false)).rejects.toThrow('header is invalid')
+    await expect(verifyEncryptedPrefix(withHeader({ chunkSize: -1 }), key, false)).rejects.toThrow('header is invalid')
+    await expect(verifyEncryptedPrefix(withHeader({ noncePrefix: 'AAAA' }), key, false)).rejects.toThrow('header is invalid')
+    // Valid but larger than the prefix: nothing to check yet, and nothing extra is fetched.
+    await expect(verifyEncryptedPrefix(withHeader({ chunkSize: 32 * 1024 * 1024, size: 2 ** 40 }), key, false)).resolves.toBeUndefined()
+    // The same shape at EOF can never hold its first chunk.
+    await expect(verifyEncryptedPrefix(withHeader({ chunkSize: 32 * 1024 * 1024, size: 2 ** 40 }), key, true)).rejects.toThrow('corrupted or incomplete')
+    // A size that changes the final flag is an authentication failure, not a pass.
+    await expect(verifyEncryptedPrefix(withHeader({ size: CHUNK_BYTES * 3 }), key, true)).rejects.toThrow()
+  })
+
+  test('two encryptions of one file never share a nonce prefix', async () => {
+    const file = binaryFile(new Uint8Array(32))
+    const headers = await Promise.all([encryptFile(file, 'a'), encryptFile(file, 'a')].map(async (pending) => {
+      const bytes = await blobBytes((await pending).blob)
+      return JSON.parse(new TextDecoder().decode(bytes.subarray(11, v2BodyOffset(bytes))))
+    }))
+    expect(headers[0]).toMatchObject({ v: 2, chunkSize: CHUNK_BYTES })
+    expect(headers[0].noncePrefix).not.toBe(headers[1].noncePrefix)
+  })
+})
+
+test.describe('large file handling', () => {
+  /** A file endpoint that records requests and honours Range without ever sending more. */
+  function rangedFile(contentType: string, head: Buffer, totalSize: number, seen: string[]) {
+    return async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+      const range = route.request().headers().range ?? ''
+      seen.push(range)
+      const match = range.match(/^bytes=0-(\d+)$/)
+      if (!match) throw new Error('Whole-file request for a large file')
+      const end = Math.min(Number(match[1]), totalSize - 1)
+      await route.fulfill({
+        status: 206,
+        contentType,
+        headers: { 'content-range': `bytes 0-${end}/${totalSize}`, 'accept-ranges': 'bytes' },
+        body: head.subarray(0, end + 1),
+      })
+    }
+  }
+
+  async function mockHistoryRow(page: Page, rows: Array<{ file_name: string; file_size: number }>) {
+    await page.route('**/api/list**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(rows.map((row) => ({ ...row, creation_date_utc: '2026-04-17T01:00:00Z', expires_at_utc: null }))),
+      })
+    })
+  }
+
+  async function mockUploadLimit(page: Page, settings: Record<string, unknown>) {
+    await page.route('**/auth/admin/public-settings', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ app_name: 'yaemipaste', public_title: 'yaemipaste', registration_enabled: true, base_api_url: '', upload_access_mode: 'private', passkeys_enabled: true, ...settings }),
+      })
+    })
+  }
+
+  /** Serves one encrypted file, honouring Range unless told not to, and counts what left the server. */
+  function trackedPayload(body: Buffer, options: { ignoreRange?: boolean } = {}) {
+    const log = { requests: [] as string[], servedBytes: 0 }
+    const handler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+      const range = route.request().headers().range ?? ''
+      log.requests.push(range)
+      const match = options.ignoreRange ? null : range.match(/^bytes=0-(\d+)$/)
+      const end = match ? Math.min(Number(match[1]), body.byteLength - 1) : body.byteLength - 1
+      const served = body.subarray(0, end + 1)
+      log.servedBytes += served.byteLength
+      await route.fulfill({
+        status: match ? 206 : 200,
+        contentType: 'application/octet-stream',
+        headers: match ? { 'content-range': `bytes 0-${end}/${body.byteLength}` } : {},
+        body: served,
+      })
+    }
+    return { log, handler }
+  }
+
+  const passwordLink = (fileName: string, salt: string) => `/file/${Buffer.from(fileName).toString('base64url')}+pw:${salt}/preview`
+
+  async function submitPassword(page: Page, password: string) {
+    await page.getByLabel('Password').fill(password)
+    await page.getByRole('button', { name: 'Decrypt' }).click()
+  }
+
+  test('a wrong password on a large file costs one bounded prefix, then the right one decrypts', async ({ page }) => {
+    const plaintext = new Uint8Array(randomBytes(3 * CHUNK_BYTES))
+    plaintext.set(new TextEncoder().encode('large payload'))
+    const encrypted = await encryptFileWithPassword(binaryFile(plaintext, 'large.bin'), 'right-password', 'tester')
+    const body = Buffer.from(await encrypted.blob.arrayBuffer())
+    const { log, handler } = trackedPayload(body)
+    await page.route('**/api/file/**/raw', handler)
+
+    await page.goto(passwordLink('large.bin.rpenc', encrypted.salt))
+    await submitPassword(page, 'wrong-password')
+    await expect(page.locator('.error-msg')).toHaveText('Decryption failed. The key or password is incorrect.')
+    expect(log.requests).toEqual([PREFIX_RANGE])
+    expect(log.servedBytes).toBe(ENCRYPTED_PREFIX_BYTES)
+    expect(log.servedBytes).toBeLessThan(body.byteLength)
+
+    await submitPassword(page, 'right-password')
+    await expect(page.getByRole('link', { name: 'Download file' })).toBeVisible()
+    await expect(page.locator('.details-grid')).toContainText('large.bin')
+    expect(log.requests).toEqual([PREFIX_RANGE, PREFIX_RANGE, ''])
+  })
+
+  test('a wrong password reads only the start when the server ignores Range', async ({ page }) => {
+    const encrypted = await encryptFileWithPassword(binaryFile(new Uint8Array(randomBytes(2 * CHUNK_BYTES)), 'plain.bin'), 'right-password', 'tester')
+    const { log, handler } = trackedPayload(Buffer.from(await encrypted.blob.arrayBuffer()), { ignoreRange: true })
+    await page.route('**/api/file/**/raw', handler)
+    await page.goto(passwordLink('plain.bin.rpenc', encrypted.salt))
+    await submitPassword(page, 'wrong-password')
+    await expect(page.locator('.error-msg')).toContainText('key or password is incorrect')
+    expect(log.requests).toEqual([PREFIX_RANGE])
+
+    await submitPassword(page, 'right-password')
+    await expect(page.getByRole('link', { name: 'Download file' })).toBeVisible()
+    expect(log.requests).toEqual([PREFIX_RANGE, PREFIX_RANGE, ''])
+  })
+
+  test('a file inside the prefix is fetched exactly once, so one-shot files survive', async ({ page }) => {
+    const encrypted = await encryptFileWithPassword(binaryFile(new TextEncoder().encode('one shot'), 'once.txt', 'text/plain'), 'right-password', 'tester')
+    const body = Buffer.from(await encrypted.blob.arrayBuffer())
+    let requests = 0
+    await page.route('**/api/file/**/raw', async (route) => {
+      requests += 1
+      // Like a one-shot file: any read reaching EOF was the last one.
+      if (requests > 1) return route.fulfill({ status: 404, body: '' })
+      await route.fulfill({ status: 206, contentType: 'application/octet-stream', headers: { 'content-range': `bytes 0-${body.byteLength - 1}/${body.byteLength}` }, body })
+    })
+    await page.goto(passwordLink('once.txt.rpenc', encrypted.salt))
+    await submitPassword(page, 'right-password')
+    await expect(page.locator('.text-preview')).toHaveText('one shot')
+    expect(requests).toBe(1)
+  })
+
+  test('v1 password files still decrypt, and only fail after the full download', async ({ page }) => {
+    const salt = crypto.getRandomValues(new Uint8Array(16))
+    const material = await crypto.subtle.importKey('raw', new TextEncoder().encode('right-password'), 'PBKDF2', false, ['deriveKey'])
+    const key = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 200_000, hash: 'SHA-256' },
+      material,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    )
+    const plaintext = new Uint8Array(randomBytes(ENCRYPTED_PREFIX_BYTES + 100))
+    const blob = await encryptV1(plaintext, key, { name: 'old.bin', type: 'application/octet-stream', size: plaintext.byteLength, createdAt: '2026-01-01T00:00:00.000Z', uploader: 'old' })
+    const { log, handler } = trackedPayload(Buffer.from(await blob.arrayBuffer()))
+    await page.route('**/api/file/**/raw', handler)
+
+    await page.goto(passwordLink('old.bin.rpenc', Buffer.from(salt).toString('base64url')))
+    await submitPassword(page, 'wrong-password')
+    await expect(page.locator('.error-msg')).toContainText('key or password is incorrect')
+    expect(log.requests).toEqual([PREFIX_RANGE, ''])
+
+    await submitPassword(page, 'right-password')
+    await expect(page.getByRole('link', { name: 'Download file' })).toBeVisible()
+    expect(log.requests).toEqual([PREFIX_RANGE, '', PREFIX_RANGE, ''])
+  })
+
+  test('a share link with the wrong key fails on the prefix, before any confirmation', async ({ page }) => {
+    const encrypted = await encryptFile(binaryFile(new Uint8Array(randomBytes(2 * CHUNK_BYTES))), 'tester')
+    const { log, handler } = trackedPayload(Buffer.from(await encrypted.blob.arrayBuffer()))
+    await page.route('**/api/file/**/raw', handler)
+    await page.goto(`/file/${Buffer.from('wrong.bin.rpenc').toString('base64url')}/preview#${Buffer.alloc(32, 9).toString('base64url')}`)
+    await expect(page.locator('.state.error')).toHaveText('Decryption failed. The key or password is incorrect.')
+    expect(log.requests).toEqual([PREFIX_RANGE])
+  })
+
+  test('the history key prompt rejects a wrong key from the prefix', async ({ page }) => {
+    await signInWithToken(page)
+    const encrypted = await encryptFile(binaryFile(new Uint8Array(randomBytes(2 * CHUNK_BYTES)), 'locked.bin'), 'tester')
+    const body = Buffer.from(await encrypted.blob.arrayBuffer())
+    const { log, handler } = trackedPayload(body)
+    await mockHistoryRow(page, [{ file_name: 'locked.png.rpenc', file_size: body.byteLength }])
+    await page.route('**/api/file/**/raw', handler)
+    await page.goto('/#/files')
+    await page.getByRole('button', { name: 'History' }).click()
+    await page.locator('tr.file-row').first().locator('.filename').first().click()
+    await page.locator('.password-modal input').first().fill(Buffer.alloc(32, 9).toString('base64url'))
+    await page.locator('.password-modal').getByRole('button', { name: 'Preview file' }).click()
+    await expect(page.locator('.password-modal')).toContainText('key or password is incorrect')
+    expect(log.requests).toEqual([PREFIX_RANGE])
+  })
+
+  test('the history password prompt rejects a wrong password from the prefix', async ({ page }) => {
+    await signInWithToken(page)
+    const encrypted = await encryptFileWithPassword(binaryFile(new Uint8Array(randomBytes(2 * CHUNK_BYTES)), 'locked.bin'), 'right-password', 'tester')
+    await page.addInitScript((salt) => {
+      localStorage.setItem('rp_e2ee_keys', JSON.stringify({
+        'locked.png.rpenc': { key: `pw:${salt}`, origin: location.origin, name: 'locked.png', type: 'image/png', size: 1, createdAt: '', uploader: 'a' },
+      }))
+    }, encrypted.salt)
+    const body = Buffer.from(await encrypted.blob.arrayBuffer())
+    const { log, handler } = trackedPayload(body)
+    await mockHistoryRow(page, [{ file_name: 'locked.png.rpenc', file_size: body.byteLength }])
+    await page.route('**/api/file/**/raw', handler)
+    await page.goto('/#/files')
+    await page.getByRole('button', { name: 'History' }).click()
+    await page.locator('tr.file-row').first().locator('.filename').first().click()
+    await page.locator('.password-modal input').first().fill('wrong-password')
+    await page.locator('.password-modal').getByRole('button', { name: 'Preview file' }).click()
+    await expect(page.locator('.password-modal')).toContainText('key or password is incorrect')
+    expect(log.requests).toEqual([PREFIX_RANGE])
+  })
+
+  test('the admin preview prompt rejects a wrong password from the prefix', async ({ page }) => {
+    const encrypted = await encryptFileWithPassword(binaryFile(new Uint8Array(randomBytes(2 * CHUNK_BYTES)), 'locked.txt', 'text/plain'), 'right-password', 'tester')
+    const body = Buffer.from(await encrypted.blob.arrayBuffer())
+    await signInAsAdmin(page)
+    await mockAdminApi(page)
+    const row = {
+      path: 'files/locked.txt.rpenc', owner: 'user-1', file_name: 'locked.txt.rpenc', display_name: 'locked.txt.rpenc', uploader: 'user-1', source: 'WebUI',
+      size_bytes: body.byteLength, created_at: 1_775_100_100, expires_at: null, expired: false, content_type: 'application/octet-stream', password_salt: encrypted.salt,
+    }
+    await page.route('**/auth/admin/uploads**', async (route) => {
+      if (route.request().url().includes('/content')) return route.fallback()
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([row]) })
+    })
+    const { log, handler } = trackedPayload(body)
+    await page.route('**/auth/admin/uploads/content?path=files%2Flocked.txt.rpenc', handler)
+    await page.goto('/admin')
+    await page.getByRole('button', { name: 'Uploads', exact: true }).click()
+    await page.getByRole('button', { name: 'locked.txt.rpenc', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Preview encrypted file' })
+    await dialog.getByLabel('Decryption password').fill('wrong-password')
+    await dialog.getByRole('button', { name: 'Preview file' }).click()
+    await expect(dialog).toContainText('key or password is incorrect')
+    expect(log.requests).toEqual([PREFIX_RANGE])
+  })
+
+  test('new encrypted uploads are RPENC2 and open from their share link', async ({ page }) => {
+    await signInWithToken(page)
+    await mockClipboard(page)
+    let uploaded: Buffer | null = null
+    await page.route('**/api/', async (route) => {
+      uploaded = extractMultipartField(route.request().postDataBuffer() ?? Buffer.from(''), route.request().headers()['content-type'] ?? '', 'file')
+      await route.fulfill({ status: 200, contentType: 'text/plain', body: `${APP_ORIGIN}/chunked.txt.rpenc` })
+    })
+    await page.goto('/#/files')
+    await page.getByTestId('encrypt-toggle').click()
+    await page.locator('input[type="file"]').setInputFiles({ name: 'chunked.txt', mimeType: 'text/plain', buffer: Buffer.from('chunked body') })
+    await expect(page.getByTestId('share-row')).toBeVisible()
+    expect(uploaded!.subarray(0, 7).toString()).toBe('RPENC2\n')
+
+    await page.route('**/api/chunked.txt.rpenc*', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/octet-stream', body: uploaded ?? Buffer.from('') })
+    })
+    await page.route('**/api/file/**/raw', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/octet-stream', body: uploaded ?? Buffer.from('') })
+    })
+    await page.goto((await page.getByTestId('share-row').locator('a').first().getAttribute('href')) ?? '/')
+    await expect(page.getByText('chunked body')).toBeVisible()
+  })
+
+  test('a v1 share link still opens in the browser', async ({ page }) => {
+    const plaintext = new TextEncoder().encode('v1 link in the browser')
+    const { key, rawKey } = await rawKeyV1()
+    const payload = Buffer.from(await (await encryptV1(plaintext, key, {
+      name: 'old.txt', type: 'text/plain', size: plaintext.byteLength, createdAt: '2026-01-01T00:00:00.000Z', uploader: 'old',
+    })).arrayBuffer())
+    await page.route('**/api/file/**/raw', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/octet-stream', body: payload })
+    })
+    const token = Buffer.from('old.txt.rpenc').toString('base64url')
+    await page.goto(`/file/${token}/preview#${rawKey}`)
+    await expect(page.getByText('v1 link in the browser')).toBeVisible()
+  })
+
+  test('opening a huge encrypted link reads only the prefix until the download is confirmed', async ({ page }) => {
+    const seen: string[] = []
+    const encrypted = await encryptFile(binaryFile(new Uint8Array(randomBytes(CHUNK_BYTES + 100))), 'tester')
+    const head = Buffer.from(await encrypted.blob.arrayBuffer())
+    await page.route('**/api/file/**/raw', rangedFile('application/octet-stream', head, 7 * GIB, seen))
+    const token = Buffer.from('huge.iso.rpenc').toString('base64url')
+    await page.goto(`/file/${token}/preview#${encrypted.key}`)
+    await expect(page.getByTestId('large-encrypted-confirm')).toContainText('7.0 GiB')
+    await expect(page.getByTestId('large-encrypted-confirm')).toContainText('about twice that much free disk space')
+    await expect(page.getByRole('button', { name: 'Download and decrypt' })).toBeVisible()
+    expect(seen).toEqual([PREFIX_RANGE])
+  })
+
+  test('history previews a huge text file from a bounded range', async ({ page }) => {
+    await signInWithToken(page)
+    const seen: string[] = []
+    await mockHistoryRow(page, [{ file_name: 'huge.log', file_size: 7 * GIB }])
+    await page.route('**/api/file/**/raw', rangedFile('text/plain', Buffer.alloc(300 * 1024, 'x'), 7 * GIB, seen))
+    await page.goto('/#/files')
+    await page.getByRole('button', { name: 'History' }).click()
+    await page.locator('tr.file-row', { hasText: 'huge.log' }).locator('.filename').first().click()
+    await expect(page.locator('.text-preview')).toContainText('xxxx')
+    await expect(page.locator('.preview-note')).toBeVisible()
+    expect(seen).toEqual(['bytes=0-262144'])
+  })
+
+  test('a text preview stops reading when the server ignores Range', async ({ page }) => {
+    const body = Buffer.alloc(8 * 1024 * 1024, 'y')
+    let rangeHeader = ''
+    await page.route('**/api/meta/ignored.txt', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ file_name: 'ignored.txt', display_name: 'ignored.txt', uploader: 'a', upload_date_utc: null, download_name: 'ignored.txt', file_size: body.byteLength, mime_type: 'text/plain' }),
+      })
+    })
+    await page.route('**/file/**/raw', async (route) => {
+      rangeHeader = route.request().headers().range ?? ''
+      await route.fulfill({ status: 200, contentType: 'text/plain', body })
+    })
+    await page.goto(`/file/${Buffer.from('ignored.txt').toString('base64url')}/preview`)
+    await expect(page.locator('.text-preview')).toContainText('yyyy')
+    expect(rangeHeader).toBe('bytes=0-262144')
+    const shown = await page.locator('.text-preview').textContent()
+    expect(shown?.length).toBeLessThan(33_000)
+    expect(shown).toContain('…')
+  })
+
+  test('history streams huge media from its URL and never hovers it', async ({ page }) => {
+    await signInWithToken(page)
+    const seen: string[] = []
+    await mockHistoryRow(page, [{ file_name: 'huge.mp4', file_size: 7 * GIB }])
+    await page.route('**/api/file/**/raw', async (route) => {
+      seen.push(route.request().resourceType())
+      await route.fulfill({ status: 206, contentType: 'video/mp4', headers: { 'content-range': `bytes 0-0/${7 * GIB}` }, body: Buffer.alloc(1) })
+    })
+    await page.goto('/#/files')
+    await page.getByRole('button', { name: 'History' }).click()
+    const row = page.locator('tr.file-row', { hasText: 'huge.mp4' })
+    await expect(row).toContainText('7.0 GiB')
+    await row.hover()
+    await page.waitForTimeout(300)
+    await expect(page.locator('.hover-preview')).toHaveCount(0)
+    expect(seen).toEqual([])
+
+    await row.locator('.filename').first().click()
+    await expect(page.locator('video.preview-video')).toHaveAttribute('src', /\/api\/file\/[^/]+\/raw$/)
+    expect(seen.filter((type) => type === 'fetch' || type === 'xhr')).toEqual([])
+  })
+
+  test('history does not decrypt a huge encrypted file just to preview it', async ({ page }) => {
+    await signInWithToken(page)
+    await page.addInitScript((key) => {
+      localStorage.setItem('rp_e2ee_keys', JSON.stringify({
+        'huge.mp4.rpenc': { key, origin: location.origin, name: 'huge.mp4', type: 'video/mp4', size: 1, createdAt: '', uploader: 'a' },
+      }))
+    }, Buffer.alloc(32).toString('base64url'))
+    let rawFetched = false
+    await mockHistoryRow(page, [{ file_name: 'huge.mp4.rpenc', file_size: 7 * GIB }])
+    await page.route('**/api/file/**/raw', async (route) => {
+      rawFetched = true
+      await route.fulfill({ status: 200, body: '' })
+    })
+    await page.goto('/#/files')
+    await page.getByRole('button', { name: 'History' }).click()
+    await page.locator('tr.file-row', { hasText: 'huge.mp4' }).locator('.filename').first().click()
+    await expect(page.locator('.fallback-title')).toHaveText('Too large to preview here')
+    await expect(page.locator('.fallback-download')).toBeVisible()
+    expect(rawFetched).toBe(false)
+  })
+
+  test('huge plaintext downloads from a split API host in a hidden frame, keeping the app', async ({ page }) => {
+    await signInWithToken(page)
+    const apiBase = 'https://api.example.test/api'
+    await page.addInitScript((base) => localStorage.setItem('rp_api_base', base), apiBase)
+    await mockHistoryRow(page, [{ file_name: 'huge.iso', file_size: 7 * GIB }])
+    let sniffAuth = ''
+    await page.route(`${apiBase}/file/**/raw`, async (route) => {
+      if (route.request().method() === 'OPTIONS') return route.fallback()
+      sniffAuth = route.request().headers().authorization ?? ''
+      expect(route.request().headers().range).toBe('bytes=0-15')
+      await route.fulfill({
+        status: 206,
+        contentType: 'application/octet-stream',
+        headers: { 'content-range': `bytes 0-15/${7 * GIB}`, 'access-control-allow-origin': '*' },
+        body: Buffer.alloc(16),
+      })
+    })
+    let downloadAuth: string | undefined = 'unset'
+    await page.route(`${apiBase}/huge.iso?download=true`, async (route) => {
+      downloadAuth = route.request().headers().authorization
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/octet-stream',
+        // The bundled nginx adds these to every proxied response.
+        headers: {
+          'content-disposition': 'attachment; filename="huge.iso"',
+          'x-frame-options': 'DENY',
+          'content-security-policy': "frame-ancestors 'none'",
+        },
+        body: Buffer.from('direct bytes'),
+      })
+    })
+    await page.goto('/#/files')
+    await page.getByRole('button', { name: 'History' }).click()
+    const row = page.locator('tr.file-row', { hasText: 'huge.iso' })
+    await expect(row).toBeVisible()
+    const appUrl = page.url()
+    const downloadPromise = page.waitForEvent('download')
+    await row.getByRole('button', { name: 'Download', exact: true }).click()
+    const download = await downloadPromise
+    expect(download.url()).toBe(`${apiBase}/huge.iso?download=true`)
+    expect(download.suggestedFilename()).toBe('huge.iso')
+    expect(downloadAuth).toBeUndefined()
+    expect(sniffAuth).toBe('test-token')
+    expect(page.url()).toBe(appUrl)
+    await expect(row).toBeVisible()
+    await expect(page.locator('iframe[data-direct-download]')).toHaveCount(1)
+  })
+
+  test('a stale huge row reports the failure and never opens the unscoped link', async ({ page }) => {
+    await signInWithToken(page)
+    await mockHistoryRow(page, [{ file_name: 'gone.iso', file_size: 7 * GIB }])
+    await page.route('**/api/file/**/raw', async (route) => {
+      await route.fulfill({ status: 404, contentType: 'application/json', body: '{"detail":"file is not found or expired :("}' })
+    })
+    await page.goto('/#/files')
+    await page.getByRole('button', { name: 'History' }).click()
+    await page.locator('tr.file-row', { hasText: 'gone.iso' }).getByRole('button', { name: 'Download', exact: true }).click()
+    await expect(page.getByTestId('notification-list')).toContainText('Download failed')
+    await expect(page.locator('iframe[data-direct-download]')).toHaveCount(0)
+  })
+
+  test('small plaintext downloads stay token-scoped and report a missing file', async ({ page }) => {
+    await signInWithToken(page)
+    await mockHistoryRow(page, [
+      { file_name: 'mine.txt', file_size: 64 * 1024 * 1024 },
+      { file_name: 'missing.txt', file_size: 5 },
+    ])
+    const tokens: string[] = []
+    await page.route('**/api/file/**/raw', async (route) => {
+      tokens.push(route.request().headers().authorization ?? '')
+      const missing = route.request().url().includes(Buffer.from('missing.txt').toString('base64url')) || route.request().url().includes('/missing/')
+      await route.fulfill(missing ? { status: 404, body: '' } : { status: 200, contentType: 'text/plain', body: 'my own bytes' })
+    })
+    await page.goto('/#/files')
+    await page.getByRole('button', { name: 'History' }).click()
+    const downloadPromise = page.waitForEvent('download')
+    await page.locator('tr.file-row', { hasText: 'mine.txt' }).getByRole('button', { name: 'Download', exact: true }).click()
+    const download = await downloadPromise
+    expect(download.suggestedFilename()).toBe('mine.txt')
+    expect(download.url()).toMatch(/^blob:/)
+    await page.locator('tr.file-row', { hasText: 'missing.txt' }).getByRole('button', { name: 'Download', exact: true }).click()
+    await expect(page.getByTestId('notification-list')).toContainText('Download failed')
+    await expect(page.locator('iframe[data-direct-download]')).toHaveCount(0)
+    expect(tokens).toEqual(['test-token', 'test-token'])
+  })
+
+  test('selections too big for a zip download one by one, by size and without dropping any', async ({ page }) => {
+    await signInWithToken(page)
+    await mockHistoryRow(page, [
+      { file_name: 'part-a.bin', file_size: 2 * GIB },
+      { file_name: 'part-b.bin', file_size: 2 * GIB },
+      { file_name: 'tiny.bin', file_size: 4 },
+      { file_name: 'lost.bin', file_size: 2 * GIB },
+    ])
+    const sniffs: string[] = []
+    await page.route('**/api/file/**/raw', async (route) => {
+      const url = route.request().url()
+      if (url.includes('/lost/')) return route.fulfill({ status: 404, body: '' })
+      if (url.includes('/tiny/')) return route.fulfill({ status: 200, body: 'tiny' })
+      sniffs.push(route.request().headers().range ?? '')
+      await route.fulfill({ status: 206, headers: { 'content-range': `bytes 0-15/${2 * GIB}` }, body: Buffer.alloc(16) })
+    })
+    await page.route(/\/api\/part-[ab]\.bin\?download=true$/, async (route) => {
+      await route.fulfill({ status: 200, headers: { 'content-disposition': 'attachment' }, body: 'bytes' })
+    })
+    const urls: string[] = []
+    page.on('download', (download) => urls.push(download.url()))
+    await page.goto('/#/files')
+    await page.getByRole('button', { name: 'History' }).click()
+    await page.getByLabel('Select all files').check()
+    await page.getByRole('button', { name: 'Actions' }).click()
+    await page.getByRole('button', { name: 'Download Selected' }).click()
+    await expect(page.getByTestId('notification-list')).toContainText('too much for one zip')
+    await expect.poll(() => urls.length, { timeout: 10_000 }).toBe(3)
+    expect(urls.filter((url) => url.endsWith('part-a.bin?download=true'))).toHaveLength(1)
+    expect(urls.filter((url) => url.endsWith('part-b.bin?download=true'))).toHaveLength(1)
+    expect(urls.filter((url) => url.startsWith('blob:'))).toHaveLength(1)
+    expect(sniffs).toEqual(['bytes=0-15', 'bytes=0-15'])
+    await expect(page.getByTestId('notification-list')).toContainText('1 of 4 download(s) could not be started', { timeout: 10_000 })
+  })
+
+  test('admin media above the blob limit offers a download instead of a preview', async ({ page }) => {
+    await signInAsAdmin(page)
+    await mockAdminApi(page)
+    const hugeRow = {
+      path: 'files/huge.mp4', owner: 'user-1', file_name: 'huge.mp4', display_name: 'huge.mp4', uploader: 'user-1', source: 'WebUI',
+      size_bytes: 7 * GIB, created_at: 1_775_100_100, expires_at: null, expired: false, content_type: 'video/mp4',
+    }
+    const seen: string[] = []
+    await page.route('**/auth/admin/uploads**', async (route) => {
+      if (route.request().url().includes('/content')) return route.fallback()
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([hugeRow]) })
+    })
+    await page.route('**/auth/admin/uploads/content?path=files%2Fhuge.mp4', async (route) => {
+      expect(route.request().headers().authorization).toBe('Bearer admin-jwt')
+      await rangedFile('video/mp4', Buffer.alloc(64), 7 * GIB, seen)(route)
+    })
+    await page.goto('/admin')
+    await page.getByRole('button', { name: 'Uploads', exact: true }).click()
+    await page.getByRole('button', { name: 'huge.mp4', exact: true }).click()
+    const tooLarge = page.getByTestId('preview-too-large')
+    await expect(tooLarge).toContainText('Too large to preview here')
+    await expect(tooLarge.getByRole('button', { name: 'Download file' })).toBeVisible()
+    expect(seen).toEqual(['bytes=0-15'])
+  })
+
+  test('upload failures read as sentences rather than response bodies', async ({ page }) => {
+    await signInWithToken(page)
+    const responses: Array<[number, string, string, string]> = [
+      [413, 'text/html', '<html><body>413 Request Entity Too Large</body></html>', 'too large for the server'],
+      [429, 'application/json', '{"code":"rate_limited","detail":"too many concurrent uploads"}', 'Too many uploads'],
+      [507, 'application/json', '{"code":"server_error","detail":"upload directory size limit exceeded"}', 'out of storage space'],
+      [409, 'application/json', '{"code":"conflict","detail":"file already exists"}', 'file already exists'],
+      [500, 'text/html', '<!doctype html><h1>Bad</h1>', 'Upload failed (HTTP 500)'],
+    ]
+    let current = responses[0]
+    await page.route('**/api/', async (route) => {
+      if (route.request().method() !== 'POST') return route.fallback()
+      await route.fulfill({ status: current[0], contentType: current[1], body: current[2] })
+    })
+    await page.goto('/#/files')
+    const input = page.locator('input[type="file"]')
+    for (const response of responses) {
+      current = response
+      await input.setInputFiles({ name: `${response[0]}.txt`, mimeType: 'text/plain', buffer: Buffer.from('x') })
+      await expect(page.getByTestId('notification-list')).toContainText(response[3])
+      await expect(page.getByTestId('notification-list')).not.toContainText('{"code"')
+      await expect(page.getByTestId('notification-list')).not.toContainText('<html')
+      await page.getByTestId('clear-notifications').click()
+    }
+
+    await page.unroute('**/api/')
+    await page.route('**/api/', async (route) => route.abort('connectionreset'))
+    await input.setInputFiles({ name: 'lost.txt', mimeType: 'text/plain', buffer: Buffer.from('x') })
+    await expect(page.getByTestId('notification-list')).toContainText('Connection lost during upload')
+  })
+
+  test('the upload shows a server-side phase after the last byte', async ({ page }) => {
+    await signInWithToken(page)
+    await mockClipboard(page)
+    // A real socket: Playwright's route interception swallows XHR upload events.
+    let respond = () => {}
+    const received = new Promise<void>((resolve) => { respond = resolve })
+    let finishUpload = () => {}
+    const server = createServer((request, response) => {
+      response.setHeader('Access-Control-Allow-Origin', '*')
+      response.setHeader('Access-Control-Allow-Headers', '*')
+      if (request.method === 'OPTIONS') {
+        response.writeHead(204).end()
+        return
+      }
+      request.resume()
+      request.on('end', () => {
+        respond()
+        finishUpload = () => response.writeHead(200, { 'Content-Type': 'text/plain' }).end(`${APP_ORIGIN}/held.bin`)
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      await page.addInitScript((base) => localStorage.setItem('rp_api_base', base), `http://127.0.0.1:${port}`)
+      await page.goto('/#/files')
+      await page.locator('input[type="file"]').setInputFiles({ name: 'held.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(256 * 1024) })
+      await received
+      await expect(page.getByTestId('upload-progress')).toContainText('Finishing on the server')
+      finishUpload()
+      await expect(page.getByTestId('share-row')).toBeVisible()
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  test('files over the limit are refused before any upload, per file', async ({ page }) => {
+    await signInWithToken(page)
+    await mockClipboard(page)
+    await mockUploadLimit(page, { file_size_limit_bytes: 1024, file_size_limit_unlimited: false })
+    const posted: string[] = []
+    await page.route('**/api/', async (route) => {
+      if (route.request().method() !== 'POST') return route.fallback()
+      posted.push(route.request().postData() ?? '')
+      await route.fulfill({ status: 200, contentType: 'text/plain', body: `${APP_ORIGIN}/small.txt` })
+    })
+    await page.goto('/#/files')
+    await expect(page.locator('.upload-limit-note')).toBeVisible()
+    await page.locator('input[type="file"]').setInputFiles([
+      { name: 'big.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(2048) },
+      { name: 'small.txt', mimeType: 'text/plain', buffer: Buffer.from('fits') },
+    ])
+    await expect(page.getByTestId('notification-list')).toContainText('big.bin (2.0 KiB) exceeds the 1.0 KiB file size limit')
+    await expect(page.getByTestId('share-row')).toHaveCount(1)
+    expect(posted).toHaveLength(1)
+
+    // Drag and drop takes the same route.
+    await page.getByTestId('clear-notifications').click()
+    const transfer = await page.evaluateHandle(() => {
+      const data = new DataTransfer()
+      data.items.add(new File([new Uint8Array(4096)], 'dropped.bin'))
+      return data
+    })
+    await page.locator('.upload-zone').dispatchEvent('drop', { dataTransfer: transfer })
+    await expect(page.getByTestId('notification-list')).toContainText('dropped.bin (4.0 KiB) exceeds')
+    expect(posted).toHaveLength(1)
+  })
+
+  test('encrypted files are measured with their overhead against the limit', async ({ page }) => {
+    await signInWithToken(page)
+    await mockUploadLimit(page, { file_size_limit_bytes: 1024, file_size_limit_unlimited: false })
+    let posted = false
+    await page.route('**/api/', async (route) => {
+      if (route.request().method() === 'POST') posted = true
+      await route.fallback()
+    })
+    await page.goto('/#/files')
+    await expect(page.locator('.upload-limit-note')).toBeVisible()
+    await page.getByTestId('encrypt-toggle').click()
+    await page.locator('input[type="file"]').setInputFiles({ name: 'edge.bin', buffer: Buffer.alloc(1020) })
+    await expect(page.getByTestId('notification-list')).toContainText('once encrypted')
+    expect(posted).toBe(false)
+  })
+
+  test('an unlimited deployment ignores a leftover byte limit', async ({ page }) => {
+    await signInWithToken(page)
+    await mockClipboard(page)
+    await mockUploadLimit(page, { file_size_limit_bytes: 1024, file_size_limit_unlimited: true })
+    await page.route('**/api/', async (route) => {
+      if (route.request().method() !== 'POST') return route.fallback()
+      await route.fulfill({ status: 200, contentType: 'text/plain', body: `${APP_ORIGIN}/big.bin` })
+    })
+    await page.goto('/#/files')
+    await page.locator('input[type="file"]').setInputFiles({ name: 'big.bin', buffer: Buffer.alloc(2048) })
+    await expect(page.getByTestId('share-row')).toBeVisible()
+    await expect(page.locator('.upload-limit-note')).toHaveCount(0)
+  })
 })

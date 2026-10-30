@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { formatGigabytes, publicSiteOrigin, uploadFile, uploadText, type UploadProgress } from '../lib/api'
+import { formatGigabytes, publicSiteOrigin, uploadFile, uploadLimitError, uploadText, type UploadProgress } from '../lib/api'
 import { supportsBrowserEncryption } from '../lib/e2ee'
 import ExpirySelector from './ExpirySelector.vue'
 import { defaultExpiryValue, isValidExpiryValue, type ExpiryValue } from '../lib/expiry'
@@ -34,7 +34,16 @@ const browserEncryptionReady = supportsBrowserEncryption()
 let shareLinkId = 0
 const notificationStore = useNotificationStore()
 const { publicSettings, refreshPublicSettings } = usePublicSettings()
-const fileSizeLimitLabel = computed(() => publicSettings.value.file_size_limit_bytes > 0 ? formatGigabytes(publicSettings.value.file_size_limit_bytes) : '')
+const fileSizeLimitLabel = computed(() => {
+  const { file_size_limit_bytes: limit, file_size_limit_unlimited: unlimited } = publicSettings.value
+  return limit > 0 && !unlimited ? formatGigabytes(limit) : ''
+})
+const uploadPhaseLabels: Record<UploadProgress['phase'], string> = {
+  encrypting: 'Encrypting',
+  uploading: 'Uploading',
+  processing: 'Finishing on the server…',
+  complete: 'Complete',
+}
 void refreshPublicSettings()
 
 watch(keepFileName, (value) => {
@@ -119,6 +128,9 @@ async function handleFiles(files: FileList | File[]) {
   const shouldKeepFileName = keepFileName.value
   const selectedExpiry = expiry.value === 'never' ? undefined : expiry.value
   const arr = Array.from(files)
+  await refreshPublicSettings()
+  // Never refuse a file on a limit an admin may have raised since this page loaded.
+  if (arr.some((f) => uploadLimitError(f, mode !== 'none'))) await refreshPublicSettings(true)
   for (const f of arr) {
     try {
       uploadProgress.value = { phase: mode !== 'none' ? 'encrypting' : 'uploading', percent: mode !== 'none' ? 0 : 1 }
@@ -464,8 +476,8 @@ function onPasteAreaLongPressCancel() {
 
       <div v-if="uploadProgress" class="upload-progress" data-testid="upload-progress">
         <div class="progress-row">
-          <span>{{ uploadProgress.phase === 'encrypting' ? 'Encrypting' : uploadProgress.phase === 'complete' ? 'Complete' : 'Uploading' }}</span>
-          <span>{{ uploadProgress.percent }}%</span>
+          <span>{{ uploadPhaseLabels[uploadProgress.phase] }}</span>
+          <span v-if="uploadProgress.phase !== 'processing'">{{ uploadProgress.percent }}%</span>
         </div>
         <div class="progress-track" role="progressbar" :aria-valuenow="uploadProgress.percent" aria-valuemin="0" aria-valuemax="100">
           <div class="progress-fill" :style="{ width: `${uploadProgress.percent}%` }"></div>

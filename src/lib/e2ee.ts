@@ -1,8 +1,27 @@
-const MAGIC = 'RPENC1\n'
 import { encodeFileTokenFromName, fileIdFromFileName } from './fileTokens'
 
-const MAGIC_BYTES = new TextEncoder().encode(MAGIC)
+const MAGIC_V1_BYTES = new TextEncoder().encode('RPENC1\n')
+const MAGIC_V2_BYTES = new TextEncoder().encode('RPENC2\n')
+const MAGIC_LENGTH = MAGIC_V1_BYTES.byteLength
+const HEADER_LENGTH_BYTES = 4
 const MAX_HEADER_BYTES = 16 * 1024
+// v2 layout: magic | uint32 BE header length | header JSON | sealed chunks.
+// Every chunk is AES-GCM sealed separately with the nonce
+// noncePrefix (7) | uint32 BE chunk counter (4) | final flag (1) and the whole
+// serialized prefix as additionalData, so truncation, reordering, substitution
+// and header edits all fail authentication.
+const V2_ALG = 'AES-GCM-STREAM'
+const V2_CHUNK_BYTES = 4 * 1024 * 1024
+const V2_MAX_CHUNK_BYTES = 64 * 1024 * 1024
+const V2_NONCE_PREFIX_BYTES = 7
+const V2_MAX_CHUNKS = 2 ** 32
+const GCM_TAG_BYTES = 16
+const BLOB_MERGE_BYTES = 64 * 1024 * 1024
+/** Enough for the header and first chunk of anything this app writes. */
+export const ENCRYPTED_PREFIX_BYTES = MAGIC_LENGTH + HEADER_LENGTH_BYTES + MAX_HEADER_BYTES + V2_CHUNK_BYTES + GCM_TAG_BYTES
+const WRONG_KEY_MESSAGE = 'Decryption failed. The key or password is incorrect.'
+const CORRUPTED_MESSAGE = 'Decryption failed. The encrypted file is corrupted or incomplete.'
+const BLOB_STORAGE_MESSAGE = 'The browser could not hold this file in temporary storage. Private windows have a low limit, and a browser that just started may need a few seconds. Try again in a normal window, or free up disk space.'
 const KEY_STORAGE = 'rp_e2ee_keys'
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
@@ -20,6 +39,15 @@ interface EncryptedHeader extends EncryptedMetadata {
   alg: 'AES-GCM'
   iv: string
 }
+
+interface EncryptedHeaderV2 extends EncryptedMetadata {
+  v: 2
+  alg: typeof V2_ALG
+  chunkSize: number
+  noncePrefix: string
+}
+
+export type CryptoProgress = (percent: number) => void
 
 interface StoredKey extends EncryptedMetadata {
   key: string
@@ -48,12 +76,67 @@ function requireBrowserEncryption(): void {
   throw new Error('Browser encryption requires HTTPS or localhost.')
 }
 
-function hasMagicBytes(payload: Uint8Array): boolean {
-  if (payload.byteLength < MAGIC_BYTES.byteLength) return false
-  for (let i = 0; i < MAGIC_BYTES.byteLength; i += 1) {
-    if (payload[i] !== MAGIC_BYTES[i]) return false
+function hasMagicBytes(payload: Uint8Array, magic: Uint8Array): boolean {
+  if (payload.byteLength < magic.byteLength) return false
+  for (let i = 0; i < magic.byteLength; i += 1) {
+    if (payload[i] !== magic[i]) return false
   }
   return true
+}
+
+/** True when `prefix` (the first bytes of a payload) starts with a known format magic. */
+export function hasEncryptedMagic(prefix: Uint8Array): boolean {
+  return hasMagicBytes(prefix, MAGIC_V1_BYTES) || hasMagicBytes(prefix, MAGIC_V2_BYTES)
+}
+
+/** Smallest possible stored size of `size` plaintext bytes once encrypted. */
+export function minimumEncryptedSize(size: number): number {
+  const chunks = Math.max(1, Math.ceil(size / V2_CHUNK_BYTES))
+  return size + MAGIC_LENGTH + HEADER_LENGTH_BYTES + chunks * GCM_TAG_BYTES
+}
+
+/**
+ * Collects large output in Blob parts, merging them regularly so the bytes
+ * leave the JS heap (browsers spill Blobs to disk).
+ */
+export class BlobSpool {
+  private parts: BlobPart[] = []
+  private pendingBytes = 0
+
+  append(part: Uint8Array) {
+    this.parts.push(part as BlobPart)
+    this.pendingBytes += part.byteLength
+    if (this.pendingBytes < BLOB_MERGE_BYTES) return
+    this.parts = [new Blob(this.parts)]
+    this.pendingBytes = 0
+  }
+
+  async finish(type: string): Promise<Blob> {
+    const blob = new Blob(this.parts, { type })
+    this.parts = []
+    this.pendingBytes = 0
+    // A Blob over the browser's storage quota is only reported when it is read.
+    try {
+      await blob.slice(-1).arrayBuffer()
+    } catch (error) {
+      console.error('Blob storage failed', { size: blob.size, error })
+      throw new Error(BLOB_STORAGE_MESSAGE)
+    }
+    return blob
+  }
+}
+
+// Not setTimeout/requestAnimationFrame: both are throttled or paused in
+// background tabs, which would stall a long encryption to a crawl.
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel()
+    channel.port1.onmessage = () => {
+      channel.port1.close()
+      resolve()
+    }
+    channel.port2.postMessage(null)
+  })
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -162,6 +245,20 @@ function normalizeStoredKey(value: unknown, fallbackName: string): StoredKey | n
   }
 }
 
+function parseHeaderMetadata(header: Record<string, unknown>): EncryptedMetadata {
+  const type = typeof header.type === 'string' && header.type.trim()
+    ? header.type
+    : 'application/octet-stream'
+  const size = Number.isFinite(header.size) && Number(header.size) >= 0 ? Number(header.size) : 0
+  return {
+    name: typeof header.name === 'string' && header.name ? header.name : 'decrypted-file',
+    type,
+    size,
+    createdAt: typeof header.createdAt === 'string' ? header.createdAt : '',
+    uploader: typeof header.uploader === 'string' && header.uploader ? header.uploader : 'Unknown (token user)',
+  }
+}
+
 function parseEncryptedHeader(value: unknown): EncryptedHeader {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Encrypted file header is invalid')
   const header = value as Record<string, unknown>
@@ -169,20 +266,22 @@ function parseEncryptedHeader(value: unknown): EncryptedHeader {
   if (typeof header.iv !== 'string' || !BASE64URL_RE.test(header.iv)) {
     throw new Error('Encrypted file header is invalid')
   }
-  const type = typeof header.type === 'string' && header.type.trim()
-    ? header.type
-    : 'application/octet-stream'
-  const size = Number.isFinite(header.size) && Number(header.size) >= 0 ? Number(header.size) : 0
-  return {
-    v: 1,
-    alg: 'AES-GCM',
-    iv: header.iv,
-    name: typeof header.name === 'string' && header.name ? header.name : 'decrypted-file',
-    type,
-    size,
-    createdAt: typeof header.createdAt === 'string' ? header.createdAt : '',
-    uploader: typeof header.uploader === 'string' && header.uploader ? header.uploader : 'Unknown (token user)',
+  return { v: 1, alg: 'AES-GCM', iv: header.iv, ...parseHeaderMetadata(header) }
+}
+
+function parseEncryptedHeaderV2(value: unknown): EncryptedHeaderV2 {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Encrypted file header is invalid')
+  const header = value as Record<string, unknown>
+  if (header.v !== 2 || header.alg !== V2_ALG) throw new Error('Unsupported encrypted file format')
+  const { chunkSize, noncePrefix } = header
+  if (typeof chunkSize !== 'number' || !Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > V2_MAX_CHUNK_BYTES) {
+    throw new Error('Encrypted file header is invalid')
   }
+  if (typeof noncePrefix !== 'string' || !BASE64URL_RE.test(noncePrefix)
+    || base64UrlToBytes(noncePrefix).byteLength !== V2_NONCE_PREFIX_BYTES) {
+    throw new Error('Encrypted file header is invalid')
+  }
+  return { v: 2, alg: V2_ALG, chunkSize, noncePrefix, ...parseHeaderMetadata(header) }
 }
 
 function normalizeFileName(fileName: string): string {
@@ -197,60 +296,160 @@ function encodePath(fileName: string): string {
   return normalizeFileName(fileName).split('/').map(sanitizePathSegment).join('/')
 }
 
-export async function encryptFile(file: File, uploader: string): Promise<EncryptionResult> {
-  requireBrowserEncryption()
-  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])
-  const rawKey = bytesToBase64Url(new Uint8Array(await crypto.subtle.exportKey('raw', key)))
-  const iv = crypto.getRandomValues(new Uint8Array(12))
-  const metadata: EncryptedMetadata = {
+function streamNonce(prefix: Uint8Array, counter: number, final: boolean): Uint8Array<ArrayBuffer> {
+  if (counter >= V2_MAX_CHUNKS) throw new Error('File is too large to encrypt')
+  const nonce = new Uint8Array(V2_NONCE_PREFIX_BYTES + 5)
+  nonce.set(prefix)
+  new DataView(nonce.buffer).setUint32(V2_NONCE_PREFIX_BYTES, counter)
+  nonce[nonce.byteLength - 1] = final ? 1 : 0
+  return nonce
+}
+
+function reportProgress(onProgress: CryptoProgress | undefined, done: number, total: number, last: { percent: number }) {
+  if (!onProgress) return
+  const percent = total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : 100
+  if (percent === last.percent) return
+  last.percent = percent
+  onProgress(percent)
+}
+
+function fileMetadata(file: File, uploader: string): EncryptedMetadata {
+  return {
     name: file.name,
     type: file.type || 'application/octet-stream',
     size: file.size,
     createdAt: new Date().toISOString(),
     uploader,
   }
-  const header: EncryptedHeader = {
-    v: 1,
-    alg: 'AES-GCM',
-    iv: bytesToBase64Url(iv),
+}
+
+async function sealFile(file: File, key: CryptoKey, metadata: EncryptedMetadata, onProgress?: CryptoProgress): Promise<Blob> {
+  // Each file has its own key (random, or derived with a fresh salt), and the
+  // counter is unique per chunk, so a nonce can never repeat under one key.
+  const noncePrefix = crypto.getRandomValues(new Uint8Array(V2_NONCE_PREFIX_BYTES))
+  const header: EncryptedHeaderV2 = {
+    v: 2,
+    alg: V2_ALG,
+    chunkSize: V2_CHUNK_BYTES,
+    noncePrefix: bytesToBase64Url(noncePrefix),
     ...metadata,
   }
   const headerBytes = new TextEncoder().encode(JSON.stringify(header))
-  const headerLength = new Uint8Array(4)
-  new DataView(headerLength.buffer).setUint32(0, headerBytes.byteLength)
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, await file.arrayBuffer())
+  if (headerBytes.byteLength > MAX_HEADER_BYTES) throw new Error('File name is too long to encrypt')
+  const prefix = new Uint8Array(MAGIC_LENGTH + HEADER_LENGTH_BYTES + headerBytes.byteLength)
+  prefix.set(MAGIC_V2_BYTES)
+  new DataView(prefix.buffer).setUint32(MAGIC_LENGTH, headerBytes.byteLength)
+  prefix.set(headerBytes, MAGIC_LENGTH + HEADER_LENGTH_BYTES)
 
+  const spool = new BlobSpool()
+  spool.append(prefix)
+  const chunkCount = Math.max(1, Math.ceil(file.size / V2_CHUNK_BYTES))
+  const progress = { percent: -1 }
+  reportProgress(onProgress, 0, chunkCount, progress)
+  for (let index = 0; index < chunkCount; index += 1) {
+    const start = index * V2_CHUNK_BYTES
+    const plaintext = await file.slice(start, start + V2_CHUNK_BYTES).arrayBuffer()
+    const sealed = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: streamNonce(noncePrefix, index, index === chunkCount - 1), additionalData: prefix },
+      key,
+      plaintext,
+    )
+    spool.append(new Uint8Array(sealed))
+    reportProgress(onProgress, index + 1, chunkCount, progress)
+    await yieldToEventLoop()
+  }
+  return spool.finish('application/octet-stream')
+}
+
+export async function encryptFile(file: File, uploader: string, onProgress?: CryptoProgress): Promise<EncryptionResult> {
+  requireBrowserEncryption()
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])
+  const rawKey = bytesToBase64Url(new Uint8Array(await crypto.subtle.exportKey('raw', key)))
+  const metadata = fileMetadata(file, uploader)
   return {
-    blob: new Blob([MAGIC_BYTES, headerLength, headerBytes, ciphertext], { type: 'application/octet-stream' }),
+    blob: await sealFile(file, key, metadata, onProgress),
     key: rawKey,
     metadata,
   }
 }
 
-async function decryptBlobWithKey(blob: Blob, key: CryptoKey): Promise<DecryptionResult> {
-  requireBrowserEncryption()
-  const payload = new Uint8Array(await blob.arrayBuffer())
-  if (!hasMagicBytes(payload)) {
-    throw new Error('This file is not a supported encrypted file')
-  }
-  if (payload.byteLength < MAGIC_BYTES.byteLength + 4) {
-    throw new Error('Encrypted file header is incomplete')
+async function openChunkedBlob(blob: Blob, key: CryptoKey, head: Uint8Array, onProgress?: CryptoProgress): Promise<DecryptionResult> {
+  const { header, bodyOffset } = readHeader(head, parseEncryptedHeaderV2)
+  const additionalData = head.slice(0, bodyOffset)
+  const noncePrefix = base64UrlToBytes(header.noncePrefix)
+  const sealedChunkBytes = header.chunkSize + GCM_TAG_BYTES
+  const bodyBytes = blob.size - bodyOffset
+  // The writer always ends on a non-empty final chunk, except for an empty
+  // plaintext which is one lone tag.
+  const chunkCount = Math.max(1, Math.ceil(bodyBytes / sealedChunkBytes))
+  const finalChunkBytes = bodyBytes - (chunkCount - 1) * sealedChunkBytes
+  if (finalChunkBytes < GCM_TAG_BYTES || (chunkCount > 1 && finalChunkBytes === GCM_TAG_BYTES)) {
+    throw new Error(CORRUPTED_MESSAGE)
   }
 
-  const headerOffset = MAGIC_BYTES.byteLength + 4
-  const headerLength = new DataView(payload.buffer, MAGIC_BYTES.byteLength, 4).getUint32(0)
+  const spool = new BlobSpool()
+  const progress = { percent: -1 }
+  let plaintextBytes = 0
+  reportProgress(onProgress, 0, chunkCount, progress)
+  for (let index = 0; index < chunkCount; index += 1) {
+    const start = bodyOffset + index * sealedChunkBytes
+    const sealed = await blob.slice(start, start + sealedChunkBytes).arrayBuffer()
+    let plaintext: ArrayBuffer
+    try {
+      plaintext = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: streamNonce(noncePrefix, index, index === chunkCount - 1), additionalData },
+        key,
+        sealed,
+      )
+    } catch {
+      throw new Error(index === 0 ? WRONG_KEY_MESSAGE : CORRUPTED_MESSAGE)
+    }
+    plaintextBytes += plaintext.byteLength
+    spool.append(new Uint8Array(plaintext))
+    reportProgress(onProgress, index + 1, chunkCount, progress)
+    await yieldToEventLoop()
+  }
+  if (plaintextBytes !== header.size) throw new Error(CORRUPTED_MESSAGE)
+  const metadata = {
+    name: header.name,
+    type: header.type,
+    size: header.size,
+    createdAt: header.createdAt,
+    uploader: header.uploader,
+  }
+  return { blob: await spool.finish(metadata.type), metadata }
+}
+
+function readHeader<T>(payload: Uint8Array, parse: (value: unknown) => T): { header: T; bodyOffset: number } {
+  if (payload.byteLength < MAGIC_LENGTH + HEADER_LENGTH_BYTES) {
+    throw new Error('Encrypted file header is incomplete')
+  }
+  const headerOffset = MAGIC_LENGTH + HEADER_LENGTH_BYTES
+  const headerLength = new DataView(payload.buffer, payload.byteOffset + MAGIC_LENGTH, HEADER_LENGTH_BYTES).getUint32(0)
   if (!headerLength || headerLength > MAX_HEADER_BYTES || headerOffset + headerLength > payload.byteLength) {
     throw new Error('Encrypted file header is invalid')
   }
   const headerBytes = payload.subarray(headerOffset, headerOffset + headerLength)
-  let header: EncryptedHeader
   try {
-    header = parseEncryptedHeader(JSON.parse(new TextDecoder().decode(headerBytes)))
+    return { header: parse(JSON.parse(new TextDecoder().decode(headerBytes))), bodyOffset: headerOffset + headerLength }
   } catch (error) {
-    if (error instanceof Error) throw error
+    if (error instanceof Error && !(error instanceof SyntaxError)) throw error
     throw new Error('Encrypted file header is invalid')
   }
-  const ciphertext = payload.subarray(headerOffset + headerLength)
+}
+
+async function decryptBlobWithKey(blob: Blob, key: CryptoKey, onProgress?: CryptoProgress): Promise<DecryptionResult> {
+  requireBrowserEncryption()
+  const head = new Uint8Array(await blob.slice(0, MAGIC_LENGTH + HEADER_LENGTH_BYTES + MAX_HEADER_BYTES).arrayBuffer())
+  if (hasMagicBytes(head, MAGIC_V2_BYTES)) return openChunkedBlob(blob, key, head, onProgress)
+  if (!hasMagicBytes(head, MAGIC_V1_BYTES)) {
+    throw new Error('This file is not a supported encrypted file')
+  }
+
+  // Existing v1 share links: one AES-GCM message, so it has to be read whole.
+  const payload = new Uint8Array(await blob.arrayBuffer())
+  const { header, bodyOffset } = readHeader(payload, parseEncryptedHeader)
+  const ciphertext = payload.subarray(bodyOffset)
   if (!ciphertext.byteLength) throw new Error('Encrypted payload is empty')
   let plaintext: ArrayBuffer
   try {
@@ -260,7 +459,7 @@ async function decryptBlobWithKey(blob: Blob, key: CryptoKey): Promise<Decryptio
       ciphertext as unknown as BufferSource,
     )
   } catch {
-    throw new Error('Decryption failed. The key or password is incorrect.')
+    throw new Error(WRONG_KEY_MESSAGE)
   }
   const metadata = {
     name: header.name,
@@ -276,9 +475,50 @@ async function decryptBlobWithKey(blob: Blob, key: CryptoKey): Promise<Decryptio
   }
 }
 
-export async function decryptEncryptedBlob(blob: Blob, rawKey: string): Promise<DecryptionResult> {
+export type DecryptionSecret = { rawKey: string } | { password: string; salt: string }
+
+/** Prepares a key once, so verifying and decrypting don't each run PBKDF2. */
+export function resolveDecryptionKey(secret: DecryptionSecret): Promise<CryptoKey> {
+  if ('rawKey' in secret) return importAesKey(secret.rawKey)
+  return deriveKeyFromPassword(secret.password, base64UrlToBytes(secret.salt))
+}
+
+/** Decrypts with a key from resolveDecryptionKey(). */
+export function decryptBlobWithCryptoKey(blob: Blob, key: CryptoKey, onProgress?: CryptoProgress): Promise<DecryptionResult> {
+  return decryptBlobWithKey(blob, key, onProgress)
+}
+
+/**
+ * Rejects a wrong key from the start of a payload alone. `complete` says the
+ * prefix is the whole file. v1 is one GCM message, so it can only be checked
+ * whole; a v2 first chunk beyond the prefix (a chunkSize this app never writes)
+ * is left to the full decrypt too, since the header must not choose how much
+ * gets fetched.
+ */
+export async function verifyEncryptedPrefix(prefix: Uint8Array, key: CryptoKey, complete: boolean): Promise<void> {
+  requireBrowserEncryption()
+  if (!hasMagicBytes(prefix, MAGIC_V2_BYTES)) return
+  const { header, bodyOffset } = readHeader(prefix, parseEncryptedHeaderV2)
+  const isFinal = header.size <= header.chunkSize
+  const sealedBytes = Math.min(header.size, header.chunkSize) + GCM_TAG_BYTES
+  if (prefix.byteLength - bodyOffset < sealedBytes) {
+    if (complete) throw new Error(CORRUPTED_MESSAGE)
+    return
+  }
+  try {
+    await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: streamNonce(base64UrlToBytes(header.noncePrefix), 0, isFinal), additionalData: prefix.slice(0, bodyOffset) },
+      key,
+      prefix.slice(bodyOffset, bodyOffset + sealedBytes),
+    )
+  } catch {
+    throw new Error(WRONG_KEY_MESSAGE)
+  }
+}
+
+export async function decryptEncryptedBlob(blob: Blob, rawKey: string, onProgress?: CryptoProgress): Promise<DecryptionResult> {
   const key = await importAesKey(rawKey)
-  return decryptBlobWithKey(blob, key)
+  return decryptBlobWithKey(blob, key, onProgress)
 }
 
 async function deriveKeyFromPassword(password: string, salt: Uint8Array): Promise<CryptoKey> {
@@ -305,46 +545,28 @@ export interface PasswordEncryptionResult {
   metadata: EncryptedMetadata
 }
 
-export async function encryptFileWithPassword(file: File, password: string, uploader: string): Promise<PasswordEncryptionResult> {
+export async function encryptFileWithPassword(file: File, password: string, uploader: string, onProgress?: CryptoProgress): Promise<PasswordEncryptionResult> {
   requireBrowserEncryption()
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const saltStr = bytesToBase64Url(salt)
   const key = await deriveKeyFromPassword(password, salt)
-  const iv = crypto.getRandomValues(new Uint8Array(12))
-  const metadata: EncryptedMetadata = {
-    name: file.name,
-    type: file.type || 'application/octet-stream',
-    size: file.size,
-    createdAt: new Date().toISOString(),
-    uploader,
-  }
-  const header: EncryptedHeader = {
-    v: 1,
-    alg: 'AES-GCM',
-    iv: bytesToBase64Url(iv),
-    ...metadata,
-  }
-  const headerBytes = new TextEncoder().encode(JSON.stringify(header))
-  const headerLength = new Uint8Array(4)
-  new DataView(headerLength.buffer).setUint32(0, headerBytes.byteLength)
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, await file.arrayBuffer())
+  const metadata = fileMetadata(file, uploader)
   return {
-    blob: new Blob([MAGIC_BYTES, headerLength, headerBytes, ciphertext], { type: 'application/octet-stream' }),
+    blob: await sealFile(file, key, metadata, onProgress),
     salt: saltStr,
     metadata,
   }
 }
 
-export async function decryptBlobWithPassword(blob: Blob, password: string, salt: string): Promise<DecryptionResult> {
+export async function decryptBlobWithPassword(blob: Blob, password: string, salt: string, onProgress?: CryptoProgress): Promise<DecryptionResult> {
   requireBrowserEncryption()
   const saltBytes = base64UrlToBytes(salt)
   const key = await deriveKeyFromPassword(password, saltBytes)
-  return decryptBlobWithKey(blob, key)
+  return decryptBlobWithKey(blob, key, onProgress)
 }
 
 export async function isEncryptedBlob(blob: Blob): Promise<boolean> {
-  const prefix = new Uint8Array(await blob.slice(0, MAGIC_BYTES.byteLength).arrayBuffer())
-  return hasMagicBytes(prefix)
+  return hasEncryptedMagic(new Uint8Array(await blob.slice(0, MAGIC_LENGTH).arrayBuffer()))
 }
 
 export function rememberEncryptedFile(fileName: string, key: string, metadata: EncryptedMetadata, origin: string) {

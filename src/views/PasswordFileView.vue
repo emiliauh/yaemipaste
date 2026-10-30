@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { browserFileUrl, decodeFileToken, displayUploaderName, downloadFileUrl, fileUrl, formatBytes, publicSiteOrigin, resolveFileName } from '../lib/api'
-import { decryptBlobWithPassword, isEncryptedBlob, rememberEncryptedFile, type EncryptedMetadata } from '../lib/e2ee'
+import { decryptBlobWithCryptoKey, rememberEncryptedFile, resolveDecryptionKey, type EncryptedMetadata } from '../lib/e2ee'
+import { fetchEncryptedPrefix, readFullPayload, verifyPrefixKey, type PayloadPrefix } from '../lib/filePayload'
 import { usePublicSettings } from '../lib/publicSettings'
 
 const route = useRoute()
@@ -26,6 +27,9 @@ const textPreview = ref('')
 const metadata = ref<EncryptedMetadata | null>(null)
 const decrypted = ref(false)
 const resolvedFileName = ref('')
+const textPreviewTruncated = ref(false)
+const TEXT_PREVIEW_BYTES = 256 * 1024
+const TEXT_PREVIEW_CHARS = 32_000
 
 const isImage = computed(() => metadata.value?.type.startsWith('image/') ?? false)
 const isVideo = computed(() => metadata.value?.type.startsWith('video/') ?? false)
@@ -36,17 +40,18 @@ function clearObjectUrl() {
   objectUrl.value = ''
 }
 
-async function downloadPayload(): Promise<Blob> {
+async function downloadPayload(key: CryptoKey): Promise<Blob> {
   const attempts = [fileUrl(resolvedFileName.value), downloadFileUrl(resolvedFileName.value), browserFileUrl(resolvedFileName.value)]
-  const timeoutMs = 12_000
+  // Covers reading the first chunk, so it has to allow for a slow connection.
+  const timeoutMs = 60_000
   let sawNotFound = false
 
   for (const url of attempts) {
     const controller = new AbortController()
     const timeout = window.setTimeout(() => controller.abort(), timeoutMs)
-    let response: Response
+    let probe: PayloadPrefix
     try {
-      response = await fetch(url, { cache: 'no-store', signal: controller.signal })
+      probe = await fetchEncryptedPrefix(url, { signal: controller.signal })
     } catch (fetchError) {
       window.clearTimeout(timeout)
       if (fetchError instanceof DOMException && fetchError.name === 'AbortError') continue
@@ -54,16 +59,19 @@ async function downloadPayload(): Promise<Blob> {
     }
     window.clearTimeout(timeout)
 
-    if (!response.ok) {
-      if (response.status === 404) sawNotFound = true
+    if (!probe.ok) {
+      if (probe.status === 404) sawNotFound = true
       continue
     }
 
-    const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+    const contentType = probe.contentType.toLowerCase()
     if (contentType.includes('text/html') || contentType.includes('application/json')) continue
+    if (!probe.encrypted) continue
 
-    const payload = await response.blob()
-    if (await isEncryptedBlob(payload)) return payload
+    await verifyPrefixKey(probe, key)
+    return readFullPayload(url, probe, {}, (percent) => {
+      decryptStatus.value = `Downloading encrypted payload… ${percent}%`
+    })
   }
   if (sawNotFound) throw new Error('File not found or expired')
   throw new Error('Could not load encrypted payload. Please try again.')
@@ -80,21 +88,25 @@ async function decrypt() {
   }
   error.value = ''
   decrypting.value = true
-  decryptStatus.value = 'Downloading encrypted payload…'
+  decryptStatus.value = 'Deriving decryption key…'
   try {
     await refreshPublicSettings()
     resolvedFileName.value = await resolveFileName(fileName.value)
-    const payload = await downloadPayload()
-    decryptStatus.value = 'Deriving decryption key…'
-    await new Promise((resolve) => window.setTimeout(resolve, 0))
+    const key = await resolveDecryptionKey({ password: password.value, salt: salt.value })
+    decryptStatus.value = 'Checking password…'
+    const payload = await downloadPayload(key)
     decryptStatus.value = 'Decrypting file…'
-    const result = await decryptBlobWithPassword(payload, password.value, salt.value)
+    const result = await decryptBlobWithCryptoKey(payload, key, (percent) => {
+      decryptStatus.value = `Decrypting file… ${percent}%`
+    })
     clearObjectUrl()
     metadata.value = result.metadata
     rememberEncryptedFile(resolvedFileName.value, `pw:${salt.value}`, result.metadata, publicSiteOrigin())
     objectUrl.value = URL.createObjectURL(result.blob)
     if (result.metadata.type.startsWith('text/')) {
-      textPreview.value = await result.blob.text()
+      const previewText = await result.blob.slice(0, TEXT_PREVIEW_BYTES).text()
+      textPreviewTruncated.value = result.blob.size > TEXT_PREVIEW_BYTES || previewText.length > TEXT_PREVIEW_CHARS
+      textPreview.value = textPreviewTruncated.value ? `${previewText.slice(0, TEXT_PREVIEW_CHARS)}\n\n…` : previewText
     }
     decrypted.value = true
   } catch (e: any) {
@@ -172,7 +184,10 @@ onBeforeUnmount(clearObjectUrl)
         <div v-else-if="isVideo" class="preview-frame">
           <video :src="objectUrl" controls />
         </div>
-        <pre v-else-if="isText" class="text-preview">{{ textPreview }}</pre>
+        <template v-else-if="isText">
+          <pre class="text-preview">{{ textPreview }}</pre>
+          <p v-if="textPreviewTruncated" class="state">Preview truncated for performance. Download the file to view everything.</p>
+        </template>
         <p v-else class="state">Ready to download.</p>
 
         <div class="actions">

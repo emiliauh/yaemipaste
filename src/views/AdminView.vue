@@ -42,6 +42,7 @@ import {
 } from '../lib/api'
 import ActionConfirmDialog from '../components/ActionConfirmDialog.vue'
 import FilePreview from '../components/FilePreview.vue'
+import { HOVER_PREVIEW_MAX_BYTES } from '../lib/filePayload'
 import LogoutConfirmDialog from '../components/LogoutConfirmDialog.vue'
 import CustomSelect, { type SelectOption } from '../components/CustomSelect.vue'
 import { useNotificationStore } from '../stores/notifications'
@@ -416,7 +417,7 @@ function uploadHoverPosition(event: MouseEvent): { x: number; y: number } {
 }
 
 function showUploadHover(upload: AdminUpload, event: MouseEvent) {
-  if (!uploadHoverEnabled || !isImageUpload(upload)) return
+  if (!uploadHoverEnabled || !isImageUpload(upload) || upload.size_bytes > HOVER_PREVIEW_MAX_BYTES) return
   const { x, y } = uploadHoverPosition(event)
   hoverUploadPreview.value = {
     upload,

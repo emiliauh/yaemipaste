@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getAuthJwt, type PasteFile, fileUrl, formatBytes, publicFileUrl, publicRawFileUrl, shareUrl } from '../lib/api'
-import { decryptBlobWithPassword, decryptEncryptedBlob, encryptedShareUrl, getStoredEncryptedFile, isEncryptedBlob, passwordEncryptedShareUrl } from '../lib/e2ee'
+import { decryptBlobWithCryptoKey, encryptedShareUrl, getStoredEncryptedFile, passwordEncryptedShareUrl, resolveDecryptionKey } from '../lib/e2ee'
+import { BLOB_PREVIEW_MAX_BYTES, fetchEncryptedPayloadBlob, fetchPayloadPrefix, sniffPayload } from '../lib/filePayload'
 import { useNotificationStore } from '../stores/notifications'
 import { usePublicSettings } from '../lib/publicSettings'
 
@@ -13,6 +14,7 @@ const props = defineProps<{
   textContent?: string
   loading?: boolean
   passwordSalt?: string
+  tooLarge?: boolean
 }>()
 const emit = defineEmits<{ close: []; download: [file: PasteFile] }>()
 const notificationStore = useNotificationStore()
@@ -23,7 +25,6 @@ const decryptedName = ref('')
 const decryptedMimeType = ref('')
 const decryptedPayload = ref<Blob | null>(null)
 const detectedEncrypted = ref(false)
-const encryptedPayload = ref<Blob | null>(null)
 const decryptionKey = ref('')
 const decryptionBusy = ref(false)
 const decryptionError = ref('')
@@ -86,6 +87,7 @@ const textLoading = ref(false)
 const textPreviewTruncated = ref(false)
 const previewImage = ref<HTMLImageElement | null>(null)
 const mediaUrl = ref('')
+const mediaTooLarge = ref(false)
 const copyMenuOpen = ref(false)
 const openMenuOpen = ref(false)
 const copiedPreview = ref(false)
@@ -123,16 +125,9 @@ async function decryptPreview() {
   decryptionBusy.value = true
   decryptionError.value = ''
   try {
-    let payload = encryptedPayload.value
-    if (!payload) {
-      const response = await fetch(props.sourceUrl ?? fileUrl(props.file.file_name), { cache: 'no-store', headers: contentHeaders() })
-      if (!response.ok) throw new Error('Could not download encrypted payload')
-      payload = await response.blob()
-    }
-    if (!(await isEncryptedBlob(payload))) throw new Error('File payload is not encrypted')
-    const decrypted = passwordSalt.value
-      ? await decryptBlobWithPassword(payload, key, passwordSalt.value)
-      : await decryptEncryptedBlob(payload, key)
+    const cryptoKey = await resolveDecryptionKey(passwordSalt.value ? { password: key, salt: passwordSalt.value } : { rawKey: key })
+    const payload = await fetchEncryptedPayloadBlob(props.sourceUrl ?? fileUrl(props.file.file_name), cryptoKey, { headers: contentHeaders() })
+    const decrypted = await decryptBlobWithCryptoKey(payload, cryptoKey)
     clearDecryptedUrl()
     decryptedPayload.value = decrypted.blob
     decryptedUrl.value = URL.createObjectURL(decrypted.blob)
@@ -163,13 +158,7 @@ function truncateText(value: string, forceTruncated = false) {
 
 async function readTextPreviewFromResponse(response: Response) {
   const reader = response.body?.getReader()
-  if (!reader) {
-    const payload = await response.clone().blob()
-    return truncateText(
-      await payload.slice(0, TEXT_PREVIEW_BYTES).text(),
-      payload.size > TEXT_PREVIEW_BYTES,
-    )
-  }
+  if (!reader) return truncateText('')
 
   const decoder = new TextDecoder()
   let text = ''
@@ -213,18 +202,14 @@ async function loadTextPreview() {
       textPreviewTruncated.value = preview.truncated
       return
     }
-    const response = await fetch(url.value, {
-      cache: 'no-store',
-      headers: contentHeaders(),
-    })
-    if (!response.ok) throw new Error('Could not load text preview')
-    const payload = await response.clone().blob()
-    if (await isEncryptedBlob(payload)) {
-      encryptedPayload.value = payload
+    // One byte past the limit shows whether the file continues beyond it.
+    const prefix = await fetchPayloadPrefix(url.value, TEXT_PREVIEW_BYTES + 1, { headers: contentHeaders() })
+    if (!prefix.ok) throw new Error('Could not load text preview')
+    if (prefix.encrypted) {
       detectedEncrypted.value = true
       return
     }
-    const preview = await readTextPreviewFromResponse(response)
+    const preview = await readTextPreviewFromResponse(new Response(prefix.bytes))
     textPreview.value = preview.text
     textPreviewTruncated.value = preview.truncated
   } catch {
@@ -243,23 +228,32 @@ let mediaRequest = 0
 async function loadMediaPreview() {
   const request = ++mediaRequest
   clearMediaUrl()
+  mediaTooLarge.value = false
   if (!isImage.value && !isVideo.value) return
   if (!isAdminContentUrl.value) {
     mediaUrl.value = url.value
     return
   }
+  // Admin content needs a Bearer header, which <img>/<video> cannot send, so it
+  // has to go through a Blob and is only worth doing for modest files.
   try {
+    const probe = await sniffPayload(url.value, { headers: contentHeaders() })
+    if (request !== mediaRequest) return
+    if (!probe.ok) throw new Error('Could not load media preview')
+    if (probe.encrypted) {
+      detectedEncrypted.value = true
+      return
+    }
+    if (Math.max(props.file.file_size ?? 0, probe.totalSize ?? 0) > BLOB_PREVIEW_MAX_BYTES) {
+      mediaTooLarge.value = true
+      return
+    }
     const response = await fetch(url.value, {
       cache: 'no-store',
       headers: contentHeaders(),
     })
     if (!response.ok) throw new Error('Could not load media preview')
     const payload = await response.blob()
-    if (await isEncryptedBlob(payload)) {
-      encryptedPayload.value = payload
-      detectedEncrypted.value = true
-      return
-    }
     const objectUrl = URL.createObjectURL(payload)
     if (request !== mediaRequest) {
       URL.revokeObjectURL(objectUrl)
@@ -434,6 +428,11 @@ onBeforeUnmount(() => {
         </div>
         <img v-else-if="isImage && mediaUrl" ref="previewImage" :src="mediaUrl" class="preview-img" />
         <video v-else-if="isVideo && mediaUrl" :src="mediaUrl" controls class="preview-video" />
+        <div v-else-if="(isImage || isVideo) && mediaTooLarge" class="fallback-preview" data-testid="preview-too-large">
+          <div class="fallback-title">Too large to preview here</div>
+          <div class="fallback-meta">File size: {{ sizeLabel }}</div>
+          <button class="btn-primary fallback-download" @click="emit('download', props.file)">Download file</button>
+        </div>
         <div v-else-if="isImage || isVideo" class="preview-loading" aria-live="polite">
           <span class="loading-kicker">Preparing media preview</span>
         </div>
@@ -450,7 +449,7 @@ onBeforeUnmount(() => {
           <p v-if="textPreviewTruncated && !textError" class="preview-note">Preview truncated for performance. Open in a tab or download to view the full file.</p>
         </div>
         <div v-else class="fallback-preview">
-          <div class="fallback-title">No inline preview available</div>
+          <div class="fallback-title">{{ props.tooLarge ? 'Too large to preview here' : 'No inline preview available' }}</div>
           <div class="fallback-meta">File size: {{ sizeLabel }}</div>
           <button class="btn-primary fallback-download" @click="emit('download', props.file)">Download file</button>
         </div>

@@ -2,8 +2,9 @@
 import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { zipSync } from 'fflate'
-import { fileUrl, formatTimestamp, getPasteApiBase, getPins, listFiles, updatePins, deleteFile, formatBytes, getPublicFileMeta, publicPathRawFileUrl, shareUrl, uploadFile, type PasteFile, type PublicFileMeta } from '../lib/api'
-import { decryptBlobWithPassword, decryptEncryptedBlob, encryptedShareUrl, getStoredEncryptedFile, isEncryptedBlob, rememberEncryptedFile } from '../lib/e2ee'
+import { downloadFileUrl, fileUrl, formatTimestamp, getPasteApiBase, getPins, listFiles, updatePins, deleteFile, formatBytes, getPublicFileMeta, publicPathRawFileUrl, shareUrl, uploadFile, type PasteFile, type PublicFileMeta } from '../lib/api'
+import { decryptBlobWithCryptoKey, decryptEncryptedBlob, encryptedShareUrl, getStoredEncryptedFile, rememberEncryptedFile, resolveDecryptionKey } from '../lib/e2ee'
+import { BLOB_PREVIEW_MAX_BYTES, fetchEncryptedPayloadBlob, fetchPayloadPrefix, HOVER_PREVIEW_MAX_BYTES, LARGE_ENCRYPTED_BYTES, readResponseToBlob, sniffPayload, startDirectDownload } from '../lib/filePayload'
 import FilePreview from './FilePreview.vue'
 import ActionConfirmDialog from './ActionConfirmDialog.vue'
 import SortArrow from './SortArrow.vue'
@@ -17,6 +18,7 @@ interface PreviewState {
   name: string
   type: string
   textContent?: string
+  tooLarge?: boolean
   x: number
   y: number
   loading: boolean
@@ -43,6 +45,10 @@ const TEXT_PREVIEW_CHARS = 32_000
 const PREVIEW_CACHE_MAX_BYTES = 64 * 1024 * 1024
 const PREVIEW_CACHE_ENTRY_MAX_BYTES = 24 * 1024 * 1024
 const DELETE_CONCURRENCY = 6
+// zipSync builds the whole archive in memory, and typed arrays top out near 2 GiB.
+const ZIP_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+// Paces separate downloads instead of starting them all in one burst.
+const DIRECT_DOWNLOAD_SPACING_MS = 1_000
 
 const files = ref<PasteFile[]>([])
 const loading = ref(true)
@@ -540,9 +546,13 @@ function previewKind(f: PasteFile): 'image' | 'video' | 'text' | 'none' {
   return 'none'
 }
 
+function isTooLargeToDecryptForPreview(f: PasteFile): boolean {
+  return isEncryptedFile(f) && f.file_size > LARGE_ENCRYPTED_BYTES
+}
+
 function canInlinePreview(f: PasteFile): boolean {
   const stored = getStoredEncryptedFile(f.file_name)
-  if (previewKind(f) === 'none') return false
+  if (previewKind(f) === 'none' || isTooLargeToDecryptForPreview(f)) return false
   if (f.file_name.toLowerCase().endsWith('.rpenc')) return !!stored && !stored.key.startsWith('pw:')
   return true
 }
@@ -691,36 +701,10 @@ function setPasswordChangeProgress(status: string, percent: number) {
   passwordChangePercent.value = Math.max(0, Math.min(100, Math.round(percent)))
 }
 
-async function fetchEncryptedPayload(fileName: string, onProgress?: (percent: number) => void): Promise<Blob> {
-  const response = await fetch(fileUrl(fileName), {
-    cache: 'no-store',
+function fetchEncryptedPayload(fileName: string, key: CryptoKey, onProgress?: (percent: number) => void): Promise<Blob> {
+  return fetchEncryptedPayloadBlob(fileUrl(fileName), key, {
     headers: { Authorization: getAuthToken() },
-  })
-  if (!response.ok) throw new Error('Could not download encrypted payload')
-  const total = Number(response.headers.get('content-length') ?? 0)
-  if (!response.body || !Number.isFinite(total) || total <= 0) {
-    const payload = await response.blob()
-    onProgress?.(100)
-    if (!(await isEncryptedBlob(payload))) throw new Error('File payload is not encrypted')
-    return payload
-  }
-  const reader = response.body.getReader()
-  const chunks: ArrayBuffer[] = []
-  let loaded = 0
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (!value) continue
-    const copy = new Uint8Array(value.byteLength)
-    copy.set(value)
-    chunks.push(copy.buffer)
-    loaded += value.byteLength
-    onProgress?.(Math.max(1, Math.min(99, (loaded / total) * 100)))
-  }
-  onProgress?.(100)
-  const payload = new Blob(chunks, { type: response.headers.get('content-type') ?? 'application/octet-stream' })
-  if (!(await isEncryptedBlob(payload))) throw new Error('File payload is not encrypted')
-  return payload
+  }, onProgress)
 }
 
 async function submitPasswordChange() {
@@ -756,11 +740,12 @@ async function submitPasswordChange() {
   changingPassword.value = true
   setPasswordChangeProgress('Downloading encrypted file…', 0)
   try {
-    const payload = await fetchEncryptedPayload(file.file_name, (percent) => {
+    const cryptoKey = await resolveDecryptionKey({ password: currentPassword.value, salt: stored.key.slice(3) })
+    const payload = await fetchEncryptedPayload(file.file_name, cryptoKey, (percent) => {
       setPasswordChangeProgress('Downloading encrypted file…', percent * 0.4)
     })
     setPasswordChangeProgress('Decrypting with current password…', 40)
-    const decrypted = await decryptBlobWithPassword(payload, currentPassword.value, stored.key.slice(3))
+    const decrypted = await decryptBlobWithCryptoKey(payload, cryptoKey)
     const baseName = file.file_name.endsWith('.rpenc') ? file.file_name.slice(0, -6) : decrypted.metadata.name
     const plainFile = new File([decrypted.blob], baseName, {
       type: decrypted.metadata.type || 'application/octet-stream',
@@ -830,8 +815,8 @@ async function submitPasswordPreview() {
   passwordPreviewError.value = ''
   passwordPreviewBusy.value = true
   try {
-    const payload = await fetchEncryptedPayload(file.file_name)
-    const decrypted = await decryptBlobWithPassword(payload, passwordPreviewValue.value, stored.key.slice(3))
+    const cryptoKey = await resolveDecryptionKey({ password: passwordPreviewValue.value, salt: stored.key.slice(3) })
+    const decrypted = await decryptBlobWithCryptoKey(await fetchEncryptedPayload(file.file_name, cryptoKey), cryptoKey)
     if (passwordPromptAction.value === 'download') {
       triggerDownload(decrypted.blob, decrypted.metadata.name)
       doClosePasswordPreviewModal(true)
@@ -871,8 +856,8 @@ async function submitKeyPreview() {
   keyPreviewError.value = ''
   keyPreviewBusy.value = true
   try {
-    const payload = await fetchEncryptedPayload(file.file_name)
-    const decrypted = await decryptEncryptedBlob(payload, key)
+    const cryptoKey = await resolveDecryptionKey({ rawKey: key })
+    const decrypted = await decryptBlobWithCryptoKey(await fetchEncryptedPayload(file.file_name, cryptoKey), cryptoKey)
     // Only retain keys that successfully decrypt the authenticated payload.
     rememberEncryptedFile(file.file_name, key, decrypted.metadata, window.location.origin)
     if (keyPromptAction.value === 'download') {
@@ -895,7 +880,8 @@ function triggerDownload(blob: Blob, fileName: string) {
   a.href = url
   a.download = fileName
   a.click()
-  URL.revokeObjectURL(url)
+  // Revoking straight away can cancel a large download before it starts.
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
 
 function getAuthToken(): string {
@@ -959,12 +945,37 @@ function uniqueArchiveName(name: string, used: Set<string>): string {
   return finalName
 }
 
+async function downloadIndividually(selected: PasteFile[], totalSize: number) {
+  showToast(`${formatBytes(totalSize)} is too much for one zip. Starting ${selected.length} separate download(s); allow multiple downloads if your browser asks.`)
+  let failed = 0
+  for (const [index, file] of selected.entries()) {
+    if (index > 0) await new Promise((resolve) => window.setTimeout(resolve, DIRECT_DOWNLOAD_SPACING_MS))
+    try {
+      // Same bytes a zip entry would hold: encrypted files stay encrypted.
+      await downloadStoredFile(file)
+    } catch (error) {
+      console.error('Bulk download entry failed', { fileName: file.file_name, error })
+      failed += 1
+    }
+  }
+  if (failed) showToast(`${failed} of ${selected.length} download(s) could not be started`, 'error')
+}
+
 async function downloadSelectedAsZip() {
   if (!hasSelection.value || bulkDownloading.value) return
   bulkDownloading.value = true
   actionsOpen.value = false
   const auth = getAuthToken()
   const selected = [...selectedFilesList.value]
+  const totalSize = selected.reduce((sum, file) => sum + file.file_size, 0)
+  if (totalSize > ZIP_MAX_TOTAL_BYTES) {
+    try {
+      await downloadIndividually(selected, totalSize)
+    } finally {
+      bulkDownloading.value = false
+    }
+    return
+  }
   const entries: Record<string, Uint8Array> = {}
   const names = new Set<string>()
   const failed: string[] = []
@@ -985,9 +996,8 @@ async function downloadSelectedAsZip() {
     const archiveEntries = Object.keys(entries)
     if (!archiveEntries.length) throw new Error('Download failed for all selected files')
     const archive = zipSync(entries, { level: 0 })
-    const archiveBytes = Uint8Array.from(archive)
     triggerDownload(
-      new Blob([archiveBytes], { type: 'application/zip' }),
+      new Blob([archive as BlobPart], { type: 'application/zip' }),
       `yaemipaste-history-${Date.now()}.zip`,
     )
     if (failed.length) showToast(`Downloaded ${archiveEntries.length} file(s), ${failed.length} failed`, 'error')
@@ -1076,6 +1086,28 @@ async function deleteNamesConcurrently(names: string[]): Promise<{ deleted: numb
   return { deleted: deletedNames.size, failed }
 }
 
+/**
+ * Saves a stored file as-is. A direct link cannot carry Authorization, and
+ * without a token the server searches every account's files, so a same-named
+ * file of another user could answer. Only sizes that cannot reasonably sit in a
+ * Blob take that path; everything else keeps the token-scoped fetch.
+ */
+async function downloadStoredFile(f: PasteFile) {
+  const url = fileUrl(f.file_name)
+  const headers = { Authorization: getAuthToken() }
+  if (f.file_size > BLOB_PREVIEW_MAX_BYTES) {
+    // Token-scoped check, so a stale row reports here instead of failing
+    // silently in the hidden frame or falling through to someone else's file.
+    const probe = await sniffPayload(url, { headers })
+    if (!probe.ok) throw new Error('Download failed')
+    startDirectDownload(downloadFileUrl(f.file_name))
+    return
+  }
+  const response = await fetch(url, { headers })
+  if (!response.ok) throw new Error('Download failed')
+  triggerDownload(await response.blob(), f.file_name)
+}
+
 async function downloadFile(f: PasteFile) {
   const stored = getStoredEncryptedFile(f.file_name)
   if (stored?.key.startsWith('pw:')) {
@@ -1087,17 +1119,14 @@ async function downloadFile(f: PasteFile) {
     return
   }
   try {
-    const response = await fetch(fileUrl(f.file_name), {
-      headers: { Authorization: getAuthToken() },
-    })
-    if (!response.ok) throw new Error('Download failed')
-    const payload = await response.blob()
-    if (canDownloadEncrypted(f) && stored) {
-      const decrypted = await decryptEncryptedBlob(payload, stored.key)
-      triggerDownload(decrypted.blob, decrypted.metadata.name)
+    if (!canDownloadEncrypted(f) || !stored) {
+      await downloadStoredFile(f)
       return
     }
-    triggerDownload(payload, f.file_name)
+    if (f.file_size > BLOB_PREVIEW_MAX_BYTES) showToast(`Downloading and decrypting ${previewName(f)}…`)
+    const cryptoKey = await resolveDecryptionKey({ rawKey: stored.key })
+    const decrypted = await decryptBlobWithCryptoKey(await fetchEncryptedPayload(f.file_name, cryptoKey), cryptoKey)
+    triggerDownload(decrypted.blob, decrypted.metadata.name)
   } catch (e: any) {
     showToast(e.message ?? 'Download failed', 'error')
   }
@@ -1108,8 +1137,9 @@ async function buildPreview(f: PasteFile, x = 0, y = 0, signal?: AbortSignal): P
   if (cached) return previewStateFromCache(f, cached, x, y)
   const stored = getStoredEncryptedFile(f.file_name)
   const kind = previewKind(f)
+  const apiUrl = fileUrl(f.file_name)
+  const fallbackUrl = publicPathRawFileUrl(f.file_name)
   const fetchPreviewPayload = async (): Promise<Response> => {
-    const apiUrl = fileUrl(f.file_name)
     try {
       const response = await fetch(apiUrl, {
         cache: 'no-store',
@@ -1120,29 +1150,65 @@ async function buildPreview(f: PasteFile, x = 0, y = 0, signal?: AbortSignal): P
     } catch (error) {
       if ((error as DOMException | null)?.name === 'AbortError') throw error
     }
-    const fallbackUrl = publicPathRawFileUrl(f.file_name)
     if (fallbackUrl === apiUrl) throw new Error('Preview download failed')
     const fallback = await fetch(fallbackUrl, { cache: 'no-store', signal })
     if (!fallback.ok) throw new Error('Preview download failed')
     return fallback
   }
+  const fetchTextPrefix = async () => {
+    // One byte past the limit shows whether the file continues beyond it.
+    const prefixBytes = TEXT_PREVIEW_BYTES + 1
+    try {
+      const prefix = await fetchPayloadPrefix(apiUrl, prefixBytes, { headers: { Authorization: getAuthToken() }, signal })
+      if (prefix.ok) return prefix
+    } catch (error) {
+      if ((error as DOMException | null)?.name === 'AbortError') throw error
+    }
+    if (fallbackUrl === apiUrl) throw new Error('Preview download failed')
+    const fallback = await fetchPayloadPrefix(fallbackUrl, prefixBytes, { signal })
+    if (!fallback.ok) throw new Error('Preview download failed')
+    return fallback
+  }
+  // Let FilePreview stream it: the browser reads images and video by itself
+  // from the URL, and text previews fetch a bounded prefix.
+  const streamedPreview = (): PreviewState => ({
+    file: f,
+    url: apiUrl,
+    name: previewName(f),
+    type: kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : 'text/plain',
+    x,
+    y,
+    loading: false,
+  })
   if (!stored || stored.key.startsWith('pw:')) {
+    if (kind === 'text') {
+      const prefix = await fetchTextPrefix()
+      if (prefix.encrypted) return streamedPreview()
+      const payload = new Blob([prefix.bytes], { type: prefix.contentType || 'text/plain' })
+      const cachedPreviewResult: CachedPreview = {
+        blob: payload,
+        name: previewName(f),
+        type: payload.type,
+        textContent: await readPreviewText(payload),
+      }
+      cachePreview(f, cachedPreviewResult)
+      return previewStateFromCache(f, cachedPreviewResult, x, y)
+    }
+    if (f.file_size > BLOB_PREVIEW_MAX_BYTES) return streamedPreview()
     const response = await fetchPreviewPayload()
     const payload = await response.blob()
-    const textContent = kind === 'text' ? await readPreviewText(payload) : undefined
     const cachedPreviewResult: CachedPreview = {
       blob: payload,
       name: previewName(f),
       type: response.headers.get('content-type')
-        || (kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : kind === 'text' ? 'text/plain' : 'application/octet-stream'),
-      textContent,
+        || (kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : 'application/octet-stream'),
     }
     cachePreview(f, cachedPreviewResult)
     return previewStateFromCache(f, cachedPreviewResult, x, y)
   }
 
   const response = await fetchPreviewPayload()
-  const decrypted = await decryptEncryptedBlob(await response.blob(), stored.key)
+  const decrypted = await decryptEncryptedBlob(await readResponseToBlob(response), stored.key)
   const textContent = kind === 'text' ? await readPreviewText(decrypted.blob) : undefined
   const cachedPreviewResult: CachedPreview = {
     blob: decrypted.blob,
@@ -1163,6 +1229,7 @@ function moveHover(e: MouseEvent) {
 async function showHover(f: PasteFile, e: MouseEvent) {
   if (!hoverEnabled) return
   if (previewKind(f) === 'text') return
+  if (f.file_size > HOVER_PREVIEW_MAX_BYTES) return
   if (!canInlinePreview(f)) return
   hoverAbortController?.abort()
   const controller = new AbortController()
@@ -1202,11 +1269,11 @@ function hideHover() {
 async function openPreview(f: PasteFile) {
   const stored = getStoredEncryptedFile(f.file_name)
   if (stored?.key.startsWith('pw:')) {
-    openPasswordPreviewModal(f, 'preview')
+    openPasswordPreviewModal(f, isTooLargeToDecryptForPreview(f) ? 'download' : 'preview')
     return
   }
   if (f.file_name.endsWith('.rpenc') && !stored) {
-    openKeyPreviewModal(f, 'preview')
+    openKeyPreviewModal(f, isTooLargeToDecryptForPreview(f) ? 'download' : 'preview')
     return
   }
   const token = ++previewToken
@@ -1222,7 +1289,9 @@ async function openPreview(f: PasteFile) {
   }
   if (!canInlinePreview(f)) {
     if (token === previewToken && preview.value?.file.file_name === f.file_name) {
-      preview.value = { ...preview.value, loading: false }
+      preview.value = isTooLargeToDecryptForPreview(f)
+        ? { ...preview.value, type: 'application/octet-stream', tooLarge: true, loading: false }
+        : { ...preview.value, loading: false }
     }
     return
   }
@@ -1877,6 +1946,7 @@ onBeforeUnmount(() => {
       :mime-type="preview.type"
       :text-content="preview.textContent"
       :loading="preview.loading"
+      :too-large="preview.tooLarge"
       @download="downloadFile"
       @close="closePreview"
     />

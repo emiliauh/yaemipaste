@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { decodeFileToken, displayUploaderName, effectivePublicMimeType, formatBytes, getPublicFileMeta, preferredPublicFileName, publicDownloadFileUrl, publicDownloadUrl, publicFileUrl, publicPathRawFileUrl, publicRawFileUrl, resolveFileLookup, type PublicFileMeta } from '../lib/api'
 import { rawFileNameFromPublicPath } from '../lib/e2ee'
+import { fetchPayloadPrefix } from '../lib/filePayload'
 import { usePublicSettings } from '../lib/publicSettings'
 import sharexLogoUrl from '../assets/sharex-logo-white-transparent.png'
 
@@ -14,6 +15,8 @@ const textPreview = ref('')
 const meta = ref<PublicFileMeta | null>(null)
 const resolvedFileName = ref('')
 const resolvedOwner = ref('')
+const TEXT_PREVIEW_BYTES = 256 * 1024
+const TEXT_PREVIEW_CHARS = 32_000
 
 const requestedFileName = computed(() => {
   const pk = String(route.params.filekey ?? '')
@@ -87,13 +90,17 @@ async function loadTextPreview() {
   const candidates = [rawUrl.value, publicPathRawFileUrl(resolvedFileName.value), publicFileUrl(resolvedFileName.value)]
   for (const url of candidates.filter((candidate, index, all) => all.indexOf(candidate) === index)) {
     try {
-      const response = await fetch(url, { cache: 'no-store' })
-      if (!response.ok) continue
-      const payload = await response.text()
+      // One byte past the limit shows whether the file continues beyond it.
+      const prefix = await fetchPayloadPrefix(url, TEXT_PREVIEW_BYTES + 1)
+      if (!prefix.ok) continue
+      const truncated = prefix.bytes.byteLength > TEXT_PREVIEW_BYTES
+      const payload = new TextDecoder().decode(prefix.bytes.subarray(0, TEXT_PREVIEW_BYTES))
       // Vite's SPA fallback is not file content. Try the public path before
       // showing it as a text preview when the API proxy is unavailable.
       if (url !== candidates.at(-1) && /^\s*<!doctype html/i.test(payload)) continue
-      textPreview.value = payload.length > 32_000 ? `${payload.slice(0, 32_000)}\n\n…` : payload
+      textPreview.value = truncated || payload.length > TEXT_PREVIEW_CHARS
+        ? `${payload.slice(0, TEXT_PREVIEW_CHARS)}\n\n…`
+        : payload
       return
     } catch {
       // Try the next compatible public endpoint.

@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  decryptEncryptedBlob,
-  isEncryptedBlob,
+  decryptBlobWithCryptoKey,
   rememberEncryptedFile,
   rawFileNameFromPublicPath,
+  resolveDecryptionKey,
   type EncryptedMetadata,
 } from '../lib/e2ee'
 import { browserFileUrl, decodeFileToken, displayUploaderName, downloadFileUrl, fileUrl, formatBytes, publicSiteOrigin, resolveFileName } from '../lib/api'
+import { fetchEncryptedPrefix, LARGE_ENCRYPTED_BYTES, readFullPayload, verifyPrefixKey, type PayloadPrefix } from '../lib/filePayload'
 import { useNotificationStore } from '../stores/notifications'
 import { usePublicSettings } from '../lib/publicSettings'
 
@@ -25,6 +26,11 @@ const metadata = ref<EncryptedMetadata | null>(null)
 const status = ref('Preparing encrypted paste…')
 const statusStep = ref<'idle' | 'resolving' | 'downloading' | 'decrypting' | 'previewing' | 'ready'>('idle')
 const resolvedFileName = ref('')
+interface LocatedPayload {
+  url: string
+  prefix: PayloadPrefix
+}
+const largePayload = shallowRef<(LocatedPayload & { key: CryptoKey }) | null>(null)
 const TEXT_PREVIEW_BYTES = 256 * 1024
 const TEXT_PREVIEW_CHARS = 32_000
 
@@ -70,21 +76,19 @@ async function loadTextPreview(blob: Blob) {
   textPreviewTruncated.value ||= previewText.length > TEXT_PREVIEW_CHARS
 }
 
-async function downloadEncryptedPayload(name: string): Promise<Blob | null> {
+async function findEncryptedPayload(name: string): Promise<LocatedPayload | null> {
   const attempts = [fileUrl(name), downloadFileUrl(name), browserFileUrl(name)]
   let sawHtmlPayload = false
   let sawNotFound = false
 
   for (const url of attempts) {
-    const response = await fetch(url, { cache: 'no-store' })
-    if (!response.ok) {
-      if (response.status === 404) sawNotFound = true
+    const probe = await fetchEncryptedPrefix(url)
+    if (!probe.ok) {
+      if (probe.status === 404) sawNotFound = true
       continue
     }
-    const payload = await response.blob()
-    if (await isEncryptedBlob(payload)) return payload
-    const contentType = response.headers.get('content-type') ?? payload.type
-    if (contentType.includes('text/html')) {
+    if (probe.encrypted) return { url, prefix: probe }
+    if (probe.contentType.includes('text/html')) {
       sawHtmlPayload = true
       continue
     }
@@ -96,6 +100,45 @@ async function downloadEncryptedPayload(name: string): Promise<Blob | null> {
   throw new Error('Download failed')
 }
 
+async function downloadAndDecrypt({ url, prefix, key: cryptoKey }: LocatedPayload & { key: CryptoKey }) {
+  const startedAt = performance.now()
+  await setStage('downloading', 'Downloading encrypted payload…')
+  const payload = await readFullPayload(url, prefix, {}, (percent) => {
+    status.value = `Downloading encrypted payload… ${percent}%`
+  })
+
+  await setStage('decrypting', 'Decrypting in this browser…')
+  const decrypted = await decryptBlobWithCryptoKey(payload, cryptoKey, (percent) => {
+    status.value = `Decrypting in this browser… ${percent}%`
+  })
+  metadata.value = decrypted.metadata
+  rememberEncryptedFile(resolvedFileName.value, key.value, decrypted.metadata, publicSiteOrigin())
+  objectUrl.value = URL.createObjectURL(decrypted.blob)
+
+  if (decrypted.metadata.type.startsWith('text/')) {
+    await setStage('previewing', 'Preparing a safe text preview…')
+    await loadTextPreview(decrypted.blob)
+  }
+
+  const seconds = Math.max(0.1, (performance.now() - startedAt) / 1000)
+  await setStage('ready', `Decrypted in ${seconds.toFixed(1)} seconds`)
+  notificationStore.push(status.value)
+}
+
+async function confirmLargeDownload() {
+  const payload = largePayload.value
+  if (!payload) return
+  largePayload.value = null
+  loading.value = true
+  try {
+    await downloadAndDecrypt(payload)
+  } catch (e: any) {
+    error.value = e.message ?? 'Could not decrypt file'
+  } finally {
+    loading.value = false
+  }
+}
+
 async function load() {
   clearObjectUrl()
   metadata.value = null
@@ -103,6 +146,7 @@ async function load() {
   textPreviewTruncated.value = false
   error.value = ''
   resolvedFileName.value = ''
+  largePayload.value = null
   statusStep.value = 'idle'
 
   if (!fileName.value || !key.value) {
@@ -114,32 +158,27 @@ async function load() {
   loading.value = true
   try {
     await refreshPublicSettings()
-    const startedAt = performance.now()
     await setStage('resolving', 'Resolving encrypted paste…')
     const resolvedName = await resolveFileName(fileName.value)
     resolvedFileName.value = resolvedName
 
-    await setStage('downloading', 'Downloading encrypted payload…')
-    const payload = await downloadEncryptedPayload(resolvedName)
+    await setStage('downloading', 'Checking encrypted payload…')
+    const payload = await findEncryptedPayload(resolvedName)
     if (!payload) {
       await router.replace({ path: `/file/${encodeURIComponent(resolvedName)}/preview` })
       return
     }
-
-    await setStage('decrypting', 'Decrypting in this browser…')
-    const decrypted = await decryptEncryptedBlob(payload, key.value)
-    metadata.value = decrypted.metadata
-    rememberEncryptedFile(resolvedName, key.value, decrypted.metadata, publicSiteOrigin())
-    objectUrl.value = URL.createObjectURL(decrypted.blob)
-
-    if (decrypted.metadata.type.startsWith('text/')) {
-      await setStage('previewing', 'Preparing a safe text preview…')
-      await loadTextPreview(decrypted.blob)
+    // A link with the wrong key fails here, before any confirmation or download.
+    const cryptoKey = await resolveDecryptionKey({ rawKey: key.value })
+    await verifyPrefixKey(payload.prefix, cryptoKey)
+    // Decryption writes the whole file to browser storage, so don't start
+    // several gigabytes of that just because a link was opened.
+    if ((payload.prefix.totalSize ?? 0) > LARGE_ENCRYPTED_BYTES) {
+      largePayload.value = { ...payload, key: cryptoKey }
+      await setStage('idle', 'Large encrypted file')
+      return
     }
-
-    const seconds = Math.max(0.1, (performance.now() - startedAt) / 1000)
-    await setStage('ready', `Decrypted in ${seconds.toFixed(1)} seconds`)
-    notificationStore.push(status.value)
+    await downloadAndDecrypt({ ...payload, key: cryptoKey })
   } catch (e: any) {
     error.value = e.message ?? 'Could not decrypt file'
   } finally {
@@ -182,6 +221,13 @@ onBeforeUnmount(clearObjectUrl)
         </div>
       </div>
       <div v-else-if="error" class="state error">{{ error }}</div>
+
+      <div v-else-if="largePayload" class="large-confirm" data-testid="large-encrypted-confirm">
+        <p class="state">This encrypted file is {{ formatBytes(largePayload.prefix.totalSize ?? 0) }}. It has to be downloaded and decrypted in this browser, which needs about twice that much free disk space while the encrypted and decrypted copies both exist.</p>
+        <div class="actions">
+          <button class="btn-primary" type="button" @click="confirmLargeDownload">Download and decrypt</button>
+        </div>
+      </div>
 
       <template v-else-if="metadata && objectUrl">
         <div class="file-heading">

@@ -4,6 +4,7 @@ import {
   encryptFileWithPassword,
   forgetEncryptedFile,
   getStoredEncryptedFile,
+  minimumEncryptedSize,
   originFromUrl,
   passwordEncryptedShareUrl,
   publicPathFromFileName,
@@ -45,7 +46,7 @@ export const SESSION_INVALIDATED_EVENT = 'rp:session-invalidated'
 let sessionInvalidationDispatched = false
 
 export interface UploadProgress {
-  phase: 'encrypting' | 'uploading' | 'complete'
+  phase: 'encrypting' | 'uploading' | 'processing' | 'complete'
   percent: number
 }
 
@@ -819,6 +820,20 @@ function extractUploadTarget(responseText: string): string {
   return firstLine
 }
 
+/** The configured per-file limit in bytes, or 0 when uploads are unlimited. */
+function uploadSizeLimit(): number {
+  if (!runtimePublicSettings || runtimePublicSettings.file_size_limit_unlimited) return 0
+  return Math.max(0, Number(runtimePublicSettings.file_size_limit_bytes) || 0)
+}
+
+/** Explains why `file` would be refused by the server, before any bytes are sent. */
+export function uploadLimitError(file: File, encrypted: boolean): string | null {
+  const limit = uploadSizeLimit()
+  // The server limits the stored size, which is the ciphertext when encrypting.
+  if (!limit || (encrypted ? minimumEncryptedSize(file.size) : file.size) <= limit) return null
+  return `${file.name} (${formatBytes(file.size)}) exceeds the ${formatBytes(limit)} file size limit${encrypted ? ' once encrypted' : ''}.`
+}
+
 export async function uploadFile(file: File, options: UploadOptions = {}): Promise<UploadResult> {
   const shouldEncrypt = options.encrypt ?? false
   const password = options.password?.trim() ?? ''
@@ -827,6 +842,9 @@ export async function uploadFile(file: File, options: UploadOptions = {}): Promi
   const shouldKeepFileName = options.keepFileName ?? true
   const expiry = options.expiry
   const onProgress = options.onProgress
+  const limitError = uploadLimitError(file, isAnyEncrypt)
+  if (limitError) throw new Error(limitError)
+  const onEncryptProgress = (percent: number) => onProgress?.({ phase: 'encrypting', percent })
   let uploadFileValue = file
   let encryptedKey: string | null = null
   let encryptedSalt: string | null = null
@@ -834,12 +852,12 @@ export async function uploadFile(file: File, options: UploadOptions = {}): Promi
   const resolvedUploader = await uploaderIdentity()
   onProgress?.({ phase: isAnyEncrypt ? 'encrypting' : 'uploading', percent: isAnyEncrypt ? 0 : 1 })
   if (shouldEncryptWithPassword) {
-    const encrypted = await encryptFileWithPassword(file, password, resolvedUploader)
+    const encrypted = await encryptFileWithPassword(file, password, resolvedUploader, onEncryptProgress)
     uploadFileValue = new File([encrypted.blob], `${file.name}.rpenc`, { type: 'application/octet-stream' })
     encryptedSalt = encrypted.salt
     encryptedMetadata = encrypted.metadata
   } else if (shouldEncrypt) {
-    const encrypted = await encryptFile(file, resolvedUploader)
+    const encrypted = await encryptFile(file, resolvedUploader, onEncryptProgress)
     uploadFileValue = new File([encrypted.blob], `${file.name}.rpenc`, { type: 'application/octet-stream' })
     encryptedKey = encrypted.key
     encryptedMetadata = encrypted.metadata
@@ -880,6 +898,31 @@ export async function uploadText(text: string, options: UploadOptions = {}): Pro
   return uploadFile(new File([text], 'paste.txt', { type: 'text/plain' }), options)
 }
 
+function jsonErrorDetail(body: string): string {
+  try {
+    const payload = JSON.parse(body) as { detail?: unknown; message?: unknown }
+    const detail = payload.detail ?? payload.message
+    if (typeof detail === 'string') return detail.trim()
+    // Nest validation errors report a list of messages.
+    if (Array.isArray(detail)) return detail.filter((item) => typeof item === 'string').join(', ')
+  } catch {
+    // Not JSON.
+  }
+  return ''
+}
+
+function uploadErrorMessage(status: number, body: string): string {
+  if (status === 413) return 'This file is too large for the server to accept.'
+  if (status === 429) return 'Too many uploads right now. Wait a moment and try again.'
+  if (status === 507) return 'The server is out of storage space. Try again later or contact the administrator.'
+  const text = body.trim()
+  const detail = jsonErrorDetail(text)
+  if (detail) return detail
+  // Proxies answer with HTML error pages, which are no use in a toast.
+  if (!text || text.startsWith('<') || text.startsWith('{') || text.startsWith('[')) return `Upload failed (HTTP ${status}).`
+  return text.length > 180 ? `${text.slice(0, 177)}...` : text
+}
+
 function uploadForm(
   form: FormData,
   headers: Record<string, string>,
@@ -896,6 +939,8 @@ function uploadForm(
       }
       onProgress?.({ phase: 'uploading', percent: Math.max(1, Math.min(99, Math.round((event.loaded / event.total) * 100))) })
     }
+    // The server may still spend minutes storing a large file after the last byte.
+    xhr.upload.onload = () => onProgress?.({ phase: 'processing', percent: 100 })
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(xhr.responseText)
@@ -905,9 +950,9 @@ function uploadForm(
       // public-mode one instead silently accepts the upload as anonymous
       // (verifyStoredSession() at boot is what catches that case instead).
       if (xhr.status === 401) handleConfirmedSessionInvalid(!!headers.Authorization)
-      reject(new Error(xhr.responseText || 'Upload failed'))
+      reject(new Error(uploadErrorMessage(xhr.status, xhr.responseText)))
     }
-    xhr.onerror = () => reject(new Error('Upload failed'))
+    xhr.onerror = () => reject(new Error('Connection lost during upload. Check your network and try again.'))
     xhr.onabort = () => reject(new Error('Upload cancelled'))
     xhr.send(form)
   })
@@ -1555,7 +1600,9 @@ export function adminAuditLog() {
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+  if (bytes < 1024 ** 3) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+  if (bytes < 1024 ** 4) return `${(bytes / (1024 ** 3)).toFixed(1)} GiB`
+  return `${(bytes / (1024 ** 4)).toFixed(1)} TiB`
 }
 
 export function formatGigabytes(bytes: number): string {
