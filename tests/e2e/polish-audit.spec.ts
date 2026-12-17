@@ -1397,6 +1397,14 @@ test.describe('polish & audit verification', () => {
       scrollWidth: el.scrollWidth,
       clientWidth: el.clientWidth,
     }))
-    expect(prefMetrics.scrollWidth).toBeLessThanOrEqual(prefMetrics.clientWidth + 1)
+    expect(prefMetrics.scrollWidth).toBeLessThanOrEqual(prefMetrics.clientWidth)
+
+    await page.getByTestId('mobile-nav-preferences').click()
+    await expect(page.locator('.settings-panel')).toBeVisible()
+    const activePrefMetrics = await prefNav.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }))
+    expect(activePrefMetrics.scrollWidth).toBeLessThanOrEqual(activePrefMetrics.clientWidth)
   })
 })

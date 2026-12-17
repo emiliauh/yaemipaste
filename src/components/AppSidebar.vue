@@ -915,10 +915,10 @@ function toggleCompactTheme() {
     align-items: center;
     justify-content: center;
     gap: 3px;
-    padding: 4px 2px;
+    padding: 4px 1px;
     color: var(--text2);
     -webkit-text-fill-color: currentColor;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 500;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
