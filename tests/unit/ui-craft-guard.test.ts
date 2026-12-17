@@ -95,4 +95,21 @@ describe('UI craft guardrails', () => {
     assert.equal(cssSrc.includes('@media (prefers-color-scheme: dark)'), true)
     assert.equal(cssSrc.includes('appearance: none;'), true)
   })
+
+  test('contains none of the removed over-explanatory UI filler copy in src', () => {
+    const files = collectFiles(join(REPO_ROOT, 'src'))
+    const bannedCopy = [
+      'Used to encrypt locally; never sent to the server.',
+      'Shortcuts are paused automatically while typing in inputs.',
+      'Fetching the file details and reserving the preview space.',
+    ]
+    const offenders: Array<{ file: string; phrase: string }> = []
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8')
+      for (const phrase of bannedCopy) {
+        if (text.includes(phrase)) offenders.push({ file, phrase })
+      }
+    }
+    assert.deepEqual(offenders, [], `Found banned filler copy: ${JSON.stringify(offenders)}`)
+  })
 })

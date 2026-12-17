@@ -88,12 +88,11 @@ onMounted(() => {
           <p class="eyebrow">{{ appName }} admin</p>
           <h1>Claim administrator access</h1>
         </div>
-        <button class="btn-ghost btn-sm" type="button" @click="router.push('/login')">Login</button>
+        <button class="btn-ghost btn-sm" type="button" @click="router.push('/login')">Log in</button>
       </div>
 
       <p class="copy">
-        Use the one-time claim token printed by <code>install.sh</code>. The token is validated server-side,
-        consumed after a successful claim, and never stored in plaintext.
+        Enter the one-time token printed by <code>install.sh</code>.
       </p>
 
       <div v-if="loading" class="info-box" role="status" aria-live="polite">Loading claim status…</div>
@@ -102,7 +101,7 @@ onMounted(() => {
         <button type="button" class="btn-secondary btn-sm" @click="loadStatus">Retry</button>
       </div>
       <div v-else-if="status?.admin_exists" class="info-box">
-        Admin access has already been claimed. Sign in with an administrator account.
+        Admin access has already been claimed. Log in with an administrator account.
       </div>
       <div v-else-if="status && !status.claim_available" class="info-box">
         No active claim token exists. Run <code>./install.sh --action admin-claim</code> on the server.

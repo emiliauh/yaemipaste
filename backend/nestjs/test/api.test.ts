@@ -1408,6 +1408,134 @@ describe('security & caching hardening', { concurrency: false }, () => {
     }
   })
 
+  test('tracks webhook failure health and requires a passing test or disable before persisting dismissal', async () => {
+    const hook = await request('/auth/admin/webhooks', {
+      method: 'POST',
+      headers: authHeader(),
+      body: JSON.stringify({ url: 'http://hook-health.example/hook', events: ['file.uploaded'], enabled: true }),
+    })
+    assert.equal(hook.response.status, 200)
+    const hookId = hook.json.id
+
+    const origLookup = dnsPromises.lookup
+    const origRequest = http.request
+    let responderStatus = 500
+    ;(dnsPromises as any).lookup = async (hostname: string, opts?: any) => {
+      if (hostname.endsWith('.example')) {
+        return opts?.all ? [{ address: '93.184.216.34', family: 4 }] : { address: '93.184.216.34', family: 4 }
+      }
+      return origLookup(hostname, opts)
+    }
+    ;(http as any).request = (options: any, cb?: any) => {
+      const host = String(options?.headers?.Host ?? options?.hostname ?? '')
+      if (options?.hostname === '93.184.216.34' || host.endsWith('.example')) {
+        const req = new EventEmitter() as any
+        req.setTimeout = () => req
+        req.destroy = () => req
+        req.write = () => true
+        req.end = () => {
+          const res = new PassThrough() as any
+          res.statusCode = responderStatus
+          res.headers = {}
+          res.destroy = () => res
+          queueMicrotask(() => {
+            cb?.(res)
+            res.end(responderStatus >= 200 && responderStatus < 300 ? 'ok' : 'fail')
+          })
+          return req
+        }
+        return req
+      }
+      return origRequest(options, cb)
+    }
+    syncBuiltinESMExports()
+
+    try {
+      // 1. Live failure blocks dismissal
+      const failTest = await request(`/auth/admin/webhooks/${hookId}/test`, { method: 'POST', headers: authHeader() })
+      assert.equal(failTest.response.status, 200)
+      assert.equal(failTest.json.delivered, false)
+      assert.equal(failTest.json.status, 'failed')
+      assert.equal(failTest.json.status_code, 500)
+
+      const failingDash = await request('/auth/admin/dashboard', { headers: authHeader() })
+      assert.equal(failingDash.response.status, 200)
+      assert.equal(failingDash.json.failed_webhook_deliveries.length, 1)
+      assert.deepEqual(failingDash.json.webhook_failure_summary, {
+        failing_webhook_ids: [hookId],
+        dismissible_webhook_ids: [],
+        active_failing_count: 1,
+        dismissible_count: 0,
+        total_undismissed: 1,
+        has_orphaned_failures: false,
+        can_dismiss_all: false,
+        can_dismiss_resolved: false,
+      })
+
+      const failingHooks = await request('/auth/admin/webhooks', { headers: authHeader() })
+      const failingEntry = failingHooks.json.find((item: any) => item.id === hookId)
+      assert.equal(failingEntry.currently_failing, true)
+      assert.equal(failingEntry.undismissed_failure_count, 1)
+      assert.equal(failingEntry.failures_dismissible, false)
+
+      const blockedSingle = await request(`/auth/admin/webhooks/${hookId}/dismiss-failures`, { method: 'POST', headers: authHeader() })
+      assert.equal(blockedSingle.response.status, 409)
+      const blockedGlobal = await request('/auth/admin/webhooks/failures/dismiss', { method: 'POST', headers: authHeader() })
+      assert.equal(blockedGlobal.response.status, 409)
+
+      // 2. Passing test unlocks dismissal and persists cleared state
+      responderStatus = 200
+      const passTest = await request(`/auth/admin/webhooks/${hookId}/test`, { method: 'POST', headers: authHeader() })
+      assert.equal(passTest.response.status, 200)
+      assert.equal(passTest.json.delivered, true)
+      assert.equal(passTest.json.status, 'delivered')
+      assert.equal(passTest.json.status_code, 200)
+
+      const resolvedHooks = await request('/auth/admin/webhooks', { headers: authHeader() })
+      const resolvedEntry = resolvedHooks.json.find((item: any) => item.id === hookId)
+      assert.equal(resolvedEntry.currently_failing, false)
+      assert.equal(resolvedEntry.undismissed_failure_count, 1)
+      assert.equal(resolvedEntry.failures_dismissible, true)
+
+      const resolvedDash = await request('/auth/admin/dashboard', { headers: authHeader() })
+      assert.equal(resolvedDash.json.webhook_failure_summary.active_failing_count, 0)
+      assert.equal(resolvedDash.json.webhook_failure_summary.dismissible_count, 1)
+      assert.equal(resolvedDash.json.webhook_failure_summary.can_dismiss_all, true)
+
+      const dismissOne = await request(`/auth/admin/webhooks/${hookId}/dismiss-failures`, { method: 'POST', headers: authHeader() })
+      assert.equal(dismissOne.response.status, 200)
+      assert.equal(dismissOne.json.dismissed, 1)
+
+      const cleanDash = await request('/auth/admin/dashboard', { headers: authHeader() })
+      assert.equal(cleanDash.json.failed_webhook_deliveries.length, 0)
+      assert.equal(cleanDash.json.webhook_failure_summary.total_undismissed, 0)
+      const cleanHooks = await request('/auth/admin/webhooks', { headers: authHeader() })
+      assert.equal(cleanHooks.json.find((item: any) => item.id === hookId).undismissed_failure_count, 0)
+
+      // 3. New failure re-triggers alert, and disabling allows cleanup dismissal
+      responderStatus = 502
+      const relapseTest = await request(`/auth/admin/webhooks/${hookId}/test`, { method: 'POST', headers: authHeader() })
+      assert.equal(relapseTest.response.status, 200)
+      assert.equal(relapseTest.json.delivered, false)
+      const relapseDash = await request('/auth/admin/dashboard', { headers: authHeader() })
+      assert.equal(relapseDash.json.webhook_failure_summary.total_undismissed, 1)
+      assert.equal(relapseDash.json.webhook_failure_summary.active_failing_count, 1)
+
+      const disableRes = await request(`/auth/admin/webhooks/${hookId}`, { method: 'PATCH', headers: authHeader(), body: JSON.stringify({ enabled: false }) })
+      assert.equal(disableRes.response.status, 200)
+      const dismissDisabled = await request('/auth/admin/webhooks/failures/dismiss', { method: 'POST', headers: authHeader() })
+      assert.equal(dismissDisabled.response.status, 200)
+      assert.equal(dismissDisabled.json.dismissed, 1)
+      const afterDisableDash = await request('/auth/admin/dashboard', { headers: authHeader() })
+      assert.equal(afterDisableDash.json.webhook_failure_summary.total_undismissed, 0)
+    } finally {
+      ;(dnsPromises as any).lookup = origLookup
+      ;(http as any).request = origRequest
+      syncBuiltinESMExports()
+      await request(`/auth/admin/webhooks/${hookId}`, { method: 'DELETE', headers: authHeader() })
+    }
+  })
+
   test('sanitizes non-ASCII branding title headers, exposes /branding-meta, and rejects malformed inputs cleanly', async () => {
     const saved = await request('/auth/admin/settings', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ public_title: 'yaemi — paste 🚀 & <ok>', accent_color: '#fbbf24', base_api_url: 'http://localhost:8000/api' }) })
     assert.equal(saved.response.status, 200)

@@ -32,9 +32,9 @@ interface ShortcutGroup {
 
 function groups(): ShortcutGroup[] {
   const globalItems: ShortcutItem[] = [
-    { keys: ['?'], description: 'Open keyboard shortcuts' },
-    { keys: ['['], description: 'Collapse or expand sidebar' },
-    { keys: [','], description: 'Open preferences' },
+    { keys: ['?'], description: 'Keyboard shortcuts' },
+    { keys: ['['], description: 'Toggle sidebar' },
+    { keys: [','], description: 'Preferences' },
     { keys: ['g', 'f'], description: 'Go to Files' },
   ]
   if (props.showHistory) {
@@ -43,35 +43,35 @@ function groups(): ShortcutGroup[] {
   if (props.showAdmin) {
     globalItems.push({ keys: ['g', 'a'], description: 'Go to Admin' })
   }
-  globalItems.push({ keys: ['g', 'p'], description: 'Go to Account settings' })
-  globalItems.push({ keys: ['Esc'], description: 'Close open dialog or menu' })
+  globalItems.push({ keys: ['g', 'p'], description: 'Go to Account' })
+  globalItems.push({ keys: ['Esc'], description: 'Close dialog or menu' })
 
   return [
     { title: 'Navigation & Global', items: globalItems },
     {
       title: 'Upload & Paste',
       items: [
-        { keys: ['u'], description: 'Choose files to upload' },
-        { keys: ['t'], description: 'Focus text paste composer' },
-        { keys: ['Mod+V'], description: 'Paste file, image, or text anywhere on Files' },
-        { keys: ['Mod+Enter'], description: 'Upload text from composer' },
+        { keys: ['u'], description: 'Browse files' },
+        { keys: ['t'], description: 'Focus text paste' },
+        { keys: ['Mod+V'], description: 'Paste from clipboard' },
+        { keys: ['Mod+Enter'], description: 'Upload text' },
       ],
     },
     {
       title: 'History & Tables',
       items: [
-        { keys: ['/'], description: 'Focus search input' },
-        { keys: ['j', 'k'], description: 'Move between rows (or arrow keys)' },
+        { keys: ['/'], description: 'Search' },
+        { keys: ['j', 'k'], description: 'Next / previous row' },
         { keys: ['←', '→'], description: 'Previous / next page' },
       ],
     },
     {
       title: 'Preview & Admin',
       items: [
-        { keys: ['Mod+C'], description: 'Copy preview link or text (when nothing selected)' },
-        { keys: ['d'], description: 'Download open preview' },
-        { keys: ['o'], description: 'Open preview in new tab' },
-        { keys: ['Mod+S'], description: 'Save admin settings' },
+        { keys: ['Mod+C'], description: 'Copy preview' },
+        { keys: ['d'], description: 'Download preview' },
+        { keys: ['o'], description: 'Open in new tab' },
+        { keys: ['Mod+S'], description: 'Save settings' },
       ],
     },
   ]
@@ -90,10 +90,7 @@ function groups(): ShortcutGroup[] {
         data-testid="shortcuts-dialog"
       >
         <header class="shortcuts-header">
-          <div>
-            <h2 id="shortcuts-dialog-title">Keyboard shortcuts</h2>
-            <p>Shortcuts are paused automatically while typing in inputs.</p>
-          </div>
+          <h2 id="shortcuts-dialog-title">Keyboard shortcuts</h2>
           <button
             ref="closeButtonRef"
             class="btn-ghost icon-close"
@@ -146,7 +143,7 @@ function groups(): ShortcutGroup[] {
 }
 .shortcuts-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
   margin-bottom: var(--space-4);
@@ -156,11 +153,6 @@ function groups(): ShortcutGroup[] {
   font-weight: 600;
   color: var(--text);
   line-height: var(--lh-tight);
-}
-.shortcuts-header p {
-  margin-top: 4px;
-  color: var(--text2);
-  font-size: var(--fs-xs);
 }
 .shortcuts-grid {
   display: grid;

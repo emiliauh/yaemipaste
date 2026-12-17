@@ -168,8 +168,7 @@ async function loginWithPasskey() {
           </span>
           <span>{{ appName }}</span>
         </div>
-        <h1>Sign in to {{ appName }}.</h1>
-        <p>Upload files or paste text, share the link, and find it again in your history.</p>
+        <h1>Log in to {{ appName }}</h1>
       </section>
 
       <section class="login-surface">
@@ -249,7 +248,7 @@ async function loginWithPasskey() {
 
             <div class="form-footer single-action">
               <button type="submit" class="btn-primary" :disabled="loading">
-                {{ loading ? 'Logging in…' : 'Login' }}
+                {{ loading ? 'Logging in…' : 'Log in' }}
               </button>
             </div>
           </form>
@@ -348,13 +347,6 @@ async function loginWithPasskey() {
   letter-spacing: -.025em;
   line-height: 1.12;
   font-weight: 580;
-}
-.login-intro > p {
-  max-width: 34ch;
-  margin-top: var(--space-3);
-  color: var(--text2);
-  font-size: var(--fs-body);
-  line-height: 1.6;
 }
 .login-surface { width: 100%; }
 .registration-notice svg {

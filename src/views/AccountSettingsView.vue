@@ -155,7 +155,6 @@ onMounted(async () => {
   <div class="account-view" data-testid="account-page">
     <header class="page-header">
       <h1>Account</h1>
-      <p>Manage your profile picture, password, and active sessions.</p>
     </header>
 
     <div class="account-flow">
@@ -166,7 +165,7 @@ onMounted(async () => {
             <span class="profile-name">{{ username }}</span>
           </div>
           <p class="profile-subline">
-            <span>{{ isAdmin ? 'Administrator' : 'Member' }}</span>
+            <span>{{ isAdmin ? 'Admin' : 'Member' }}</span>
             <template v-if="memberSince">
               <span aria-hidden="true"> · </span>
               <span>Member since {{ memberSince }}</span>
@@ -203,7 +202,7 @@ onMounted(async () => {
               Remove picture
             </button>
           </div>
-          <p class="field-hint">Resized to 128×128 and synced to your account.</p>
+          <p class="field-hint">Resized to 128×128.</p>
           <input
             ref="avatarInput"
             type="file"
@@ -231,7 +230,6 @@ onMounted(async () => {
               @click="setColor(color)"
             />
           </div>
-          <p class="field-hint">Used behind the picture and when no picture is set.</p>
         </div>
       </section>
 
@@ -360,7 +358,6 @@ onMounted(async () => {
         <div class="section-heading">
           <h2 class="section-title">Sessions</h2>
         </div>
-        <p class="field-hint">Sign out of all active browsers and devices, or log out of this device.</p>
         <div class="session-actions">
           <button
             class="btn-secondary"
@@ -388,8 +385,8 @@ onMounted(async () => {
       :open="logoutDialogMode !== null"
       :app-name="appName"
       :title="logoutDialogMode === 'all' ? 'Log out of all devices?' : undefined"
-      :message="logoutDialogMode === 'all' ? 'This signs out every active session across all devices, including this browser. You will need to sign in again.' : undefined"
-      :confirm-label="logoutDialogMode === 'all' ? 'Log out all devices' : 'Log out'"
+      :message="logoutDialogMode === 'all' ? 'Ends every active session, including this browser.' : undefined"
+      :confirm-label="logoutDialogMode === 'all' ? 'Log out of all devices' : 'Log out'"
       @close="cancelLogout"
       @confirm="confirmLogoutAction"
     />
@@ -413,12 +410,6 @@ onMounted(async () => {
   font-weight: 650;
   letter-spacing: -0.025em;
   line-height: var(--lh-tight);
-  margin: 0;
-}
-.page-header p {
-  color: var(--text2);
-  font-size: var(--fs-sm);
-  line-height: var(--lh-body);
   margin: 0;
 }
 .account-flow {

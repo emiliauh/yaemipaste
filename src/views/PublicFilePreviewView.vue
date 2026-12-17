@@ -313,7 +313,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <pre class="text-preview">{{ textPreview }}</pre>
-            <p v-if="textPreviewTruncated" class="preview-note">Preview truncated for performance. Download or open raw to view the full file.</p>
+            <p v-if="textPreviewTruncated" class="preview-note">Preview truncated. Download or open raw for the full file.</p>
           </div>
           <iframe
             v-else-if="isPdf"
@@ -323,7 +323,6 @@ onBeforeUnmount(() => {
           />
           <div v-else class="no-preview">
             <p>No preview available for this file type.</p>
-            <p>Use <strong>Download file</strong> to open it locally.</p>
           </div>
 
           <div class="actions">

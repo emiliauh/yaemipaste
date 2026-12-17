@@ -887,12 +887,10 @@ onBeforeUnmount(() => {
   <div class="files-tab">
     <header class="page-head">
       <h1>Share a file or paste</h1>
-      <p class="policy-summary">
-        <span>{{ policyPrivacyText }}</span>
-        <span aria-hidden="true"> · </span>
-        <span>{{ policyRetentionText }}</span>
-        <span v-if="uploadSizeLimitText" class="upload-limit-note"> · Max {{ uploadSizeLimitText }}</span>
-        <span v-if="!browserEncryptionReady" class="policy-warning"> · HTTPS required for browser encryption</span>
+      <p v-if="uploadSizeLimitText || !browserEncryptionReady" class="policy-summary">
+        <span v-if="uploadSizeLimitText" class="upload-limit-note">Max {{ uploadSizeLimitText }}</span>
+        <span v-if="uploadSizeLimitText && !browserEncryptionReady" aria-hidden="true"> · </span>
+        <span v-if="!browserEncryptionReady" class="policy-warning">HTTPS required for browser encryption</span>
       </p>
     </header>
 
@@ -1005,14 +1003,11 @@ onBeforeUnmount(() => {
                 </svg>
               </button>
             </div>
-            <p v-if="!stagedFiles.length" class="password-note">
-              Used to encrypt locally; never sent to the server.
-            </p>
           </div>
 
           <div v-if="stagedFiles.length" class="staged-files-bar" role="status">
             <span class="staged-note">
-              {{ stagedFiles.length }} {{ stagedFiles.length === 1 ? 'file' : 'files' }} staged. Enter password and click Upload staged.
+              {{ stagedFiles.length }} {{ stagedFiles.length === 1 ? 'file' : 'files' }} waiting for a password.
             </span>
             <div class="staged-actions">
               <button
@@ -1064,11 +1059,8 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="upload-zone-title">
-            {{ isTouchViewport ? 'Choose files or paste from clipboard' : `Drop files, browse, or press ${pasteShortcutLabel}` }}
+            {{ isTouchViewport ? 'Select files to upload' : `Drop files or press ${pasteShortcutLabel}` }}
           </div>
-          <p class="upload-zone-subtitle">
-            {{ isTouchViewport ? 'Select one or multiple files to share' : 'Any file type · multiple files supported' }}
-          </p>
 
           <div class="upload-zone-actions" @click.stop>
             <button type="button" class="btn-secondary btn-sm" @click="openFilePicker">
@@ -1182,7 +1174,7 @@ onBeforeUnmount(() => {
           data-testid="text-paste"
           class="text-paste-input"
           rows="5"
-          placeholder="Paste logs, code, notes, or snippets…"
+          placeholder="Paste text…"
           @keydown.ctrl.enter.prevent="submitText"
           @keydown.meta.enter.prevent="submitText"
         />
@@ -1198,7 +1190,7 @@ onBeforeUnmount(() => {
           </button>
 
           <div class="text-composer-submit-group">
-            <span class="submit-shortcut-hint" aria-hidden="true">
+            <span v-if="!isTouchViewport" class="submit-shortcut-hint" aria-hidden="true">
               <kbd>{{ submitShortcutLabel }}</kbd>
               <span>to upload</span>
             </span>
@@ -1208,7 +1200,7 @@ onBeforeUnmount(() => {
               :disabled="loading || !text.trim()"
               @click="submitText"
             >
-              {{ loading ? 'Uploading…' : 'Upload Text' }}
+              {{ loading ? 'Uploading…' : 'Upload text' }}
             </button>
           </div>
         </div>
@@ -1263,7 +1255,7 @@ onBeforeUnmount(() => {
               <svg v-if="copiedTarget === `link-${latestShare.id}`" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="20 6 9 17 4 12" />
               </svg>
-              <span>{{ copiedTarget === `link-${latestShare.id}` ? 'Copied' : 'Copy Link' }}</span>
+              <span>{{ copiedTarget === `link-${latestShare.id}` ? 'Copied' : 'Copy link' }}</span>
             </button>
 
             <button
@@ -1275,7 +1267,7 @@ onBeforeUnmount(() => {
               <svg v-if="copiedTarget === `raw-${latestShare.id}`" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="20 6 9 17 4 12" />
               </svg>
-              <span>{{ copiedTarget === `raw-${latestShare.id}` ? 'Copied' : 'Copy Raw' }}</span>
+              <span>{{ copiedTarget === `raw-${latestShare.id}` ? 'Copied' : 'Copy raw' }}</span>
             </button>
 
             <button
@@ -1287,7 +1279,7 @@ onBeforeUnmount(() => {
               <svg v-if="copiedTarget === `key-${latestShare.id}`" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="20 6 9 17 4 12" />
               </svg>
-              <span>{{ copiedTarget === `key-${latestShare.id}` ? 'Copied' : 'Copy Key' }}</span>
+              <span>{{ copiedTarget === `key-${latestShare.id}` ? 'Copied' : 'Copy key' }}</span>
             </button>
 
             <a
@@ -1350,7 +1342,7 @@ onBeforeUnmount(() => {
                 <path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3" />
               </svg>
             </div>
-            <div class="window-drop-title">Drop files anywhere to upload</div>
+            <div class="window-drop-title">Drop files to upload</div>
             <p class="window-drop-sub">{{ policyPrivacyText }} · {{ policyRetentionText }}</p>
           </div>
         </div>
@@ -1414,8 +1406,8 @@ onBeforeUnmount(() => {
 .upload-options-bar {
   background: color-mix(in srgb, var(--bg2) 55%, var(--bg1));
   border-bottom: 1px solid var(--border);
-  border-top-left-radius: calc(var(--radius-lg) - 1px);
-  border-top-right-radius: calc(var(--radius-lg) - 1px);
+  border-top-left-radius: calc(var(--radius-md) - 1px);
+  border-top-right-radius: calc(var(--radius-md) - 1px);
   padding: 12px 16px;
   display: flex;
   align-items: center;
@@ -1574,12 +1566,6 @@ onBeforeUnmount(() => {
   background: var(--surface2);
 }
 
-.password-note {
-  margin: 0;
-  color: var(--text2);
-  font-size: var(--fs-xs);
-}
-
 .staged-files-bar {
   display: flex;
   align-items: center;
@@ -1672,12 +1658,6 @@ onBeforeUnmount(() => {
   font-size: var(--fs-h2);
   font-weight: 600;
   letter-spacing: -0.015em;
-}
-
-.upload-zone-subtitle {
-  margin: 0;
-  color: var(--text2);
-  font-size: var(--fs-sm);
 }
 
 .upload-zone-actions {

@@ -43,6 +43,14 @@ export type AuthUser = {
   avatar_image: string | null
 }
 
+export type WebhookDeliveryOutcome = {
+  delivery_id: number
+  status: 'delivered' | 'failed'
+  status_code: number | null
+  error: string | null
+  delivered_at: number
+}
+
 function normalized(value: unknown): string { return String(value ?? '').trim().toLowerCase() }
 export function isInstallerSecret(value: string): boolean {
   return /^[a-f0-9]{64}$/.test(value) && !/^([a-f0-9])\1{63}$/.test(value)
@@ -624,6 +632,77 @@ export class AuthService {
     return this.db.query<{ events: string }>('SELECT events FROM webhooks WHERE enabled=1').some(hook => hook.events.split(',').map(value => value.trim()).includes(event))
   }
 
+  private async deliverToHook(
+    hook: { id: number; url: string; events: string; secret_enc: string | null },
+    event: string,
+    payload: Record<string, unknown>,
+    createdAt: number,
+    signal?: AbortSignal,
+  ): Promise<WebhookDeliveryOutcome> {
+    const target = new URL(hook.url)
+    const body = webhookPayload(target, event, createdAt, payload)
+    const delivery = this.db.run('INSERT INTO webhook_deliveries (webhook_id,event,payload,status,created_at) VALUES (?,?,?,?,?)', [hook.id, event, body, 'pending', createdAt])
+    const deliveryId = Number(delivery.lastInsertRowid)
+    let statusCode: number | null = null
+    let error = ''
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(body)),
+      }
+      const secret = this.decryptSecret(hook.secret_enc)
+      if (secret) {
+        const timestamp = String(createdAt)
+        const sig = createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex')
+        headers['X-Yaemipaste-Timestamp'] = timestamp
+        headers['X-Yaemipaste-Signature-256'] = `sha256=${sig}`
+      }
+      let current = webhookRequestUrl(target)
+      let response: Awaited<ReturnType<typeof requestPinnedHttp>> | undefined
+      for (let attempt = 0; attempt < 5; attempt++) {
+        response = await requestPinnedHttp(current, { method: 'POST', headers, body, timeoutMs: 5_000, signal })
+        const status = response.statusCode ?? 0
+        if (status < 300 || status >= 400) break
+        const locationHeader = response.headers.location
+        const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader
+        response.destroy()
+        if (!location) throw new Error('webhook redirect is invalid')
+        const nextUrl = new URL(location, current)
+        assertSafeRedirect(current, nextUrl)
+        current = nextUrl
+      }
+      if (!response) throw new Error('webhook request failed')
+      statusCode = response.statusCode ?? null
+      if (statusCode == null || statusCode < 200 || statusCode >= 300) error = `HTTP ${statusCode ?? 0}`
+      response.destroy()
+    } catch (cause) {
+      error = String(cause instanceof Error ? cause.message : cause)
+    }
+    const finalStatus: 'delivered' | 'failed' = error ? 'failed' : 'delivered'
+    const deliveredAt = nowSeconds()
+    this.db.run('UPDATE webhook_deliveries SET status=?,status_code=?,error=?,delivered_at=? WHERE id=?', [finalStatus, statusCode, error || null, deliveredAt, deliveryId])
+    return {
+      delivery_id: deliveryId,
+      status: finalStatus,
+      status_code: statusCode,
+      error: error || null,
+      delivered_at: deliveredAt,
+    }
+  }
+
+  async deliverWebhookNow(hookId: number, event: string, payload: Record<string, unknown>): Promise<WebhookDeliveryOutcome | null> {
+    const hook = this.db.get<{ id: number; url: string; events: string; secret_enc: string | null }>('SELECT id,url,events,secret_enc FROM webhooks WHERE id=? AND enabled=1', [hookId])
+    if (!hook) return null
+    const controller = new AbortController()
+    const deadline = setTimeout(() => controller.abort(new Error('webhook delivery deadline exceeded')), WEBHOOK_BATCH_TIMEOUT_MS)
+    deadline.unref?.()
+    try {
+      return await this.deliverToHook(hook, event, payload, nowSeconds(), controller.signal)
+    } finally {
+      clearTimeout(deadline)
+    }
+  }
+
   dispatchWebhook(event: string, payload: Record<string, unknown>) {
     void (async () => {
       type HookRow = { id: number; url: string; events: string; secret_enc: string | null }
@@ -639,45 +718,7 @@ export class AuthService {
       deadline.unref?.()
 
       try {
-        await Promise.allSettled(hooks.map(async hook => {
-          const target = new URL(hook.url)
-          const body = webhookPayload(target, event, createdAt, payload)
-          const delivery = this.db.run('INSERT INTO webhook_deliveries (webhook_id,event,payload,status,created_at) VALUES (?,?,?,?,?)', [hook.id, event, body, 'pending', createdAt])
-          let statusCode: number | null = null
-          let error = ''
-          try {
-            const headers: Record<string, string> = {
-              'Content-Type': 'application/json',
-              'Content-Length': String(Buffer.byteLength(body)),
-            }
-            const secret = this.decryptSecret(hook.secret_enc)
-            if (secret) {
-              const timestamp = String(createdAt)
-              const sig = createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex')
-              headers['X-Yaemipaste-Timestamp'] = timestamp
-              headers['X-Yaemipaste-Signature-256'] = `sha256=${sig}`
-            }
-            let current = webhookRequestUrl(target)
-            let response: Awaited<ReturnType<typeof requestPinnedHttp>> | undefined
-            for (let attempt = 0; attempt < 5; attempt++) {
-              response = await requestPinnedHttp(current, { method: 'POST', headers, body, timeoutMs: 5_000, signal: controller.signal })
-              const status = response.statusCode ?? 0
-              if (status < 300 || status >= 400) break
-              const locationHeader = response.headers.location
-              const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader
-              response.destroy()
-              if (!location) throw new Error('webhook redirect is invalid')
-              const nextUrl = new URL(location, current)
-              assertSafeRedirect(current, nextUrl)
-              current = nextUrl
-            }
-            if (!response) throw new Error('webhook request failed')
-            statusCode = response.statusCode ?? null
-            if (statusCode == null || statusCode < 200 || statusCode >= 300) error = `HTTP ${statusCode ?? 0}`
-            response.destroy()
-          } catch (cause) { error = String(cause instanceof Error ? cause.message : cause) }
-          this.db.run('UPDATE webhook_deliveries SET status=?,status_code=?,error=?,delivered_at=? WHERE id=?', [error ? 'failed' : 'delivered', statusCode, error || null, nowSeconds(), Number(delivery.lastInsertRowid)])
-        }))
+        await Promise.allSettled(hooks.map(hook => this.deliverToHook(hook, event, payload, createdAt, controller.signal)))
       } finally {
         clearTimeout(deadline)
       }

@@ -824,7 +824,6 @@ onBeforeUnmount(() => {
         role="dialog"
         aria-modal="true"
         aria-labelledby="encrypted-preview-title"
-        aria-describedby="encrypted-preview-desc"
       >
         <div class="password-modal-header">
           <strong id="encrypted-preview-title">Preview encrypted file</strong>
@@ -837,9 +836,6 @@ onBeforeUnmount(() => {
           >
             ✕
           </button>
-        </div>
-        <div id="encrypted-preview-desc" class="password-modal-copy">
-          Enter the decryption {{ passwordSalt ? 'password' : 'key' }} to preview this file in-app.
         </div>
         <form class="password-form" @submit.prevent="decryptPreview">
           <div class="password-field">
@@ -918,10 +914,7 @@ onBeforeUnmount(() => {
 
         <div class="modal-body">
           <div v-if="props.loading" class="preview-loading" aria-live="polite">
-            <div class="loading-copy">
-              <span class="loading-kicker">Loading preview</span>
-              <span>Fetching the file details and reserving the preview space.</span>
-            </div>
+            <span class="loading-kicker">Loading preview</span>
             <div class="preview-skeleton" aria-hidden="true">
               <span></span>
               <span></span>
@@ -951,7 +944,7 @@ onBeforeUnmount(() => {
 
           <div v-else-if="isImage && mediaTooLarge" class="fallback-preview" data-testid="preview-too-large">
             <div class="fallback-title">Too large to preview here</div>
-            <div class="fallback-meta">File size: {{ sizeLabel }}. Use Download below.</div>
+            <div class="fallback-meta">{{ sizeLabel }}</div>
           </div>
 
           <div v-else-if="(isImage || isVideo) && mediaError" class="fallback-preview media-error-card" role="alert">
@@ -996,13 +989,13 @@ onBeforeUnmount(() => {
               <pre class="text-preview">{{ textPreview }}</pre>
             </div>
             <p v-if="textPreviewTruncated && !textError && !textLoading" class="preview-note">
-              Preview truncated for performance. Open in a tab or download to view the full file.
+              Preview truncated. Download or open raw for the full file.
             </p>
           </div>
 
           <div v-else class="fallback-preview">
             <div class="fallback-title">{{ props.tooLarge ? 'Too large to preview here' : 'No inline preview available' }}</div>
-            <div class="fallback-meta">File size: {{ sizeLabel }}. Use Download below.</div>
+            <div class="fallback-meta">{{ sizeLabel }}</div>
           </div>
         </div>
 
@@ -1051,11 +1044,11 @@ onBeforeUnmount(() => {
                 >
                   <a :href="previewPageUrl" target="_blank" rel="noopener" role="menuitem" class="copy-menu-item">
                     <span class="copy-menu-title">Open preview</span>
-                    <span class="copy-menu-note">Share page in a new tab</span>
+                    <span class="copy-menu-note">Share page</span>
                   </a>
                   <a :href="openRawUrl" target="_blank" rel="noopener" role="menuitem" class="copy-menu-item">
                     <span class="copy-menu-title">Open raw</span>
-                    <span class="copy-menu-note">{{ isBlobPreviewDisabledForCopy ? 'Decrypted file in a new tab' : 'Direct file in a new tab' }}</span>
+                    <span class="copy-menu-note">{{ isBlobPreviewDisabledForCopy ? 'Decrypted file' : 'Direct file' }}</span>
                   </a>
                 </div>
               </Transition>
@@ -1111,7 +1104,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button type="button" role="menuitem" :disabled="isBlobPreviewDisabledForCopy" @click="copyUrlValue(rawFileUrl)">
                     <span class="copy-menu-title">Copy raw URL</span>
-                    <span class="copy-menu-note">{{ isBlobPreviewDisabledForCopy ? 'Decrypted blobs cannot be shared as URLs' : 'Direct file' }}</span>
+                    <span class="copy-menu-note">{{ isBlobPreviewDisabledForCopy ? 'Unavailable for decrypted files' : 'Direct file' }}</span>
                   </button>
                 </div>
               </Transition>
@@ -1271,10 +1264,6 @@ onBeforeUnmount(() => {
   padding: var(--space-4);
   font-size: var(--fs-sm);
   line-height: var(--lh-body);
-}
-.loading-copy {
-  display: grid;
-  gap: var(--space-1);
 }
 .loading-kicker {
   color: var(--text);

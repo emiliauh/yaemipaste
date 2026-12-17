@@ -17,7 +17,7 @@ const capturedError = ref<string | null>(null)
 const workspaceComponentKey = computed(() => route.path.startsWith('/admin') ? 'admin' : route.fullPath)
 
 function handleSessionInvalidated() {
-  notificationStore.push('Your session has ended. Please log in again.', 'error')
+  notificationStore.push('Session expired. Log in again.', 'error')
   if (route.path !== '/login') void router.push('/login')
 }
 
@@ -53,7 +53,7 @@ onBeforeUnmount(() => window.removeEventListener(SESSION_INVALIDATED_EVENT, hand
 <template>
   <div v-if="!isOnline" class="offline-banner" role="status" aria-live="polite">
     <span class="offline-dot" aria-hidden="true"></span>
-    <span>You are currently offline. Uploads and account sync require a connection.</span>
+    <span>Offline. Uploads and sync require a connection.</span>
   </div>
 
   <div v-if="capturedError" class="app-error-boundary" role="alert">

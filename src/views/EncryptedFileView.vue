@@ -249,7 +249,7 @@ async function load(allowLarge = false) {
     const urls = [fileUrl(resolvedName), downloadFileUrl(resolvedName), browserFileUrl(resolvedName)]
     sourceUrlsRef.value = urls
 
-    await setStage('downloading', 'Downloading & decrypting in this browser…')
+    await setStage('downloading', 'Downloading and decrypting…')
     const keyPromise = resolveDecryptionKey({ rawKey: key.value })
     let pendingLargeMeta: EncryptedMetadata | null = null
     const textPreviewHint = isKnownTextFileName(resolvedName)
@@ -280,7 +280,7 @@ async function load(allowLarge = false) {
       },
       onProgress: (percent) => {
         statusStep.value = 'decrypting'
-        status.value = `Decrypting in this browser… ${percent}%`
+        status.value = `Decrypting… ${percent}%`
       },
     }).catch((err) => {
       if (pendingLargeMeta) {
@@ -316,7 +316,7 @@ async function load(allowLarge = false) {
     truncatedForPreview.value = result.blob.size < result.metadata.size
 
     if (previewMime.startsWith('text/')) {
-      await setStage('previewing', 'Preparing a safe text preview…')
+      await setStage('previewing', 'Loading preview…')
       await populateTextPreview(previewBlob, result.metadata.size)
     }
 
@@ -428,7 +428,7 @@ onBeforeUnmount(() => {
 
         <div v-else-if="largeConfirmMeta" class="large-confirm" data-testid="large-encrypted-confirm">
           <p class="state">
-            This encrypted file ({{ largeConfirmMeta.name }}) is {{ formatBytes(largeConfirmMeta.size) }}. It has to be downloaded and decrypted in this browser, which needs about twice that much free disk space while the encrypted and decrypted copies both exist.
+            {{ largeConfirmMeta.name }} ({{ formatBytes(largeConfirmMeta.size) }}) decrypts in your browser and needs roughly twice its size in free space.
           </p>
           <div class="actions">
             <button class="btn-primary" type="button" @click="confirmLargeDownload">Download and decrypt</button>
@@ -466,9 +466,9 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <pre class="text-preview">{{ textPreview }}</pre>
-            <p v-if="textPreviewTruncated" class="preview-note">Preview truncated for performance. Download the file to view everything.</p>
+            <p v-if="textPreviewTruncated" class="preview-note">Preview truncated. Download or open raw for the full file.</p>
           </div>
-          <p v-else class="state">No inline preview available. Use <strong>Download decrypted file</strong> below.</p>
+          <p v-else class="state">No inline preview available.</p>
 
           <div class="actions">
             <button

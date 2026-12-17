@@ -98,10 +98,10 @@ function applyManualKey() {
           </svg>
         </div>
         <h1>Decryption key missing</h1>
-        <p>This file is encrypted but the link doesn't include a decryption key. Ask whoever shared this file for the full link, or paste the key below.</p>
+        <p>This link is missing its decryption key. Ask for the full link or enter the key below.</p>
 
         <form class="manual-key-form" @submit.prevent="applyManualKey">
-          <label for="manual-decryption-key">Decryption key (optional)</label>
+          <label for="manual-decryption-key">Decryption key</label>
           <div class="manual-key-row">
             <input
               id="manual-decryption-key"

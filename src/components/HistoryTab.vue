@@ -2885,7 +2885,7 @@ onBeforeUnmount(() => {
         <span class="history-meta">Latest: {{ latestFileDate }}</span>
 
         <div class="page-size-wrap">
-          <span class="page-size-label">Uploads per page</span>
+          <span class="page-size-label">Per page</span>
           <div class="page-size-segment" role="group" aria-label="Uploads per page">
             <button
               v-for="size in PAGE_SIZES"
@@ -2962,7 +2962,6 @@ onBeforeUnmount(() => {
           </svg>
         </span>
         <strong>History needs an account</strong>
-        <p>Anyone can see a public upload, but your history is only visible to you.</p>
         <button class="btn-primary account-action" type="button" @click="router.push('/login')">Log in to view history</button>
       </div>
 
@@ -2985,19 +2984,17 @@ onBeforeUnmount(() => {
       <div v-else-if="!filtered.length && !pinnedFiltered.length" class="state-card">
         <template v-if="search || debouncedSearch">
           <strong>No matching files</strong>
-          <p>Try a different filename or clear the search field.</p>
           <button type="button" class="btn-secondary btn-sm empty-action" @click="clearSearch">Clear search</button>
         </template>
         <template v-else>
-          <strong>You haven’t uploaded any files yet.</strong>
-          <p>Want to upload your first?</p>
+          <strong>No uploads yet</strong>
           <button class="btn-ghost empty-action" type="button" @click.stop.prevent="router.push('/files')">
             Upload
           </button>
         </template>
       </div>
 
-      <div v-else class="table-wrap" @mouseleave="hideHover">
+      <div v-else class="table-wrap table-surface" @mouseleave="hideHover">
         <table class="file-table">
           <thead>
             <tr>
@@ -3409,7 +3406,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div id="password-change-desc" class="password-modal-copy">
-            Updating this re-encrypts the file and refreshes your owner link.
+            Re-encrypts the file and generates a new link.
             <span v-if="passwordModalFile" class="password-modal-remaining">
               {{ passwordChangesRemaining(passwordModalFile.file_name) }} / {{ PASSWORD_CHANGE_LIMIT }} changes remaining.
             </span>
@@ -3486,7 +3483,6 @@ onBeforeUnmount(() => {
           role="dialog"
           aria-modal="true"
           aria-labelledby="password-preview-title"
-          aria-describedby="password-preview-desc"
         >
           <div class="password-modal-header">
             <strong id="password-preview-title">
@@ -3501,11 +3497,6 @@ onBeforeUnmount(() => {
             >
               ✕
             </button>
-          </div>
-          <div id="password-preview-desc" class="password-modal-copy">
-            {{ passwordPromptAction === 'download'
-              ? 'Enter the decryption password to download this file.'
-              : 'Enter the decryption password to preview this file in-app.' }}
           </div>
           <form class="password-form" @submit.prevent="submitPasswordPreview">
             <div class="password-field">
@@ -3555,7 +3546,6 @@ onBeforeUnmount(() => {
           role="dialog"
           aria-modal="true"
           aria-labelledby="key-preview-title"
-          aria-describedby="key-preview-desc"
         >
           <div class="password-modal-header">
             <strong id="key-preview-title">
@@ -3570,11 +3560,6 @@ onBeforeUnmount(() => {
             >
               ✕
             </button>
-          </div>
-          <div id="key-preview-desc" class="password-modal-copy">
-            {{ keyPromptAction === 'download'
-              ? 'Enter the decryption key to download this file.'
-              : 'Enter the decryption key to preview this file in-app.' }}
           </div>
           <form class="password-form" @submit.prevent="submitKeyPreview">
             <div class="password-field">
@@ -4612,8 +4597,10 @@ onBeforeUnmount(() => {
     grid-template-columns: 36px minmax(0, 1fr) 116px;
     column-gap: var(--space-2);
     padding: 0 8px;
-    background: color-mix(in srgb, var(--bg2) 55%, var(--bg1));
+    background: color-mix(in srgb, var(--bg2) 60%, var(--bg1));
     border-bottom: 0;
+    border-top-left-radius: calc(var(--table-radius, var(--radius-md)) - 1px);
+    border-top-right-radius: calc(var(--table-radius, var(--radius-md)) - 1px);
   }
 
   .file-table thead::after {

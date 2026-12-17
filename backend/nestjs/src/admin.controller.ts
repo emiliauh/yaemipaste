@@ -205,8 +205,9 @@ export class AdminController {
 
   @Get('dashboard') dashboard(@Req() request: Request) {
     const actor = this.actor(request); const uploads = this.uploadRows(); const users = this.users(uploads)
+    const { summary } = this.webhookHealthState()
     this.auth.audit(actor.username, 'admin.dashboard.view', null, 'success')
-    return { total_disk_usage_bytes: uploads.reduce((sum, item) => sum + item.size_bytes, 0), upload_count: uploads.length, user_count: users.length, suspended_user_count: users.filter(user => user.suspended_at != null).length, admin_count: users.filter(user => user.is_admin).length, users, recent_uploads: uploads.slice(0, 10), recent_audit: this.db.query('SELECT id,created_at,actor,action,target,status,reason FROM audit_log ORDER BY created_at DESC LIMIT 20'), failed_webhook_deliveries: this.db.query("SELECT id,webhook_id,event,status,status_code,error,created_at,delivered_at FROM webhook_deliveries WHERE status='failed' ORDER BY created_at DESC LIMIT 10"), config_status: { upload_path: this.storage.uploadRoot, max_content_length_bytes: this.config.value.maxContentLength, max_upload_dir_size_bytes: this.config.value.maxUploadDirSize ?? null, delete_expired_files_enabled: true, registration_enabled: this.auth.registrationEnabled() }, warnings: [] }
+    return { total_disk_usage_bytes: uploads.reduce((sum, item) => sum + item.size_bytes, 0), upload_count: uploads.length, user_count: users.length, suspended_user_count: users.filter(user => user.suspended_at != null).length, admin_count: users.filter(user => user.is_admin).length, users, recent_uploads: uploads.slice(0, 10), recent_audit: this.db.query('SELECT id,created_at,actor,action,target,status,reason FROM audit_log ORDER BY created_at DESC LIMIT 20'), failed_webhook_deliveries: this.db.query("SELECT id,webhook_id,event,status,status_code,error,created_at,delivered_at,dismissed_at FROM webhook_deliveries WHERE status='failed' AND dismissed_at IS NULL ORDER BY id DESC LIMIT 10"), webhook_failure_summary: summary, config_status: { upload_path: this.storage.uploadRoot, max_content_length_bytes: this.config.value.maxContentLength, max_upload_dir_size_bytes: this.config.value.maxUploadDirSize ?? null, delete_expired_files_enabled: true, registration_enabled: this.auth.registrationEnabled() }, warnings: [] }
   }
 
   @Get('users') listUsers(@Req() request: Request) { this.actor(request); return this.users() }
@@ -480,7 +481,94 @@ export class AdminController {
     return this.safeSettings()
   }
 
-  @Get('webhooks') listWebhooks(@Req() request: Request) { this.actor(request); return this.db.query('SELECT id,url,events,enabled,secret_preview,created_at,updated_at,updated_by FROM webhooks ORDER BY id').map(row => ({ ...row, events: String(row.events).split(',').filter(Boolean), enabled: Number(row.enabled) === 1, secret_configured: !!row.secret_preview })) }
+  private webhookHealthState() {
+    const webhookRows = this.db.query<{
+      id: number
+      url: string
+      events: string
+      enabled: number
+      secret_preview: string | null
+      created_at: number
+      updated_at: number
+      updated_by: string | null
+    }>('SELECT id,url,events,enabled,secret_preview,created_at,updated_at,updated_by FROM webhooks ORDER BY id')
+
+    const latestCompletedByWebhook = new Map<number, { status: string; status_code: number | null; error: string | null; delivered_at: number | null; created_at: number }>()
+    for (const row of this.db.query<{ webhook_id: number; status: string; status_code: number | null; error: string | null; delivered_at: number | null; created_at: number }>(
+      "SELECT webhook_id,status,status_code,error,delivered_at,created_at FROM webhook_deliveries WHERE webhook_id IS NOT NULL AND status IN ('delivered','failed') ORDER BY id DESC",
+    )) {
+      if (!latestCompletedByWebhook.has(row.webhook_id)) latestCompletedByWebhook.set(row.webhook_id, row)
+    }
+
+    const latestAnyByWebhook = new Map<number, { status: string; status_code: number | null; error: string | null; delivered_at: number | null; created_at: number }>()
+    for (const row of this.db.query<{ webhook_id: number; status: string; status_code: number | null; error: string | null; delivered_at: number | null; created_at: number }>(
+      'SELECT webhook_id,status,status_code,error,delivered_at,created_at FROM webhook_deliveries WHERE webhook_id IS NOT NULL ORDER BY id DESC',
+    )) {
+      if (!latestAnyByWebhook.has(row.webhook_id)) latestAnyByWebhook.set(row.webhook_id, row)
+    }
+
+    const undismissedByWebhook = new Map<number, number>()
+    let orphanedFailureCount = 0
+    for (const row of this.db.query<{ webhook_id: number | null; count: number }>(
+      "SELECT webhook_id, COUNT(*) AS count FROM webhook_deliveries WHERE status='failed' AND dismissed_at IS NULL GROUP BY webhook_id",
+    )) {
+      if (row.webhook_id == null) orphanedFailureCount += Number(row.count ?? 0)
+      else undismissedByWebhook.set(row.webhook_id, Number(row.count ?? 0))
+    }
+
+    const failingWebhookIds: number[] = []
+    const dismissibleWebhookIds: number[] = []
+    let activeFailingCount = 0
+    let dismissibleCount = orphanedFailureCount
+
+    const webhooks = webhookRows.map(row => {
+      const enabled = Number(row.enabled) === 1
+      const latestCompleted = latestCompletedByWebhook.get(row.id)
+      const latestAny = latestAnyByWebhook.get(row.id)
+      const currentlyFailing = enabled && latestCompleted?.status === 'failed'
+      const undismissedFailureCount = undismissedByWebhook.get(row.id) ?? 0
+      const failuresDismissible = undismissedFailureCount > 0 && !currentlyFailing
+
+      if (currentlyFailing) {
+        failingWebhookIds.push(row.id)
+        activeFailingCount += undismissedFailureCount
+      } else if (failuresDismissible) {
+        dismissibleWebhookIds.push(row.id)
+        dismissibleCount += undismissedFailureCount
+      }
+
+      return {
+        ...row,
+        events: String(row.events).split(',').filter(Boolean),
+        enabled,
+        secret_configured: !!row.secret_preview,
+        currently_failing: currentlyFailing,
+        undismissed_failure_count: undismissedFailureCount,
+        failures_dismissible: failuresDismissible,
+        last_delivery_status: latestAny?.status ?? null,
+        last_delivery_at: latestAny ? Number(latestAny.delivered_at ?? latestAny.created_at) : null,
+        last_delivery_status_code: latestAny?.status_code == null ? null : Number(latestAny.status_code),
+        last_delivery_error: latestAny?.error ?? null,
+      }
+    })
+
+    const totalUndismissed = activeFailingCount + dismissibleCount
+    return {
+      webhooks,
+      summary: {
+        failing_webhook_ids: failingWebhookIds,
+        dismissible_webhook_ids: dismissibleWebhookIds,
+        active_failing_count: activeFailingCount,
+        dismissible_count: dismissibleCount,
+        total_undismissed: totalUndismissed,
+        has_orphaned_failures: orphanedFailureCount > 0,
+        can_dismiss_all: totalUndismissed > 0 && activeFailingCount === 0,
+        can_dismiss_resolved: dismissibleCount > 0,
+      },
+    }
+  }
+
+  @Get('webhooks') listWebhooks(@Req() request: Request) { this.actor(request); return this.webhookHealthState().webhooks }
 
   @Post('webhooks')
   @HttpCode(200)
@@ -498,6 +586,41 @@ export class AdminController {
     const result: any = this.db.run('INSERT INTO webhooks (url,events,secret_hash,secret_preview,secret_enc,enabled,created_at,updated_at,updated_by) VALUES (?,?,?,?,?,?,?,?,?)', [url, list.join(','), secretHash, secret ? preview(secret) : null, secretEnc, body?.enabled === false ? 0 : 1, now, now, actor.username])
     this.auth.audit(actor.username, 'admin.webhook.create', url, 'success')
     return { detail: 'Webhook created', id: Number(result.lastInsertRowid) }
+  }
+
+  @Post('webhooks/failures/dismiss')
+  @HttpCode(200)
+  dismissAllWebhookFailures(@Req() request: Request) {
+    const actor = this.actor(request)
+    const { summary } = this.webhookHealthState()
+    if (summary.total_undismissed === 0) {
+      return {
+        detail: 'No failed webhook alerts to dismiss',
+        dismissed: 0,
+        remaining_active_failures: 0,
+        blocked_webhook_ids: [] as number[],
+      }
+    }
+    if (summary.dismissible_count === 0) {
+      throw apiError(409, 'Active webhook failures cannot be dismissed until a test or delivery succeeds')
+    }
+    const now = nowSeconds()
+    const result: any = summary.failing_webhook_ids.length > 0
+      ? this.db.run(
+          `UPDATE webhook_deliveries SET dismissed_at=? WHERE status='failed' AND dismissed_at IS NULL AND (webhook_id IS NULL OR webhook_id NOT IN (${summary.failing_webhook_ids.map(() => '?').join(',')}))`,
+          [now, ...summary.failing_webhook_ids],
+        )
+      : this.db.run("UPDATE webhook_deliveries SET dismissed_at=? WHERE status='failed' AND dismissed_at IS NULL", [now])
+    const dismissed = Number(result.changes ?? 0)
+    this.auth.audit(actor.username, 'admin.webhook.failures.dismiss_all', null, 'success', `${dismissed} dismissed`)
+    return {
+      detail: summary.active_failing_count > 0
+        ? `Dismissed ${dismissed} resolved failure${dismissed === 1 ? '' : 's'}; ${summary.active_failing_count} active remaining`
+        : 'Webhook failures dismissed',
+      dismissed,
+      remaining_active_failures: summary.active_failing_count,
+      blocked_webhook_ids: summary.failing_webhook_ids,
+    }
   }
 
   @Patch('webhooks/:id')
@@ -538,9 +661,38 @@ export class AdminController {
     return { detail: 'Webhook deleted' }
   }
 
+  @Post('webhooks/:id/dismiss-failures')
+  @HttpCode(200)
+  dismissWebhookFailures(@Req() request: Request, @Param('id') id: string) {
+    const actor = this.actor(request)
+    const hookId = parsePositiveId(id, 'webhook')
+    const hook = this.db.get<{ id: number; enabled: number }>('SELECT id,enabled FROM webhooks WHERE id=?', [hookId])
+    if (!hook) throw apiError(404, 'Webhook not found')
+    if (Number(hook.enabled) === 1) {
+      const latest = this.db.get<{ status: string }>(
+        "SELECT status FROM webhook_deliveries WHERE webhook_id=? AND status IN ('delivered','failed') ORDER BY id DESC LIMIT 1",
+        [hookId],
+      )
+      if (latest?.status === 'failed') {
+        throw apiError(409, 'Webhook is still failing. Run a passing test before dismissing.')
+      }
+    }
+    const result: any = this.db.run(
+      "UPDATE webhook_deliveries SET dismissed_at=? WHERE webhook_id=? AND status='failed' AND dismissed_at IS NULL",
+      [nowSeconds(), hookId],
+    )
+    const dismissed = Number(result.changes ?? 0)
+    this.auth.audit(actor.username, 'admin.webhook.failures.dismiss', String(hookId), 'success', `${dismissed} dismissed`)
+    return {
+      detail: dismissed ? 'Webhook failures dismissed' : 'No failed deliveries to dismiss',
+      dismissed,
+      webhook_id: hookId,
+    }
+  }
+
   @Post('webhooks/:id/test')
   @HttpCode(200)
-  testWebhook(@Req() request: Request, @Param('id') id: string) {
+  async testWebhook(@Req() request: Request, @Param('id') id: string) {
     const actor = this.actor(request)
     const hookId = parsePositiveId(id, 'webhook')
     const hook = this.db.get<{ id: number; enabled: number }>('SELECT id,enabled FROM webhooks WHERE id=?', [hookId])
@@ -549,11 +701,25 @@ export class AdminController {
       this.auth.audit(actor.username, 'admin.webhook.test', String(hookId), 'skipped')
       return { detail: 'Webhook test disabled', delivered: false }
     }
-    this.auth.dispatchWebhook('admin.webhook.test', { webhook_id: hookId, actor: actor.username })
-    this.auth.audit(actor.username, 'admin.webhook.test', String(hookId), 'success')
-    return { detail: 'Webhook test queued', delivered: true }
+    const outcome = await this.auth.deliverWebhookNow(hookId, 'admin.webhook.test', { webhook_id: hookId, actor: actor.username })
+    if (!outcome) {
+      this.auth.audit(actor.username, 'admin.webhook.test', String(hookId), 'skipped')
+      return { detail: 'Webhook test disabled', delivered: false }
+    }
+    const delivered = outcome.status === 'delivered'
+    this.auth.audit(actor.username, 'admin.webhook.test', String(hookId), delivered ? 'success' : 'failed', outcome.error)
+    return {
+      detail: delivered
+        ? (outcome.status_code ? `Webhook test passed (HTTP ${outcome.status_code})` : 'Webhook test passed')
+        : (outcome.error ? `Webhook test failed: ${outcome.error}` : 'Webhook test failed'),
+      delivered,
+      status: outcome.status,
+      status_code: outcome.status_code,
+      error: outcome.error,
+      delivery_id: outcome.delivery_id,
+    }
   }
 
-  @Get('webhooks/deliveries') deliveries(@Req() request: Request) { this.actor(request); return this.db.query('SELECT id,webhook_id,event,status,status_code,error,created_at,delivered_at FROM webhook_deliveries ORDER BY created_at DESC LIMIT 100') }
+  @Get('webhooks/deliveries') deliveries(@Req() request: Request) { this.actor(request); return this.db.query('SELECT id,webhook_id,event,status,status_code,error,created_at,delivered_at,dismissed_at FROM webhook_deliveries ORDER BY id DESC LIMIT 100') }
   @Get('audit') audit(@Req() request: Request) { this.actor(request); return this.db.query('SELECT id,created_at,actor,action,target,status,reason FROM audit_log ORDER BY created_at DESC LIMIT 200') }
 }

@@ -326,7 +326,6 @@ onBeforeUnmount(() => {
             </div>
             <div>
               <h1>Unlock protected file</h1>
-              <p class="subline">Enter the password to decrypt and view this file.</p>
             </div>
           </div>
 
@@ -389,7 +388,6 @@ onBeforeUnmount(() => {
               <h1>{{ metadata.name }}</h1>
               <StatusBadge variant="warning" label="Password-protected" />
             </div>
-            <p class="unlocked-subtitle">Decrypted locally in your browser.</p>
             <div class="preview-meta-strip">
               <span>{{ safePreviewMime }}</span>
               <span aria-hidden="true">·</span>
@@ -415,9 +413,9 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <pre class="text-preview">{{ textPreview }}</pre>
-            <p v-if="textPreviewTruncated" class="preview-note">Preview truncated for performance. Download the file to view everything.</p>
+            <p v-if="textPreviewTruncated" class="preview-note">Preview truncated. Download or open raw for the full file.</p>
           </div>
-          <p v-else class="state">No inline preview available. Use <strong>Download file</strong> below.</p>
+          <p v-else class="state">No inline preview available.</p>
 
           <div class="actions">
             <button
@@ -569,12 +567,6 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
   margin: 0;
 }
-.subline {
-  color: var(--text2);
-  font-size: var(--fs-xs);
-  line-height: var(--lh-body);
-  margin-top: 2px;
-}
 .pw-form {
   display: flex;
   flex-direction: column;
@@ -649,10 +641,6 @@ onBeforeUnmount(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
-}
-.unlocked-subtitle {
-  color: var(--text2);
-  font-size: var(--fs-xs);
 }
 .preview-meta-strip {
   display: flex;

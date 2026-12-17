@@ -3683,7 +3683,7 @@ test('history non-image preview shows size and download button', async ({ page }
   const modal = page.locator('.modal')
   await expect(modal).toBeVisible()
   await expect(modal.getByText('No inline preview available')).toBeVisible()
-  await expect(modal.getByText('File size: 12 B')).toBeVisible()
+  await expect(modal.locator('.fallback-meta')).toHaveText('12 B')
   await expect(modal.getByRole('button', { name: /^Download/ })).toHaveCount(1)
   await expect(modal.getByRole('button', { name: /^Download/ })).toBeVisible()
 })
@@ -4713,7 +4713,7 @@ test('login page explains when registration is disabled', async ({ page }) => {
   await expect(page.getByText('Registration is disabled.', { exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Register' })).toHaveCount(0)
   const footer = page.locator('.form-footer')
-  const loginButton = footer.getByRole('button', { name: 'Login' })
+  const loginButton = footer.getByRole('button', { name: 'Log in' })
   const footerBox = await footer.boundingBox()
   const loginBox = await loginButton.boundingBox()
   expect(footerBox).not.toBeNull()
@@ -4751,7 +4751,7 @@ test('login remember me unchecked stores auth in session storage', async ({ page
   await page.locator('input[autocomplete="username"]').fill('session-user')
   await page.locator('input[autocomplete="current-password"]').fill('password123')
   await page.getByLabel('remember me').uncheck()
-  await page.getByRole('button', { name: 'Login' }).click()
+  await page.getByRole('button', { name: 'Log in' }).click()
 
   await expect(page).toHaveURL(/\/files$/)
   await expect.poll(() => page.evaluate(() => ({
@@ -4942,7 +4942,7 @@ test('a confirmed-dead session (401) logs out cleanly with a clear message', asy
 
   await page.goto('/files')
   await expect(page).toHaveURL(/\/login$/)
-  await expect(page.getByText('Your session has ended. Please log in again.')).toBeVisible()
+  await expect(page.getByText('Session expired. Log in again.')).toBeVisible()
 
   const stored = await page.evaluate(() => ({
     jwt: localStorage.getItem('rp_jwt') ?? sessionStorage.getItem('rp_jwt'),
@@ -4962,7 +4962,7 @@ test('a permission error (403) never clears a valid session', async ({ page }) =
 
   await page.goto('/files')
   await expect(page).toHaveURL(/\/files$/)
-  await expect(page.getByText('Your session has ended. Please log in again.')).toHaveCount(0)
+  await expect(page.getByText('Session expired. Log in again.')).toHaveCount(0)
 
   const stored = await page.evaluate(() => ({
     jwt: localStorage.getItem('rp_jwt') ?? sessionStorage.getItem('rp_jwt'),
@@ -4982,7 +4982,7 @@ test('an invalid JWT is caught by the boot-time check alone, before any feature 
   })
 
   await page.goto('/login')
-  await expect(page.getByText('Your session has ended. Please log in again.')).toBeVisible()
+  await expect(page.getByText('Session expired. Log in again.')).toBeVisible()
   await expect.poll(() => page.evaluate(() => localStorage.getItem('rp_jwt'))).toBeNull()
 })
 
@@ -5015,7 +5015,7 @@ test('an upload rejected as unauthorized clears the session instead of just fail
     mimeType: 'text/plain',
     buffer: Buffer.from('content'),
   })
-  await expect(page.getByText('Your session has ended. Please log in again.')).toBeVisible()
+  await expect(page.getByText('Session expired. Log in again.')).toBeVisible()
   await expect.poll(() => page.evaluate(() => localStorage.getItem('rp_token'))).toBeNull()
 })
 
@@ -6563,7 +6563,7 @@ test.describe('large file handling', () => {
     const token = Buffer.from('huge.iso.rpenc').toString('base64url')
     await page.goto(`/file/${token}/preview#${encrypted.key}`)
     await expect(page.getByTestId('large-encrypted-confirm')).toContainText('7.0 GiB')
-    await expect(page.getByTestId('large-encrypted-confirm')).toContainText('about twice that much free disk space')
+    await expect(page.getByTestId('large-encrypted-confirm')).toContainText('roughly twice its size in free space')
     await expect(page.getByRole('button', { name: 'Download and decrypt' })).toBeVisible()
     expect(seen).toEqual([PREFIX_RANGE])
   })

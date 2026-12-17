@@ -37,8 +37,9 @@ export class DatabaseService implements OnModuleDestroy {
       CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log(created_at);
       CREATE TABLE IF NOT EXISTS admin_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT);
       CREATE TABLE IF NOT EXISTS webhooks (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, events TEXT NOT NULL, secret_hash TEXT, secret_preview TEXT, secret_enc TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT);
-      CREATE TABLE IF NOT EXISTS webhook_deliveries (id INTEGER PRIMARY KEY, webhook_id INTEGER, event TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, status_code INTEGER, error TEXT, created_at INTEGER NOT NULL, delivered_at INTEGER, FOREIGN KEY(webhook_id) REFERENCES webhooks(id) ON DELETE SET NULL);
+      CREATE TABLE IF NOT EXISTS webhook_deliveries (id INTEGER PRIMARY KEY, webhook_id INTEGER, event TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, status_code INTEGER, error TEXT, created_at INTEGER NOT NULL, delivered_at INTEGER, dismissed_at INTEGER, FOREIGN KEY(webhook_id) REFERENCES webhooks(id) ON DELETE SET NULL);
       CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_created_at ON webhook_deliveries(created_at);
+      CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_id ON webhook_deliveries(webhook_id, id DESC);
     `)
     const columns = this.query<{ name: string }>('PRAGMA table_info(users)')
     const existing = new Set(columns.map(row => row.name))
@@ -51,6 +52,12 @@ export class DatabaseService implements OnModuleDestroy {
     const webhookColumns = new Set(this.query<{ name: string }>('PRAGMA table_info(webhooks)').map(row => row.name))
     if (!webhookColumns.has('secret_enc')) {
       try { this.db.exec('ALTER TABLE webhooks ADD COLUMN secret_enc TEXT') } catch (error: any) {
+        if (!String(error?.message ?? '').includes('duplicate column')) throw error
+      }
+    }
+    const deliveryColumns = new Set(this.query<{ name: string }>('PRAGMA table_info(webhook_deliveries)').map(row => row.name))
+    if (!deliveryColumns.has('dismissed_at')) {
+      try { this.db.exec('ALTER TABLE webhook_deliveries ADD COLUMN dismissed_at INTEGER') } catch (error: any) {
         if (!String(error?.message ?? '').includes('duplicate column')) throw error
       }
     }

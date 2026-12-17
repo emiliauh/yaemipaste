@@ -10,6 +10,8 @@ import {
   adminDeleteUpload,
   adminDeleteUser,
   adminDeleteWebhook,
+  adminDismissAllWebhookFailures,
+  adminDismissWebhookFailures,
   adminListRegistrationTokens,
   adminPurgeExpired,
   adminPurgeUserUploads,
@@ -39,6 +41,7 @@ import {
   type AdminWebhook,
   type PasteFile,
   type WebhookDelivery,
+  type WebhookFailureSummary,
 } from '../lib/api'
 import ActionConfirmDialog from '../components/ActionConfirmDialog.vue'
 import AccentColorDialog from '../components/AccentColorDialog.vue'
@@ -155,10 +158,10 @@ const newRegistrationToken = ref({ label: '', ttl_seconds: '86400' })
 const registrationTokens = ref<AdminRegistrationToken[]>([])
 const registrationTokensLoading = ref(false)
 const registrationTokenExpiryOptions: SelectOption[] = [
-  { value: '3600', label: '1 hour', hint: 'Expires in 60 minutes' },
-  { value: '86400', label: '24 hours', hint: 'Default invitation window' },
-  { value: '604800', label: '7 days', hint: 'One week' },
-  { value: '2592000', label: '30 days', hint: 'One month' },
+  { value: '3600', label: '1 hour' },
+  { value: '86400', label: '24 hours' },
+  { value: '604800', label: '7 days' },
+  { value: '2592000', label: '30 days' },
   { value: '0', label: 'Never', hint: 'Until used or revoked' },
 ]
 const activeRegistrationTokenCount = computed(() => registrationTokens.value.filter((token) => token.status === 'available').length)
@@ -181,10 +184,10 @@ const currentAccent = computed(() => normalizeHex(settingsForm.value.accent_colo
 const currentLogo = computed(() => effectiveLogo(settingsForm.value, null))
 
 const webhookEventOptions = [
-  { value: 'file.uploaded', label: 'File uploaded', description: 'When a new file or paste is stored.' },
-  { value: 'file.deleted', label: 'File deleted', description: 'When a file is removed manually or by cleanup.' },
-  { value: 'user.created', label: 'User created', description: 'When an account is created.' },
-  { value: 'user.deleted', label: 'User deleted', description: 'When an account is removed.' },
+  { value: 'file.uploaded', label: 'File uploaded' },
+  { value: 'file.deleted', label: 'File deleted' },
+  { value: 'user.created', label: 'User created' },
+  { value: 'user.deleted', label: 'User deleted' },
 ]
 
 const filterText = ref('')
@@ -196,9 +199,9 @@ const filterExpired = ref<'all' | 'expired' | 'active'>('all')
 const auditSearch = ref('')
 const auditStatusFilter = ref<'all' | 'success' | 'failed'>('all')
 const auditStatusOptions: SelectOption[] = [
-  { value: 'all', label: 'All statuses', hint: 'Succeeded and failed' },
-  { value: 'success', label: 'Success', hint: 'Completed actions' },
-  { value: 'failed', label: 'Failed', hint: 'Rejected or errored' },
+  { value: 'all', label: 'All statuses' },
+  { value: 'success', label: 'Success' },
+  { value: 'failed', label: 'Failed' },
 ]
 
 const PAGE_SIZE = 10
@@ -234,7 +237,7 @@ let lastAdminMenuOpen = 0
 let lastVisibilityRefresh = 0
 
 const currentUser = getAuthUsername()
-const { refreshPublicSettings, appName } = usePublicSettings()
+const { refreshPublicSettings } = usePublicSettings()
 
 useDialogFocusTrap({
   open: computed(() => Boolean(tokenDialog.value)),
@@ -315,12 +318,72 @@ function webhookEventLabel(event: string): string {
     ?? event.replace(/\./g, ' ')
 }
 
+const testingWebhookId = ref<number | null>(null)
+const dismissingWebhookId = ref<number | 'all' | null>(null)
+
 const webhookEventsList = computed(() => webhookForm.value.events.split(',').map((v) => v.trim()).filter(Boolean))
 const enabledWebhookCount = computed(() => (Array.isArray(webhooks.value) ? webhooks.value : []).filter((hook) => hook.enabled).length)
-const failedWebhookDeliveryCount = computed(() => {
-  const raw = dashboard.value?.failed_webhook_deliveries as unknown
-  if (Array.isArray(raw)) return raw.length
-  return typeof raw === 'number' ? raw : 0
+
+function webhookHealthFromDeliveries(webhookId: number) {
+  const rows = deliveries.value.filter((item) => item.webhook_id === webhookId)
+  const latestCompleted = rows.find((item) => item.status === 'delivered' || item.status === 'failed')
+  const undismissedCount = rows.filter((item) => item.status === 'failed' && !item.dismissed_at).length
+  const hook = webhooks.value.find((item) => item.id === webhookId)
+  const currentlyFailing = Boolean(hook?.enabled) && latestCompleted?.status === 'failed'
+  return {
+    currentlyFailing,
+    undismissedCount,
+    dismissible: undismissedCount > 0 && !currentlyFailing,
+  }
+}
+
+function webhookUndismissedFailureCount(hook: AdminWebhook): number {
+  if (typeof hook.undismissed_failure_count === 'number') return hook.undismissed_failure_count
+  return webhookHealthFromDeliveries(hook.id).undismissedCount
+}
+
+function webhookCurrentlyFailing(hook: AdminWebhook): boolean {
+  if (typeof hook.currently_failing === 'boolean') return hook.currently_failing
+  return webhookHealthFromDeliveries(hook.id).currentlyFailing
+}
+
+function webhookFailuresDismissible(hook: AdminWebhook): boolean {
+  if (typeof hook.failures_dismissible === 'boolean') return hook.failures_dismissible
+  return webhookHealthFromDeliveries(hook.id).dismissible
+}
+
+const webhookFailureSummary = computed<WebhookFailureSummary>(() => {
+  const fromApi = dashboard.value?.webhook_failure_summary
+  if (fromApi) return fromApi
+  const raw = dashboard.value?.failed_webhook_deliveries
+  const failedList = Array.isArray(raw) ? raw.filter((item) => !item.dismissed_at) : []
+  const count = failedList.length > 0 ? failedList.length : (typeof raw === 'number' ? raw : 0)
+  return {
+    failing_webhook_ids: [],
+    dismissible_webhook_ids: [],
+    active_failing_count: count,
+    dismissible_count: 0,
+    total_undismissed: count,
+    has_orphaned_failures: false,
+    can_dismiss_all: false,
+    can_dismiss_resolved: false,
+  }
+})
+
+const orphanedUndismissedFailureCount = computed(() => {
+  const fromDeliveries = deliveries.value.filter(
+    (item) => item.webhook_id == null && item.status === 'failed' && !item.dismissed_at,
+  ).length
+  if (fromDeliveries > 0) return fromDeliveries
+  return dashboard.value?.webhook_failure_summary?.has_orphaned_failures ? 1 : 0
+})
+
+const webhooksTabDismissibleCount = computed(() => {
+  const fromHooks = webhooks.value.reduce(
+    (sum, hook) => sum + (webhookFailuresDismissible(hook) ? webhookUndismissedFailureCount(hook) : 0),
+    0,
+  )
+  return fromHooks + orphanedUndismissedFailureCount.value
 })
 
 function tabCount(item: AdminTab): number | null {
@@ -342,23 +405,77 @@ function lastDeliveryForWebhook(webhookId: number): WebhookDelivery | null {
 }
 
 function lastDeliverySummary(webhookId: number): { text: string; tone: 'delivered' | 'failed' | 'pending' | 'empty'; title?: string } {
+  const hook = webhooks.value.find((item) => item.id === webhookId)
   const last = lastDeliveryForWebhook(webhookId)
-  if (!last) return { text: 'No deliveries yet', tone: 'empty' }
-  if (last.status === 'delivered') {
+  const status = last?.status ?? hook?.last_delivery_status ?? null
+  if (!status) return { text: 'No deliveries yet', tone: 'empty' }
+  const timestamp = last ? (last.delivered_at ?? last.created_at) : hook?.last_delivery_at
+  const statusCode = last ? last.status_code : hook?.last_delivery_status_code
+  const err = last ? last.error : hook?.last_delivery_error
+  if (status === 'delivered') {
     return {
-      text: `Last: Delivered (${last.status_code ?? 200})`,
+      text: `Last: Delivered (${statusCode ?? 200})`,
       tone: 'delivered',
-      title: ts(last.delivered_at ?? last.created_at),
+      title: ts(timestamp),
     }
   }
-  if (last.status === 'failed') {
+  if (status === 'failed') {
     return {
-      text: `Last: Failed (${last.status_code ?? 'error'})`,
+      text: `Last: Failed (${statusCode ?? 'error'})`,
       tone: 'failed',
-      title: last.error || ts(last.created_at),
+      title: err || ts(timestamp),
     }
   }
-  return { text: 'Last: Pending', tone: 'pending', title: ts(last.created_at) }
+  return { text: 'Last: Pending', tone: 'pending', title: ts(timestamp) }
+}
+
+async function runWebhookTest(hook: AdminWebhook) {
+  if (actionBusy.value) return
+  testingWebhookId.value = hook.id
+  actionBusy.value = true
+  error.value = ''
+  try {
+    const result = await adminTestWebhook(hook.id)
+    const refreshed = await refreshAdminScopes(affectedScopes(['webhooks', 'overview', 'audit']), true)
+    applySnapshot(refreshed, { resetSettingsIfClean: false })
+    notifications.push(
+      result.detail || (result.delivered ? 'Webhook test passed' : 'Webhook test failed'),
+      result.delivered ? 'success' : 'error',
+    )
+  } catch (e: any) {
+    notifications.push(e?.message ?? 'Could not test webhook', 'error')
+  } finally {
+    testingWebhookId.value = null
+    actionBusy.value = false
+  }
+}
+
+async function dismissWebhookFailures(webhookId: number) {
+  if (actionBusy.value) return
+  dismissingWebhookId.value = webhookId
+  try {
+    await runAction(
+      () => adminDismissWebhookFailures(webhookId),
+      'Webhook failures dismissed',
+      affectedScopes(['webhooks', 'overview', 'audit']),
+    )
+  } finally {
+    dismissingWebhookId.value = null
+  }
+}
+
+async function dismissResolvedWebhookFailures() {
+  if (actionBusy.value) return
+  dismissingWebhookId.value = 'all'
+  try {
+    await runAction(
+      () => adminDismissAllWebhookFailures(),
+      'Resolved webhook failures dismissed',
+      affectedScopes(['webhooks', 'overview', 'audit']),
+    )
+  } finally {
+    dismissingWebhookId.value = null
+  }
 }
 
 function webhookEndpointLabel(webhookId: number | null): { label: string; title?: string } {
@@ -503,15 +620,15 @@ watch(filterText, () => {
 const ownerFilterOptions = computed<SelectOption[]>(() => {
   const owners = new Set(uploads.value.map((upload) => uploadOwner(upload)).filter(Boolean))
   return [
-    { value: '', label: 'All owners', hint: 'Every upload owner' },
+    { value: '', label: 'All owners' },
     ...Array.from(owners).sort((left, right) => left.localeCompare(right)).map((owner) => ({ value: owner, label: owner })),
   ]
 })
 
 const expiryFilterOptions: SelectOption[] = [
-  { value: 'all', label: 'All expiry states', hint: 'Active and expired' },
-  { value: 'active', label: 'Active', hint: 'Still available' },
-  { value: 'expired', label: 'Expired', hint: 'Ready to purge' },
+  { value: 'all', label: 'All expiry states' },
+  { value: 'active', label: 'Active' },
+  { value: 'expired', label: 'Expired' },
 ]
 
 function isAuditFailed(status: string): boolean {
@@ -1179,7 +1296,6 @@ async function deleteAdminUploads(paths: string[], success: string) {
   requestConfirmation({
     title: success === 'All matching uploads deleted' ? 'Delete all matching uploads?' : 'Delete selected uploads?',
     message: `This will permanently delete ${paths.length} upload${paths.length === 1 ? '' : 's'}.`,
-    detail: 'The files will no longer be available to users.',
     confirmLabel: 'Delete uploads',
     success,
     scopes: affectedScopes(['uploads', 'overview', 'users', 'audit']),
@@ -1537,18 +1653,54 @@ onBeforeUnmount(() => {
                 <p v-for="warning in dashboard.warnings" :key="warning">{{ warning }}</p>
               </div>
 
-              <div v-if="failedWebhookDeliveryCount > 0 || dashboard.suspended_user_count > 0" class="wide overview-alerts">
-                <div v-if="failedWebhookDeliveryCount > 0" class="card alert-banner is-error">
+              <div v-if="webhookFailureSummary.total_undismissed > 0 || dashboard.suspended_user_count > 0" class="wide overview-alerts">
+                <div
+                  v-if="webhookFailureSummary.total_undismissed > 0"
+                  class="card alert-banner"
+                  :class="webhookFailureSummary.active_failing_count > 0 ? 'is-error' : 'is-warning'"
+                  data-testid="overview-webhook-alert"
+                >
                   <div>
-                    <strong>{{ failedWebhookDeliveryCount }} failed webhook {{ failedWebhookDeliveryCount === 1 ? 'delivery' : 'deliveries' }}</strong>
-                    <p class="subtle">Check recent webhook delivery errors and endpoint responses.</p>
+                    <strong>
+                      {{
+                        webhookFailureSummary.active_failing_count === 0
+                          ? `${webhookFailureSummary.total_undismissed} past webhook ${webhookFailureSummary.total_undismissed === 1 ? 'failure' : 'failures'}`
+                          : `${webhookFailureSummary.total_undismissed} failed webhook ${webhookFailureSummary.total_undismissed === 1 ? 'delivery' : 'deliveries'}`
+                      }}
+                    </strong>
+                    <p class="subtle">
+                      {{
+                        webhookFailureSummary.active_failing_count === 0
+                          ? 'Resolved by a newer delivery.'
+                          : webhookFailureSummary.dismissible_count > 0
+                            ? `${webhookFailureSummary.active_failing_count} active, ${webhookFailureSummary.dismissible_count} resolved.`
+                            : 'Still failing. Pass a test to dismiss.'
+                      }}
+                    </p>
                   </div>
-                  <button class="btn-secondary btn-sm" type="button" @click="selectTab('Webhooks')">Inspect webhooks</button>
+                  <div class="alert-banner-actions">
+                    <button
+                      class="btn-ghost btn-sm"
+                      type="button"
+                      data-testid="overview-dismiss-webhook-failures"
+                      :disabled="!webhookFailureSummary.can_dismiss_resolved || actionBusy"
+                      :title="webhookFailureSummary.can_dismiss_resolved ? 'Dismiss resolved webhook failures' : 'Run a passing test on failing webhooks before dismissing'"
+                      @click="dismissResolvedWebhookFailures"
+                    >
+                      {{
+                        dismissingWebhookId === 'all'
+                          ? 'Dismissing…'
+                          : webhookFailureSummary.active_failing_count > 0 && webhookFailureSummary.dismissible_count > 0
+                            ? 'Dismiss resolved'
+                            : 'Dismiss'
+                      }}
+                    </button>
+                    <button class="btn-secondary btn-sm" type="button" @click="selectTab('Webhooks')">Inspect webhooks</button>
+                  </div>
                 </div>
                 <div v-if="dashboard.suspended_user_count > 0" class="card alert-banner is-warning">
                   <div>
                     <strong>{{ dashboard.suspended_user_count }} suspended {{ dashboard.suspended_user_count === 1 ? 'account' : 'accounts' }}</strong>
-                    <p class="subtle">Suspended accounts cannot sign in or upload files.</p>
                   </div>
                   <button class="btn-secondary btn-sm" type="button" @click="selectTab('Users')">Manage users</button>
                 </div>
@@ -1559,7 +1711,7 @@ onBeforeUnmount(() => {
                   <h2>Recent uploads</h2>
                   <button v-if="dashboard.recent_uploads.length > 6" class="btn-ghost btn-sm" type="button" @click="selectTab('Uploads')">View all uploads</button>
                 </div>
-                <div class="table-scroll">
+                <div class="table-scroll table-surface">
                   <table class="file-table admin-table">
                     <thead>
                       <tr>
@@ -1590,7 +1742,7 @@ onBeforeUnmount(() => {
                   <h2>Recent admin actions</h2>
                   <button v-if="dashboard.recent_audit.length > 6" class="btn-ghost btn-sm" type="button" @click="selectTab('Audit')">View all activity</button>
                 </div>
-                <div class="table-scroll">
+                <div class="table-scroll table-surface">
                   <table class="file-table admin-table">
                     <thead>
                       <tr>
@@ -1610,17 +1762,14 @@ onBeforeUnmount(() => {
                     </tbody>
                   </table>
                 </div>
-                <p v-if="!dashboard.recent_audit.length" class="empty-state">No administrative actions recorded yet.</p>
+                <p v-if="!dashboard.recent_audit.length" class="empty-state">No recent actions.</p>
               </div>
             </section>
 
             <section v-if="tab === 'Users'" class="stack">
               <div class="card create-user-card">
                 <div class="card-heading">
-                  <div>
-                    <h2>Create user</h2>
-                    <p class="subtle">Create an account or generate a single-use registration token.</p>
-                  </div>
+                  <h2>Create user</h2>
                 </div>
                 <div class="create-mode-tabs" role="tablist" aria-label="Create user or token">
                   <button class="btn-ghost" :class="{ active: createMode === 'user' }" type="button" role="tab" :aria-selected="createMode === 'user'" @click="createMode = 'user'">User</button>
@@ -1659,13 +1808,13 @@ onBeforeUnmount(() => {
                               v-model="newUser.upload_token"
                               type="password"
                               autocomplete="off"
-                              placeholder="Leave blank to auto-generate a secure token"
+                              placeholder="Leave blank to generate"
                             />
                           </label>
                         </div>
                         <label class="inline-check">
                           <input v-model="newUser.is_admin" type="checkbox" />
-                          <span>Grant administrator permissions</span>
+                          <span>Administrator</span>
                         </label>
                         <button class="btn-primary form-submit-btn" type="submit" :disabled="actionBusy">
                           {{ actionBusy ? 'Creating…' : 'Create user' }}
@@ -1690,7 +1839,6 @@ onBeforeUnmount(() => {
                             />
                           </div>
                         </div>
-                        <p class="subtle token-help">This token can be used once to create one account.</p>
                         <button class="btn-primary form-submit-btn" type="submit" :disabled="actionBusy">
                           {{ actionBusy ? 'Generating…' : 'Generate token' }}
                         </button>
@@ -1702,10 +1850,7 @@ onBeforeUnmount(() => {
 
               <div class="card registration-token-list-card">
                 <div class="card-heading">
-                  <div>
-                    <h2>Registration tokens</h2>
-                    <p class="subtle">Single-use invitations for creating accounts.</p>
-                  </div>
+                  <h2>Registration tokens</h2>
                   <div class="registration-token-heading-actions">
                     <span class="registration-token-count"><strong>{{ activeRegistrationTokenCount }}</strong> active</span>
                     <button v-if="hasRegistrationTokenHistory" class="btn-ghost btn-sm" type="button" :disabled="actionBusy" @click="requestRegistrationTokenHistoryClear">Clear history</button>
@@ -1731,13 +1876,12 @@ onBeforeUnmount(() => {
                 </div>
                 <div v-else class="empty-state registration-token-empty">
                   <strong>No registration tokens yet</strong>
-                  <span>Generate one above.</span>
                 </div>
               </div>
 
               <div class="card">
                 <h2>Users</h2>
-                <div ref="usersTableScroll" class="table-scroll users-table-scroll">
+                <div ref="usersTableScroll" class="table-scroll table-surface users-table-scroll">
                   <table class="file-table admin-table users-table">
                     <thead>
                       <tr>
@@ -1948,7 +2092,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <div ref="uploadsTableScroll" class="table-scroll uploads-table-scroll">
+                <div ref="uploadsTableScroll" class="table-scroll table-surface uploads-table-scroll">
                   <table class="file-table admin-table uploads-table">
                     <thead>
                       <tr>
@@ -2023,12 +2167,10 @@ onBeforeUnmount(() => {
                 <div v-if="!pagedUploads.length && !loading" class="upload-empty-state">
                   <template v-if="hasUploadFilters">
                     <strong>No matching files</strong>
-                    <p>Try a different filename or clear your active filters.</p>
                     <button class="btn-secondary btn-sm" type="button" @click="clearUploadFilters">Clear filters</button>
                   </template>
                   <template v-else>
-                    <strong>No uploads yet.</strong>
-                    <p>Upload a file to get started.</p>
+                    <strong>No uploads yet</strong>
                   </template>
                 </div>
 
@@ -2088,16 +2230,15 @@ onBeforeUnmount(() => {
               <div class="settings-groups">
                 <section class="settings-group settings-group-branding">
                   <header class="settings-group-heading">
-                    <div><h3>Identity</h3><p>How the service presents itself to visitors.</p></div>
+                    <h3>Identity</h3>
                   </header>
                   <div class="settings-fields">
-                    <label><span>App name</span><small>The internal name shown in navigation and account areas.</small><input v-model="settingsForm.app_name" /></label>
-                    <label><span>Public title</span><small>The browser title and public-facing site name.</small><input v-model="settingsForm.public_title" /></label>
-                    <label class="span-2"><span>Base API URL</span><small>Leave blank to use this deployment’s default API.</small><input v-model="settingsForm.base_api_url" placeholder="https://papi.example.com" /></label>
+                    <label><span>App name</span><small>Shown in navigation.</small><input v-model="settingsForm.app_name" /></label>
+                    <label><span>Public title</span><small>Browser tab and share pages.</small><input v-model="settingsForm.public_title" /></label>
+                    <label class="span-2"><span>Base API URL</span><small>Leave blank for default.</small><input v-model="settingsForm.base_api_url" placeholder="https://papi.example.com" /></label>
                     <div class="branding-field span-2">
                       <div class="branding-field-copy">
                         <span>Accent color</span>
-                        <small>Recolors accent highlights across the site, in both light and dark themes.</small>
                       </div>
                       <button class="branding-accent-btn" type="button" data-testid="accent-open" @click="openAccentDialog">
                         <span class="accent-swatch" :style="{ background: currentAccent }"></span>
@@ -2108,7 +2249,7 @@ onBeforeUnmount(() => {
                     <div class="branding-field span-2">
                       <div class="branding-field-copy">
                         <span>Site logo</span>
-                        <small>Shown in the sidebar and as the browser-tab favicon. Choose a preset icon or upload an image.</small>
+                        <small>Sidebar and favicon.</small>
                       </div>
                       <button class="branding-logo-btn" type="button" data-testid="logo-open" @click="openLogoDialog">
                         <span class="logo-swatch" aria-hidden="true">
@@ -2124,15 +2265,12 @@ onBeforeUnmount(() => {
 
                 <section class="settings-group">
                   <header class="settings-group-heading">
-                    <div><h3>Uploads &amp; access</h3><p>Control upload limits, anonymous access, and account sign-in policies.</p></div>
+                    <h3>Uploads &amp; access</h3>
                   </header>
                   <div class="settings-fields">
                     <div class="setting-slider span-2">
                       <div class="setting-slider-heading">
-                        <div>
-                          <strong>File size limit</strong>
-                          <small>Rejects any single upload larger than this amount across files and text pastes.</small>
-                        </div>
+                        <strong>File size limit</strong>
                         <output :class="{ 'is-unlimited': fileSizeIsUnlimited }">{{ fileSizeLimitLabel }}</output>
                       </div>
                       <div class="file-limit-controls">
@@ -2190,7 +2328,7 @@ onBeforeUnmount(() => {
                     </div>
 
                     <div class="upload-access-control span-2">
-                      <div><strong>Anonymous uploads</strong><small>Private requires an account or token. Public lets anyone upload without signing in.</small></div>
+                      <strong>Anonymous uploads</strong>
                       <div class="upload-access-toggle" role="group" aria-label="Anonymous upload access">
                         <button :aria-pressed="settingsForm.upload_access_mode === 'private'" :class="{ selected: settingsForm.upload_access_mode === 'private' }" aria-label="Private uploads" type="button" @click="settingsForm.upload_access_mode = 'private'">
                           <strong>Private</strong>
@@ -2206,7 +2344,6 @@ onBeforeUnmount(() => {
                     <div class="setting-toggle-row span-2">
                       <div class="setting-toggle-copy">
                         <strong id="setting-registration-label">Allow new registrations</strong>
-                        <small>When disabled, visitors can still sign in but cannot create accounts.</small>
                       </div>
                       <div class="setting-toggle-control">
                         <button
@@ -2225,7 +2362,6 @@ onBeforeUnmount(() => {
                     <div class="setting-toggle-row span-2">
                       <div class="setting-toggle-copy">
                         <strong id="setting-passkeys-label">Enable passkeys</strong>
-                        <small>Allow passkey registration and passwordless login for supported browsers.</small>
                       </div>
                       <div class="setting-toggle-control">
                         <button
@@ -2244,7 +2380,7 @@ onBeforeUnmount(() => {
                     <div class="setting-toggle-row span-2">
                       <div class="setting-toggle-copy">
                         <strong id="setting-turnstile-label">Enable Turnstile</strong>
-                        <small>Require Cloudflare Turnstile verification before account login.</small>
+                        <small>Require Cloudflare Turnstile on login.</small>
                       </div>
                       <div class="setting-toggle-control">
                         <button
@@ -2263,7 +2399,6 @@ onBeforeUnmount(() => {
                     <div v-if="settingsForm.turnstile_enabled" class="settings-fields turnstile-keys-fields span-2">
                       <label class="turnstile-key-field">
                         <span>Turnstile site key</span>
-                        <small>Public site key shown in the browser.</small>
                         <input v-model="settingsForm.turnstile_site_key" autocomplete="off" placeholder="0x4AAAAAAA..." />
                       </label>
                       <label class="turnstile-key-field">
@@ -2271,7 +2406,7 @@ onBeforeUnmount(() => {
                           <span>Turnstile secret key</span>
                           <span v-if="settings.turnstile_secret_configured === 'true'" class="field-meta-note">Configured</span>
                         </span>
-                        <small>Private server verification key. It is never displayed after saving.</small>
+                        <small>Write-only; never shown after saving.</small>
                         <input
                           v-model="settingsForm.turnstile_secret_key"
                           type="password"
@@ -2287,7 +2422,6 @@ onBeforeUnmount(() => {
               <div class="settings-footer">
                 <div class="settings-footer-status">
                   <StatusBadge v-if="settingsDirty" variant="warning" label="Unsaved changes" />
-                  <p>Changes apply to the public service after saving.</p>
                 </div>
                 <div class="settings-footer-actions">
                   <button v-if="settingsDirty" class="btn-ghost" type="button" :disabled="actionBusy" @click="discardSettings">Discard</button>
@@ -2314,7 +2448,6 @@ onBeforeUnmount(() => {
             <section v-if="tab === 'Webhooks'" class="stack">
               <form class="card form-grid webhook-create" @submit.prevent="createWebhook">
                 <h2>Create webhook</h2>
-                <p class="subtle">Choose which events should be delivered to this endpoint. You can test or disable it later.</p>
                 <label class="field-group" for="webhook-url">
                   <span>Endpoint URL</span>
                   <input
@@ -2336,7 +2469,6 @@ onBeforeUnmount(() => {
                       />
                       <span>
                         <strong>{{ event.label }}</strong>
-                        <small>{{ event.description }}</small>
                       </span>
                     </label>
                   </div>
@@ -2353,8 +2485,7 @@ onBeforeUnmount(() => {
                 </label>
                 <div class="webhook-enable-row">
                   <div class="setting-toggle-copy">
-                    <strong id="webhook-create-enabled-label">Enable immediately</strong>
-                    <small>Send selected events as soon as this endpoint is saved.</small>
+                    <strong id="webhook-create-enabled-label">Enabled</strong>
                   </div>
                   <div class="setting-toggle-control">
                     <button
@@ -2380,11 +2511,33 @@ onBeforeUnmount(() => {
 
               <div class="card">
                 <div class="card-heading webhook-section-heading">
-                  <div>
-                    <h2>Endpoints</h2>
-                    <p class="subtle">Where {{ appName }} sends selected events.</p>
+                  <h2>Endpoints</h2>
+                  <div class="webhooks-heading-meta">
+                    <span class="subtle">{{ enabledWebhookCount }} enabled · {{ webhooks.length - enabledWebhookCount }} disabled</span>
+                    <button
+                      v-if="webhooksTabDismissibleCount > 0"
+                      class="btn-ghost btn-sm"
+                      type="button"
+                      data-testid="webhooks-dismiss-resolved"
+                      :disabled="actionBusy"
+                      @click="dismissResolvedWebhookFailures"
+                    >
+                      {{ dismissingWebhookId === 'all' ? 'Dismissing…' : 'Dismiss resolved' }}
+                    </button>
                   </div>
-                  <span class="subtle">{{ enabledWebhookCount }} enabled · {{ webhooks.length - enabledWebhookCount }} disabled</span>
+                </div>
+                <div v-if="orphanedUndismissedFailureCount > 0" class="orphaned-failures-bar" data-testid="orphaned-webhook-failures">
+                  <span class="subtle">
+                    {{ orphanedUndismissedFailureCount }} failed {{ orphanedUndismissedFailureCount === 1 ? 'delivery' : 'deliveries' }} from deleted endpoints
+                  </span>
+                  <button
+                    class="btn-ghost btn-xs"
+                    type="button"
+                    :disabled="actionBusy"
+                    @click="dismissResolvedWebhookFailures"
+                  >
+                    Dismiss
+                  </button>
                 </div>
                 <div class="webhook-endpoint-list">
                   <article
@@ -2400,7 +2553,6 @@ onBeforeUnmount(() => {
                             :variant="hook.enabled ? 'enabled' : 'disabled'"
                             :label="hook.enabled ? 'Enabled' : 'Disabled'"
                           />
-                          <span v-if="!hook.enabled" class="webhook-paused-note">Paused. Events will not be sent.</span>
                           <span class="webhook-signing" :class="hook.secret_configured ? 'is-signed' : 'is-unsigned'">
                             {{ hook.secret_configured ? `Signed (${hook.secret_preview || 'configured'})` : 'Unsigned' }}
                           </span>
@@ -2410,6 +2562,18 @@ onBeforeUnmount(() => {
                             :title="lastDeliverySummary(hook.id).title"
                           >
                             {{ lastDeliverySummary(hook.id).text }}
+                          </span>
+                          <span
+                            v-if="webhookUndismissedFailureCount(hook) > 0"
+                            class="webhook-failure-summary"
+                            :class="webhookCurrentlyFailing(hook) ? 'is-failing' : 'is-resolved'"
+                            data-testid="webhook-failure-state"
+                          >
+                            {{
+                              webhookCurrentlyFailing(hook)
+                                ? `${webhookUndismissedFailureCount(hook)} failed · still failing`
+                                : `${webhookUndismissedFailureCount(hook)} past ${webhookUndismissedFailureCount(hook) === 1 ? 'failure' : 'failures'}`
+                            }}
                           </span>
                         </div>
                         <code class="webhook-url" :title="hook.url">{{ hook.url }}</code>
@@ -2424,8 +2588,8 @@ onBeforeUnmount(() => {
                             class="btn-secondary btn-sm"
                             type="button"
                             :disabled="actionBusy"
-                            @click="runAction(() => adminTestWebhook(hook.id), 'Webhook test queued', affectedScopes(['webhooks', 'overview', 'audit']))"
-                          >Test</button>
+                            @click="runWebhookTest(hook)"
+                          >{{ testingWebhookId === hook.id ? 'Testing…' : 'Test' }}</button>
                           <button
                             v-else
                             class="btn-secondary btn-sm"
@@ -2433,6 +2597,16 @@ onBeforeUnmount(() => {
                             disabled
                             title="Enable this endpoint to send a test delivery"
                           >Test</button>
+
+                          <button
+                            v-if="webhookUndismissedFailureCount(hook) > 0"
+                            class="btn-ghost btn-sm"
+                            type="button"
+                            data-testid="webhook-dismiss-failures"
+                            :disabled="actionBusy || !webhookFailuresDismissible(hook)"
+                            :title="webhookFailuresDismissible(hook) ? 'Dismiss historical failures' : 'Run a passing test before dismissing'"
+                            @click="dismissWebhookFailures(hook.id)"
+                          >{{ dismissingWebhookId === hook.id ? 'Dismissing…' : 'Dismiss failures' }}</button>
 
                           <button
                             class="btn-ghost btn-sm"
@@ -2446,14 +2620,14 @@ onBeforeUnmount(() => {
                             class="btn-ghost btn-sm"
                             type="button"
                             :disabled="actionBusy"
-                            @click="runAction(() => adminUpdateWebhook(hook.id, { enabled: false }), 'Webhook updated', affectedScopes(['webhooks', 'audit']))"
+                            @click="runAction(() => adminUpdateWebhook(hook.id, { enabled: false }), 'Webhook updated', affectedScopes(['webhooks', 'overview', 'audit']))"
                           >Disable</button>
                           <button
                             v-else
                             class="btn-secondary btn-sm"
                             type="button"
                             :disabled="actionBusy"
-                            @click="runAction(() => adminUpdateWebhook(hook.id, { enabled: true }), 'Webhook updated', affectedScopes(['webhooks', 'audit']))"
+                            @click="runAction(() => adminUpdateWebhook(hook.id, { enabled: true }), 'Webhook updated', affectedScopes(['webhooks', 'overview', 'audit']))"
                           >Enable</button>
 
                           <button
@@ -2488,7 +2662,6 @@ onBeforeUnmount(() => {
                             />
                             <span>
                               <strong>{{ event.label }}</strong>
-                              <small>{{ event.description }}</small>
                             </span>
                           </label>
                         </div>
@@ -2505,8 +2678,7 @@ onBeforeUnmount(() => {
                       </label>
                       <div class="webhook-enable-row">
                         <div class="setting-toggle-copy">
-                          <strong :id="`edit-webhook-enabled-${hook.id}`">Endpoint status</strong>
-                          <small>Control whether events are delivered to this URL.</small>
+                          <strong :id="`edit-webhook-enabled-${hook.id}`">Enabled</strong>
                         </div>
                         <div class="setting-toggle-control">
                           <button
@@ -2544,7 +2716,7 @@ onBeforeUnmount(() => {
 
               <div class="card">
                 <h2>Recent deliveries</h2>
-                <div class="table-scroll">
+                <div class="table-scroll table-surface webhook-deliveries-scroll">
                   <table class="file-table admin-table webhook-deliveries-table">
                     <thead>
                       <tr>
@@ -2601,7 +2773,7 @@ onBeforeUnmount(() => {
                   </label>
                 </div>
               </div>
-              <div class="table-scroll audit-table-scroll">
+              <div class="table-scroll table-surface audit-table-scroll">
                 <table class="file-table admin-table audit-table">
                   <thead>
                     <tr>
@@ -2630,7 +2802,6 @@ onBeforeUnmount(() => {
               <div v-if="!pagedAudit.length && !loading" class="upload-empty-state">
                 <template v-if="hasAuditFilters">
                   <strong>No matching audit entries</strong>
-                  <p>Try clearing the search query or status filter.</p>
                   <button class="btn-secondary btn-sm" type="button" @click="clearAuditFilters">Clear filters</button>
                 </template>
                 <template v-else>
@@ -2673,7 +2844,7 @@ onBeforeUnmount(() => {
             </div>
             <button class="btn-ghost icon-close" type="button" aria-label="Close token dialog" @click="tokenDialog = null">✕</button>
           </div>
-          <p class="subtle">{{ tokenDialog.kind === 'registration' ? 'This single-use token can create one account.' : `Token for ${tokenDialog.username}.` }} Save it now; it will not be shown again.</p>
+          <p class="subtle">{{ tokenDialog.kind === 'registration' ? 'Single-use registration token.' : `Token for ${tokenDialog.username}.` }} Save it now; it will not be shown again.</p>
           <p v-if="tokenDialog.expiresAt" class="subtle token-expiry">Expires {{ ts(tokenDialog.expiresAt) }}</p>
           <code class="token-value">{{ tokenDialog.token }}</code>
           <div class="token-dialog-actions">
@@ -2893,6 +3064,12 @@ onBeforeUnmount(() => {
   margin-bottom: 2px;
   color: var(--text);
   font-size: var(--fs-sm);
+}
+.alert-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }
 
 .skeleton-card {
@@ -3137,15 +3314,9 @@ onBeforeUnmount(() => {
   gap: var(--space-3);
 }
 .settings-group-heading h3 {
-  margin: 0 0 4px;
+  margin: 0;
   color: var(--text);
   font-size: var(--fs-md);
-}
-.settings-group-heading p {
-  max-width: 28ch;
-  color: var(--text3);
-  font-size: var(--fs-xs);
-  line-height: 1.5;
 }
 .settings-fields {
   display: grid;
@@ -3162,8 +3333,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 .settings-fields label > small,
-.setting-slider small,
-.event-option small {
+.setting-slider small {
   display: block;
   margin-top: 4px;
   max-width: 42ch;
@@ -3558,8 +3728,23 @@ onBeforeUnmount(() => {
 .webhook-section-heading {
   margin-bottom: var(--space-4);
 }
-.webhook-section-heading h2 {
-  margin-bottom: var(--space-1);
+.webhooks-heading-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.orphaned-failures-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg2);
 }
 .webhook-endpoint-list {
   display: grid;
@@ -3603,10 +3788,18 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 6px 12px;
 }
-.webhook-paused-note {
-  color: var(--text2);
-  font-size: 12px;
-  font-weight: 500;
+.webhook-failure-summary {
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.webhook-failure-summary.is-failing {
+  color: var(--red);
+}
+.webhook-failure-summary.is-resolved {
+  color: var(--amber);
 }
 .webhook-signing,
 .webhook-last-delivery {
@@ -3812,7 +4005,8 @@ onBeforeUnmount(() => {
 
 .admin-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
 }
 .admin-table tbody tr {
   transition: background var(--duration-fast) var(--ease-out);
@@ -3828,6 +4022,10 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
+}
+.card > h2 {
+  margin: 0 0 var(--space-3);
+  font-size: var(--fs-h2);
 }
 .card-heading {
   display: flex;
@@ -4340,8 +4538,13 @@ onBeforeUnmount(() => {
   }
 
   .uploads-table-scroll,
-  .users-table-scroll {
+  .users-table-scroll,
+  .webhook-deliveries-scroll {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
     overflow-x: visible;
+    overflow-y: visible;
     box-shadow: none;
   }
   .upload-toolbar,
@@ -4586,7 +4789,7 @@ onBeforeUnmount(() => {
     -webkit-overflow-scrolling: touch;
   }
   .audit-table {
-    min-width: 720px;
+    min-width: max(100%, 720px);
     width: max-content;
   }
 }

@@ -256,7 +256,7 @@ function toggleCompactTheme() {
             <AvatarTile :name="account.name" :prefs="avatarPrefs" size="sm" />
             <span class="account-meta">
               <span class="account-name">{{ account.name }}</span>
-              <span class="account-role">{{ account.admin ? 'Administrator' : 'Account' }}</span>
+              <span class="account-role">{{ account.admin ? 'Admin' : 'Member' }}</span>
             </span>
             <svg class="account-chevron" viewBox="0 0 16 16" aria-hidden="true">
               <path d="m6 4 4 4-4 4" />
@@ -443,7 +443,7 @@ function toggleCompactTheme() {
             <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 0 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 0 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 0 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 0 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" />
           </svg>
         </span>
-        <span class="mobile-tab-label">Settings</span>
+        <span class="mobile-tab-label">Preferences</span>
       </button>
     </div>
   </nav>
@@ -890,7 +890,7 @@ function toggleCompactTheme() {
     z-index: 110;
     display: block;
     height: calc(58px + env(safe-area-inset-bottom, 0px));
-    padding: 4px 8px env(safe-area-inset-bottom, 0px);
+    padding: 4px 4px env(safe-area-inset-bottom, 0px);
     background-color: var(--surface);
     border-top: 1px solid var(--border);
   }
@@ -915,10 +915,10 @@ function toggleCompactTheme() {
     align-items: center;
     justify-content: center;
     gap: 3px;
-    padding: 4px 4px;
+    padding: 4px 2px;
     color: var(--text2);
     -webkit-text-fill-color: currentColor;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 500;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);

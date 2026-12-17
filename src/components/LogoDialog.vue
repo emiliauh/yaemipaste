@@ -142,7 +142,7 @@ watch(() => props.open, (open) => {
         <p v-if="error" class="logo-error" role="alert">{{ error }}</p>
 
         <div class="logo-live-row">
-          <span class="logo-live-label">Live preview</span>
+          <span class="logo-live-label">Preview</span>
           <span class="logo-live-mark" aria-hidden="true">
             <svg v-if="draft().type === 'preset'" viewBox="0 0 24 24" v-html="presetInnerSvg(presetSelected)"></svg>
             <img v-else :src="uploadDataUrl" alt="" />

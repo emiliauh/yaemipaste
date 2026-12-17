@@ -276,14 +276,12 @@ async function submitRename(item: PasskeySummary) {
         aria-describedby="api-base-url-hint"
         @input="apiBaseEdited = true"
       />
-      <p id="api-base-url-hint" class="field-hint">Used for uploads and history requests. Leave blank for this deployment's default.</p>
+      <p id="api-base-url-hint" class="field-hint">Leave blank for default.</p>
     </div>
 
     <div v-if="hasAccount" class="field">
-      <h3 class="field-heading">ShareX Config</h3>
-      <p class="field-hint">
-        {{ sharexEnabled ? 'Download pre-configured .sxcu for your account.' : 'ShareX account configs are unavailable on this deployment.' }}
-      </p>
+      <h3 class="field-heading">ShareX config</h3>
+      <p v-if="!sharexEnabled" class="field-hint">Unavailable on this deployment.</p>
       <button type="button" class="btn-secondary btn-sm settings-full-btn" :disabled="downloading || !sharexEnabled" @click="downloadShareX">
         {{ downloading ? 'Generating…' : 'Download .sxcu' }}
       </button>
@@ -291,7 +289,7 @@ async function submitRename(item: PasskeySummary) {
 
     <div v-if="hasAccount" class="field">
       <h3 class="field-heading">Passkeys</h3>
-      <p v-if="!publicSettings.passkeys_enabled" class="field-hint">Passkey sign-in is disabled by the administrator. Existing passkeys can still be removed.</p>
+      <p v-if="!publicSettings.passkeys_enabled" class="field-hint">Passkeys are disabled. Existing keys can still be removed.</p>
       <button class="btn-secondary btn-sm passkey-open-btn" type="button" data-testid="open-passkey-modal" @click="openPasskeyModal">
         <span>Manage passkeys</span>
       </button>
@@ -319,14 +317,12 @@ async function submitRename(item: PasskeySummary) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="passkey-modal-title"
-        aria-describedby="passkey-modal-copy"
         data-testid="passkey-modal"
       >
         <div class="passkey-header">
           <h2 id="passkey-modal-title">Passkeys</h2>
           <button class="btn-ghost icon-close" type="button" aria-label="Close passkeys dialog" @click="closePasskeyModal">✕</button>
         </div>
-        <p id="passkey-modal-copy" class="passkey-copy">Use passkeys for passwordless login on supported devices and managers.</p>
 
         <button
           v-if="publicSettings.passkeys_enabled"
@@ -365,7 +361,7 @@ async function submitRename(item: PasskeySummary) {
                 <div class="passkey-id">{{ item.credential_id.slice(0, 14) }}…</div>
               </template>
               <div class="passkey-meta">Created {{ formatTimestamp(item.created_at) }}</div>
-              <div class="passkey-meta">{{ formatTimestamp(item.last_used_at) }}</div>
+              <div v-if="item.last_used_at" class="passkey-meta">Last used {{ formatTimestamp(item.last_used_at) }}</div>
             </div>
             <div class="passkey-actions">
               <template v-if="renameTargetId === item.id">
@@ -602,18 +598,13 @@ async function submitRename(item: PasskeySummary) {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: var(--space-2);
+  margin-bottom: var(--space-3);
 }
 .passkey-header h2 {
   font-size: var(--fs-h1);
   font-weight: 600;
   line-height: var(--lh-tight);
   color: var(--text);
-}
-.passkey-copy {
-  color: var(--text2);
-  font-size: var(--fs-sm);
-  margin-bottom: var(--space-3);
 }
 .passkey-add-btn {
   width: 100%;

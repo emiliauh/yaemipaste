@@ -145,7 +145,6 @@ async function submit() {
 
         <template v-if="!publicSettings.registration_enabled">
           <h1 class="register-title">Registration is closed</h1>
-          <p class="closed-copy">New account registration is currently disabled on {{ appName }}.</p>
           <div class="closed-actions">
             <router-link to="/login" class="btn-link btn-primary">Back to login</router-link>
           </div>
@@ -205,7 +204,7 @@ async function submit() {
             </div>
 
             <div class="field">
-              <label for="register-confirm">Confirm Password</label>
+              <label for="register-confirm">Confirm password</label>
               <div class="password-wrap">
                 <input
                   id="register-confirm"
@@ -240,7 +239,6 @@ async function submit() {
 
             <div class="field">
               <label for="reg-token">Registration token</label>
-              <p id="reg-token-hint" class="field-hint">Paste the registration token you were given to create your account.</p>
               <input
                 id="reg-token"
                 v-model="token"
@@ -248,7 +246,7 @@ async function submit() {
                 autocomplete="off"
                 placeholder="your-token"
                 :aria-invalid="error ? 'true' : undefined"
-                :aria-describedby="error ? 'register-error reg-token-hint' : 'reg-token-hint'"
+                :aria-describedby="error ? 'register-error' : undefined"
                 required
               />
             </div>
@@ -262,7 +260,7 @@ async function submit() {
 
             <div class="form-footer">
               <button type="submit" class="btn-primary" :disabled="loading">
-                {{ loading ? 'Creating…' : 'Create Account' }}
+                {{ loading ? 'Creating…' : 'Create account' }}
               </button>
             </div>
           </form>
@@ -364,12 +362,6 @@ async function submit() {
   color: var(--text);
   margin-bottom: var(--space-4);
 }
-.closed-copy {
-  color: var(--text2);
-  font-size: var(--fs-sm);
-  line-height: var(--lh-body);
-  margin-bottom: var(--space-4);
-}
 .closed-actions {
   display: flex;
 }
@@ -386,7 +378,6 @@ async function submit() {
 }
 .field { display: flex; flex-direction: column; gap: var(--space-2); margin-bottom: var(--space-3); }
 .field label { color: var(--text); font-size: var(--fs-sm); line-height: var(--lh-tight); font-weight: 500; }
-.field-hint { color: var(--text2); font-size: var(--fs-xs); line-height: var(--lh-body); }
 .field input {
   width: 100%;
   border-radius: var(--radius-sm);

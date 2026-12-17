@@ -57,7 +57,7 @@ onMounted(() => {
 
       <div v-else-if="state === 'started'" class="redirect-ready">
         <h1>Download started</h1>
-        <p class="redirect-copy">If your browser did not begin downloading automatically, use the direct link below.</p>
+        <p class="redirect-copy">If the download did not start, use the link below.</p>
         <div class="redirect-actions">
           <a class="btn-link btn-primary" :href="downloadHref" :download="downloadFileName">Download again</a>
           <router-link :to="`/file/${encodeFileToken(downloadFileName)}/preview`" class="btn-link btn-secondary">

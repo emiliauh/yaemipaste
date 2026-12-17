@@ -799,9 +799,19 @@ button:active:not(:disabled),
 .tabs button:hover:not(.active) { background: var(--surface2); color: var(--text); }
 
 /* ── Table ─────────────────────────────────────────────────────────────── */
+.table-surface {
+  --table-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  border-radius: var(--table-radius);
+  background: var(--bg1);
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+}
 .file-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: var(--fs-sm);
 }
 .file-table th {
@@ -809,11 +819,32 @@ button:active:not(:disabled),
   color: var(--text2);
   font-weight: 500;
   font-size: var(--fs-xs);
-  padding: 8px 12px;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--border);
-  background: var(--bg2);
+  background: color-mix(in srgb, var(--bg2) 60%, var(--bg1));
   white-space: nowrap;
   user-select: none;
+}
+.table-surface .file-table thead tr:first-child th:first-child {
+  border-top-left-radius: calc(var(--table-radius) - 1px);
+}
+.table-surface .file-table thead tr:first-child th:last-child {
+  border-top-right-radius: calc(var(--table-radius) - 1px);
+}
+.table-surface > .file-table:last-child tbody tr:last-child td:first-child {
+  border-bottom-left-radius: calc(var(--table-radius) - 1px);
+}
+.table-surface > .file-table:last-child tbody tr:last-child td:last-child {
+  border-bottom-right-radius: calc(var(--table-radius) - 1px);
+}
+.table-surface > .file-table:last-child:has(tbody:empty) thead tr:last-child th {
+  border-bottom: 0;
+}
+.table-surface > .file-table:last-child:has(tbody:empty) thead tr:last-child th:first-child {
+  border-bottom-left-radius: calc(var(--table-radius) - 1px);
+}
+.table-surface > .file-table:last-child:has(tbody:empty) thead tr:last-child th:last-child {
+  border-bottom-right-radius: calc(var(--table-radius) - 1px);
 }
 .file-table th.sortable { cursor: pointer; }
 .file-table th.sortable:hover { color: var(--text); }

@@ -198,14 +198,12 @@ test.describe('polish & audit verification', () => {
 
     await expect(enabledCard).toHaveClass(/is-enabled/)
     await expect(enabledCard.getByText('Enabled', { exact: true })).toBeVisible()
-    await expect(enabledCard.getByText('Paused. Events will not be sent.')).toHaveCount(0)
     await expect(enabledCard.getByText('Signed (whsec…9a8b)')).toBeVisible()
     await expect(enabledCard.getByRole('button', { name: 'Test', exact: true })).toBeEnabled()
     await expect(enabledCard.getByRole('button', { name: 'Disable', exact: true })).toBeVisible()
 
     await expect(disabledCard).toHaveClass(/is-disabled/)
     await expect(disabledCard.getByText('Disabled', { exact: true })).toBeVisible()
-    await expect(disabledCard.getByText('Paused. Events will not be sent.')).toBeVisible()
     await expect(disabledCard.getByText('Unsigned')).toBeVisible()
     const disabledTest = disabledCard.getByRole('button', { name: 'Test', exact: true })
     await expect(disabledTest).toBeDisabled()
@@ -1062,5 +1060,295 @@ test.describe('polish & audit verification', () => {
     await mobilePage.waitForTimeout(250)
     await expect(mobilePage.locator('.hover-preview')).toHaveCount(0)
     await mobileCtx.close()
+  })
+
+  test('9. Webhook failures stay blocked while failing, unlock after Test passes, and stay dismissed across reload', async ({ page }) => {
+    await signInUser(page, { isAdmin: true })
+    await setupBaseApiMocks(page, { isAdmin: true })
+
+    let webhookCurrentlyFailing = true
+    let deliveries: Array<{
+      id: number
+      webhook_id: number | null
+      event: string
+      status: string
+      status_code: number | null
+      error: string | null
+      created_at: number
+      delivered_at: number | null
+      dismissed_at: number | null
+    }> = [
+      { id: 103, webhook_id: 1, event: 'file.uploaded', status: 'failed', status_code: 500, error: 'HTTP 500', created_at: 1_775_000_300, delivered_at: 1_775_000_301, dismissed_at: null },
+      { id: 102, webhook_id: 1, event: 'file.uploaded', status: 'failed', status_code: 502, error: 'HTTP 502', created_at: 1_775_000_200, delivered_at: 1_775_000_201, dismissed_at: null },
+      { id: 101, webhook_id: 1, event: 'file.uploaded', status: 'failed', status_code: 500, error: 'HTTP 500', created_at: 1_775_000_100, delivered_at: 1_775_000_101, dismissed_at: null },
+    ]
+
+    function buildSummary() {
+      const undismissedFailures = deliveries.filter((item) => item.status === 'failed' && !item.dismissed_at)
+      const count = undismissedFailures.length
+      const activeFailing = webhookCurrentlyFailing ? count : 0
+      const dismissible = webhookCurrentlyFailing ? 0 : count
+      return {
+        undismissedFailures,
+        summary: {
+          failing_webhook_ids: webhookCurrentlyFailing ? [1] : [],
+          dismissible_webhook_ids: !webhookCurrentlyFailing && count > 0 ? [1] : [],
+          active_failing_count: activeFailing,
+          dismissible_count: dismissible,
+          total_undismissed: count,
+          has_orphaned_failures: false,
+          can_dismiss_all: count > 0 && !webhookCurrentlyFailing,
+          can_dismiss_resolved: dismissible > 0,
+        },
+      }
+    }
+
+    await page.route('**/auth/admin/dashboard', async (route) => {
+      const { undismissedFailures, summary } = buildSummary()
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total_disk_usage_bytes: 0,
+          upload_count: 0,
+          user_count: 1,
+          suspended_user_count: 0,
+          admin_count: 1,
+          users: [],
+          recent_uploads: [],
+          recent_audit: [],
+          failed_webhook_deliveries: undismissedFailures,
+          webhook_failure_summary: summary,
+          config_status: {},
+          warnings: [],
+        }),
+      })
+    })
+    await page.route('**/auth/admin/webhooks/1/test', async (route) => {
+      webhookCurrentlyFailing = false
+      deliveries = [
+        { id: 104, webhook_id: 1, event: 'admin.webhook.test', status: 'delivered', status_code: 200, error: null, created_at: 1_775_000_400, delivered_at: 1_775_000_401, dismissed_at: null },
+        ...deliveries,
+      ]
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ detail: 'Webhook test passed (HTTP 200)', delivered: true, status: 'delivered', status_code: 200, error: null, delivery_id: 104 }),
+      })
+    })
+    await page.route('**/auth/admin/webhooks/1/dismiss-failures', async (route) => {
+      if (webhookCurrentlyFailing) {
+        await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ detail: 'Webhook is still failing. Run a passing test before dismissing.' }) })
+        return
+      }
+      let dismissed = 0
+      deliveries = deliveries.map((item) => {
+        if (item.webhook_id === 1 && item.status === 'failed' && !item.dismissed_at) {
+          dismissed += 1
+          return { ...item, dismissed_at: 1_775_000_500 }
+        }
+        return item
+      })
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ detail: 'Webhook failures dismissed', dismissed, webhook_id: 1 }) })
+    })
+    await page.route('**/auth/admin/webhooks/deliveries**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(deliveries) })
+    })
+    await page.route('**/auth/admin/webhooks**', async (route) => {
+      const pathname = new URL(route.request().url()).pathname
+      if (!pathname.endsWith('/webhooks')) return route.fallback()
+      const undismissedCount = deliveries.filter((item) => item.webhook_id === 1 && item.status === 'failed' && !item.dismissed_at).length
+      const latest = deliveries[0]
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            id: 1,
+            url: 'https://hooks.recovery.test/hook',
+            events: ['file.uploaded'],
+            enabled: true,
+            secret_configured: false,
+            secret_preview: null,
+            created_at: 1_775_000_000,
+            updated_at: 1_775_000_000,
+            updated_by: 'audit-admin',
+            currently_failing: webhookCurrentlyFailing,
+            undismissed_failure_count: undismissedCount,
+            failures_dismissible: undismissedCount > 0 && !webhookCurrentlyFailing,
+            last_delivery_status: latest?.status ?? null,
+            last_delivery_at: latest?.delivered_at ?? null,
+            last_delivery_status_code: latest?.status_code ?? null,
+            last_delivery_error: latest?.error ?? null,
+          },
+        ]),
+      })
+    })
+    await page.route('**/auth/admin/audit', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+
+    // Overview blocks dismissal while failing
+    await page.goto('/admin', { waitUntil: 'networkidle' })
+    const overviewAlert = page.getByTestId('overview-webhook-alert')
+    await expect(overviewAlert).toContainText('3 failed webhook deliveries')
+    await expect(page.getByTestId('overview-dismiss-webhook-failures')).toBeDisabled()
+
+    // Webhooks blocks dismissal until Test passes
+    await page.locator('.admin-tabs').getByRole('button', { name: 'Webhooks', exact: true }).click()
+    const card = page.locator('article.webhook-endpoint', { hasText: 'hooks.recovery.test' })
+    await expect(card.getByTestId('webhook-failure-state')).toHaveText('3 failed · still failing')
+    await expect(card.getByTestId('webhook-dismiss-failures')).toBeDisabled()
+
+    await card.getByRole('button', { name: 'Test', exact: true }).click()
+    await expect(card.getByTestId('webhook-failure-state')).toHaveText('3 past failures')
+    await expect(card.getByTestId('webhook-dismiss-failures')).toBeEnabled()
+
+    await card.getByTestId('webhook-dismiss-failures').click()
+    await expect(card.getByTestId('webhook-failure-state')).toHaveCount(0)
+
+    await page.reload({ waitUntil: 'networkidle' })
+    await expect(page.locator('article.webhook-endpoint', { hasText: 'hooks.recovery.test' }).getByTestId('webhook-failure-state')).toHaveCount(0)
+
+    await page.locator('.admin-tabs').getByRole('button', { name: 'Overview', exact: true }).click()
+    await expect(page.getByTestId('overview-webhook-alert')).toHaveCount(0)
+  })
+
+  test('10. Copy cleanup, ARIA aria-describedby integrity, and unified rounded tables on desktop and mobile', async ({ page }) => {
+    await signInUser(page, { isAdmin: true })
+    await setupBaseApiMocks(page, { isAdmin: true })
+
+    await page.route('**/api/list**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { file_name: 'sample.txt', file_size: 42, creation_date_utc: '2026-04-18T00:00:00Z', expires_at_utc: null },
+        ]),
+      })
+    })
+    await page.route('**/api/pins', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: [] }) })
+    })
+    await page.route('**/auth/admin/dashboard', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total_disk_usage_bytes: 42,
+          upload_count: 1,
+          user_count: 1,
+          suspended_user_count: 0,
+          admin_count: 1,
+          users: [],
+          recent_uploads: [{ path: 'tok/sample.txt', owner: 'audit-admin', size_bytes: 42, created_at: 1_775_000_000 }],
+          recent_audit: [{ id: 1, created_at: 1_775_000_000, actor: 'audit-admin', action: 'admin.login', status: 'success', reason: null }],
+          failed_webhook_deliveries: [],
+          config_status: {},
+          warnings: [],
+        }),
+      })
+    })
+    await page.route('**/auth/admin/users', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ username: 'audit-admin', created_at: 1_775_000_000, is_admin: true, suspended_at: null, upload_token_preview: 'tok…', upload_count: 1, disk_usage_bytes: 42 }]) })
+    })
+    await page.route('**/auth/admin/registration-tokens', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+    await page.route('**/auth/admin/uploads', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ path: 'tok/sample.txt', owner: 'audit-admin', size_bytes: 42, created_at: 1_775_000_000, expires_at: null, expired: false }]) })
+    })
+    await page.route('**/auth/admin/settings', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ app_name: 'yaemipaste', public_title: 'yaemipaste' }) })
+    })
+    await page.route('**/auth/admin/webhooks', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+    await page.route('**/auth/admin/webhooks/deliveries', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ id: 1, webhook_id: 1, event: 'file.uploaded', status: 'delivered', status_code: 200, error: null, created_at: 1_775_000_000, delivered_at: 1_775_000_001 }]) })
+    })
+    await page.route('**/auth/admin/audit', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ id: 1, created_at: 1_775_000_000, actor: 'audit-admin', action: 'admin.login', target: null, status: 'success', reason: null }]) })
+    })
+
+    async function assertNoDanglingAriaDescribedBy(contextLabel: string) {
+      const dangling = await page.evaluate(() => {
+        const missing: string[] = []
+        document.querySelectorAll('[aria-describedby]').forEach((el) => {
+          const ids = (el.getAttribute('aria-describedby') ?? '').trim().split(/\s+/).filter(Boolean)
+          for (const id of ids) {
+            if (!document.getElementById(id)) missing.push(`${el.tagName}:${id}`)
+          }
+        })
+        return missing
+      })
+      expect(dangling, `${contextLabel} has dangling aria-describedby`).toEqual([])
+    }
+
+    async function assertRoundedTableSurfaces(contextLabel: string) {
+      const results = await page.evaluate(() => {
+        return Array.from(document.querySelectorAll<HTMLElement>('.table-surface')).map((wrap) => {
+          const style = getComputedStyle(wrap)
+          const firstTh = wrap.querySelector<HTMLElement>('thead tr:first-child th:first-child')
+          const lastTh = wrap.querySelector<HTMLElement>('thead tr:first-child th:last-child')
+          return {
+            wrapBorderRadius: parseFloat(style.borderTopLeftRadius || '0'),
+            firstThRadius: firstTh ? parseFloat(getComputedStyle(firstTh).borderTopLeftRadius || '0') : 0,
+            lastThRadius: lastTh ? parseFloat(getComputedStyle(lastTh).borderTopRightRadius || '0') : 0,
+          }
+        })
+      })
+      expect(results.length, `${contextLabel} expected .table-surface`).toBeGreaterThan(0)
+      for (const item of results) {
+        expect(item.wrapBorderRadius, `${contextLabel} wrapper radius`).toBeGreaterThan(0)
+        expect(item.firstThRadius, `${contextLabel} first th top-left radius`).toBeGreaterThan(0)
+        expect(item.lastThRadius, `${contextLabel} last th top-right radius`).toBeGreaterThan(0)
+      }
+    }
+
+    // Check Files + Password note removal + Shortcuts dialog copy
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.goto('/files', { waitUntil: 'networkidle' })
+    await page.getByTestId('encrypt-mode-password').click()
+    await expect(page.getByText('Used to encrypt locally; never sent to the server.')).toHaveCount(0)
+    await assertNoDanglingAriaDescribedBy('/files password mode')
+
+    await page.getByTestId('desktop-shortcuts').click()
+    const shortcutsDialog = page.getByTestId('shortcuts-dialog')
+    await expect(shortcutsDialog).toBeVisible()
+    await expect(shortcutsDialog.getByText('Shortcuts are paused automatically while typing in inputs.')).toHaveCount(0)
+    await assertNoDanglingAriaDescribedBy('shortcuts dialog')
+    await page.keyboard.press('Escape')
+
+    // Check Preferences modal ARIA
+    await openPreferences(page)
+    await assertNoDanglingAriaDescribedBy('preferences drawer')
+    await page.keyboard.press('Escape')
+
+    // Check rounded table surfaces across History and Admin on Desktop
+    await page.goto('/history', { waitUntil: 'networkidle' })
+    await assertRoundedTableSurfaces('desktop /history')
+    await page.goto('/admin', { waitUntil: 'networkidle' })
+    await assertRoundedTableSurfaces('desktop /admin overview')
+    await page.goto('/admin/users', { waitUntil: 'networkidle' })
+    await assertRoundedTableSurfaces('desktop /admin/users')
+    await page.goto('/admin/uploads', { waitUntil: 'networkidle' })
+    await assertRoundedTableSurfaces('desktop /admin/uploads')
+    await page.goto('/admin/webhooks', { waitUntil: 'networkidle' })
+    await assertRoundedTableSurfaces('desktop /admin/webhooks')
+    await page.goto('/admin/audit', { waitUntil: 'networkidle' })
+    await assertRoundedTableSurfaces('desktop /admin/audit')
+
+    // Check Mobile rounded Overview tables and bottom nav Preferences label fits without clipping
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto('/admin', { waitUntil: 'networkidle' })
+    await assertRoundedTableSurfaces('mobile /admin overview')
+    const prefNav = page.getByTestId('mobile-nav-preferences').locator('.mobile-tab-label')
+    await expect(prefNav).toHaveText('Preferences')
+    const prefMetrics = await prefNav.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }))
+    expect(prefMetrics.scrollWidth).toBeLessThanOrEqual(prefMetrics.clientWidth + 1)
   })
 })

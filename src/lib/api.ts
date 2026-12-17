@@ -1722,6 +1722,26 @@ export interface AdminUser {
   disk_usage_bytes: number
 }
 
+export interface WebhookFailureSummary {
+  failing_webhook_ids: number[]
+  dismissible_webhook_ids: number[]
+  active_failing_count: number
+  dismissible_count: number
+  total_undismissed: number
+  has_orphaned_failures: boolean
+  can_dismiss_all: boolean
+  can_dismiss_resolved: boolean
+}
+
+export interface WebhookTestResult {
+  detail: string
+  delivered: boolean
+  status?: 'delivered' | 'failed'
+  status_code?: number | null
+  error?: string | null
+  delivery_id?: number
+}
+
 export interface AdminDashboard {
   total_disk_usage_bytes: number
   upload_count: number
@@ -1732,6 +1752,7 @@ export interface AdminDashboard {
   recent_uploads: AdminUpload[]
   recent_audit: AdminAuditEntry[]
   failed_webhook_deliveries: WebhookDelivery[]
+  webhook_failure_summary?: WebhookFailureSummary
   config_status: Record<string, unknown>
   warnings: string[]
 }
@@ -1781,6 +1802,13 @@ export interface AdminWebhook {
   created_at: number
   updated_at: number
   updated_by: string | null
+  currently_failing?: boolean
+  undismissed_failure_count?: number
+  failures_dismissible?: boolean
+  last_delivery_status?: string | null
+  last_delivery_at?: number | null
+  last_delivery_status_code?: number | null
+  last_delivery_error?: string | null
 }
 
 export interface WebhookDelivery {
@@ -1792,6 +1820,7 @@ export interface WebhookDelivery {
   error: string | null
   created_at: number
   delivered_at: number | null
+  dismissed_at?: number | null
 }
 
 export interface AdminAuditEntry {
@@ -2002,9 +2031,21 @@ export function adminDeleteWebhook(id: number) {
 }
 
 export function adminTestWebhook(id: number) {
-  return adminRequest<{ detail: string }>(`/webhooks/${id}/test`, {
+  return adminRequest<WebhookTestResult>(`/webhooks/${id}/test`, {
     method: 'POST',
   }, 'Could not test webhook')
+}
+
+export function adminDismissWebhookFailures(id: number) {
+  return adminRequest<{ detail: string; dismissed: number; webhook_id: number }>(`/webhooks/${id}/dismiss-failures`, {
+    method: 'POST',
+  }, 'Could not dismiss webhook failures')
+}
+
+export function adminDismissAllWebhookFailures() {
+  return adminRequest<{ detail: string; dismissed: number; remaining_active_failures: number; blocked_webhook_ids: number[] }>('/webhooks/failures/dismiss', {
+    method: 'POST',
+  }, 'Could not dismiss webhook failures')
 }
 
 export function adminWebhookDeliveries() {

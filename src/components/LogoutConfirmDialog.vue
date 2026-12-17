@@ -10,7 +10,7 @@ const props = withDefaults(defineProps<{
   confirmLabel?: string
 }>(), {
   title: undefined,
-  message: 'You\'ll need to sign in again to upload files and manage your account.',
+  message: 'End your session on this device?',
   confirmLabel: 'Log out',
 })
 
