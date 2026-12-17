@@ -261,4 +261,202 @@ stack_uninstall
 [[ "$fake_removed_containers" == "orphaned-container" ]]
 fake_container_output=""
 
+SMOKE_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bash -n "$SMOKE_REPO_ROOT/install.sh"
+bash -n "$SMOKE_REPO_ROOT/public/install.sh"
+
+# Validate public/install.sh bootstrapper:
+# 1. API endpoint succeeds
+# 2. API endpoint failure or non-shebang payload falls back to RAW URL
+# 3. Both failing exits cleanly without running invalid code
+# 4. Piped stdin with explicit CLI flags succeeds without a TTY
+bootstrap_dir="$temp_dir/bootstrap-test"
+mkdir -p "$bootstrap_dir/bin"
+bootstrap_trace="$bootstrap_dir/trace.log"
+cat > "$bootstrap_dir/valid-installer.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'RAN:%s\n' "$*"
+EOF
+
+export FAKE_CURL_LOG="$bootstrap_trace"
+export FAKE_VALID_SCRIPT="$bootstrap_dir/valid-installer.sh"
+cat > "$bootstrap_dir/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out_file=""
+url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o)
+      out_file="$2"
+      shift 2
+      ;;
+    -H|--connect-timeout|--max-time)
+      shift 2
+      ;;
+    http://*|https://*)
+      url="$1"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+printf '%s\n' "$url" >> "$FAKE_CURL_LOG"
+case "${FAKE_CURL_MODE:-api-ok}" in
+  api-ok)
+    cp "$FAKE_VALID_SCRIPT" "$out_file"
+    ;;
+  api-fail-raw-ok)
+    if [[ "$url" == *api-endpoint* ]]; then
+      exit 22
+    fi
+    cp "$FAKE_VALID_SCRIPT" "$out_file"
+    ;;
+  api-json-raw-ok)
+    if [[ "$url" == *api-endpoint* ]]; then
+      printf '{"message":"API rate limit exceeded"}\n' > "$out_file"
+    else
+      cp "$FAKE_VALID_SCRIPT" "$out_file"
+    fi
+    ;;
+  both-invalid)
+    printf '<html>502 Bad Gateway</html>\n' > "$out_file"
+    ;;
+esac
+EOF
+chmod +x "$bootstrap_dir/bin/curl"
+
+bootstrap_out="$(
+  PATH="$bootstrap_dir/bin:$PATH" \
+  YAEMIPASTE_INSTALLER_API_URL="https://example.test/api-endpoint?ref=main" \
+  YAEMIPASTE_INSTALLER_RAW_URL="https://example.test/raw-endpoint" \
+  FAKE_CURL_MODE="api-ok" \
+  bash "$SMOKE_REPO_ROOT/public/install.sh" --action status --yes </dev/null
+)"
+[[ "$bootstrap_out" == "RAN:--action status --yes" ]]
+
+: > "$bootstrap_trace"
+bootstrap_out="$(
+  PATH="$bootstrap_dir/bin:$PATH" \
+  YAEMIPASTE_INSTALLER_API_URL="https://example.test/api-endpoint?ref=main" \
+  YAEMIPASTE_INSTALLER_RAW_URL="https://example.test/raw-endpoint" \
+  FAKE_CURL_MODE="api-fail-raw-ok" \
+  bash "$SMOKE_REPO_ROOT/public/install.sh" --help </dev/null
+)"
+[[ "$bootstrap_out" == "RAN:--help" ]]
+grep -q "api-endpoint" "$bootstrap_trace"
+grep -q "raw-endpoint" "$bootstrap_trace"
+
+: > "$bootstrap_trace"
+bootstrap_out="$(
+  PATH="$bootstrap_dir/bin:$PATH" \
+  YAEMIPASTE_INSTALLER_API_URL="https://example.test/api-endpoint?ref=main" \
+  YAEMIPASTE_INSTALLER_RAW_URL="https://example.test/raw-endpoint" \
+  FAKE_CURL_MODE="api-json-raw-ok" \
+  bash "$SMOKE_REPO_ROOT/public/install.sh" --help </dev/null
+)"
+[[ "$bootstrap_out" == "RAN:--help" ]]
+grep -q "raw-endpoint" "$bootstrap_trace"
+
+if PATH="$bootstrap_dir/bin:$PATH" \
+  YAEMIPASTE_INSTALLER_API_URL="https://example.test/api-endpoint?ref=main" \
+  YAEMIPASTE_INSTALLER_RAW_URL="https://example.test/raw-endpoint" \
+  FAKE_CURL_MODE="both-invalid" \
+  bash "$SMOKE_REPO_ROOT/public/install.sh" --help </dev/null >/dev/null 2>&1; then
+  printf 'Expected invalid bootstrap payload to fail\n' >&2
+  exit 1
+fi
+
+# Validate compose_for_uninstall propagates custom COMPOSE_NETWORK_NAME from .env
+uninstall_net_dir="$temp_dir/uninstall-net"
+mkdir -p "$uninstall_net_dir"
+printf 'COMPOSE_PROJECT_NAME=nettest\nCOMPOSE_NETWORK_NAME=custom-qa-net\n' > "$uninstall_net_dir/.env"
+printf 'services: {}\n' > "$uninstall_net_dir/docker-compose.yml"
+captured_uninstall_env="$temp_dir/captured-uninstall.env"
+(
+  INSTALL_DIR="$uninstall_net_dir"
+  DRY_RUN=0
+  COMPOSE_CMD=(docker compose)
+  docker() {
+    case "${1:-}" in
+      compose)
+        if [[ "${2:-}" == "--env-file" ]]; then
+          cp "$3" "$captured_uninstall_env"
+          return 0
+        fi
+        return 1
+        ;;
+      ps|volume|network)
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  }
+  compose_for_uninstall --remove-orphans
+)
+grep -q "^COMPOSE_NETWORK_NAME=custom-qa-net$" "$captured_uninstall_env"
+
+# Validate ensure_data_volume_permissions migrates root-owned mountpoints cleanly
+# while skipping UI-only split nodes and DRY_RUN runs.
+vol_test_dir="$temp_dir/vol-perms"
+mkdir -p "$vol_test_dir/auth" "$vol_test_dir/upload"
+touch "$vol_test_dir/auth/users.db"
+chown_log="$vol_test_dir/chown.log"
+compose_stop_log="$vol_test_dir/compose-stop.log"
+(
+  INSTALL_DIR="$temp_dir/vol-install"
+  mkdir -p "$INSTALL_DIR"
+  printf 'COMPOSE_PROJECT_NAME=voltest\nDEPLOYMENT_MODE=same\nSPLIT_ROLE=\n' > "$INSTALL_DIR/.env"
+  DRY_RUN=0
+  docker() {
+    case "${1:-}" in
+      volume)
+        if [[ "${2:-}" == "inspect" ]]; then
+          case "${5:-}" in
+            voltest_yaemipaste-auth) printf '%s\n' "$vol_test_dir/auth" ;;
+            voltest_yaemipaste-upload) printf '%s\n' "$vol_test_dir/upload" ;;
+          esac
+        fi
+        ;;
+      ps)
+        printf 'fake-api-cid\n'
+        ;;
+    esac
+  }
+  compose() {
+    printf '%s\n' "$*" >> "$compose_stop_log"
+  }
+  run() {
+    "$@"
+  }
+  find() {
+    printf '%s/users.db\n' "$vol_test_dir/auth"
+  }
+  chown() {
+    printf '%s\n' "$*" >> "$chown_log"
+  }
+  ensure_data_volume_permissions
+)
+grep -q "stop paste-api" "$compose_stop_log"
+grep -q -- "-R 1000:1000" "$chown_log"
+grep -q "$vol_test_dir/auth" "$chown_log"
+grep -q "$vol_test_dir/upload" "$chown_log"
+
+: > "$chown_log"
+(
+  INSTALL_DIR="$temp_dir/vol-install-ui"
+  mkdir -p "$INSTALL_DIR"
+  printf 'COMPOSE_PROJECT_NAME=voltest\nDEPLOYMENT_MODE=split\nSPLIT_ROLE=ui\n' > "$INSTALL_DIR/.env"
+  DRY_RUN=0
+  chown() {
+    printf '%s\n' "$*" >> "$chown_log"
+  }
+  ensure_data_volume_permissions
+)
+[[ ! -s "$chown_log" ]]
+
 printf 'installer smoke tests passed\n'

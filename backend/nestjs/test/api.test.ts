@@ -1493,4 +1493,24 @@ describe('security & caching hardening', { concurrency: false }, () => {
       config.value.exposeList = prevExposeList
     }
   })
+
+  test('encrypted .rpenc /file/:token/raw redirects HTML navigation but serves Range cipher bytes directly', async () => {
+    const login = await request('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'invitee', password: 'secret123' }) })
+    const encForm = new FormData()
+    const payload = Buffer.concat([Buffer.from('RPENC2\n'), Buffer.alloc(64, 0xab)])
+    encForm.append('meta', JSON.stringify({ keepFileName: true, originalName: 'secret-check.txt.rpenc' }))
+    encForm.append('file', new Blob([payload], { type: 'application/octet-stream' }), 'secret-check.txt.rpenc')
+    const uploaded = await request('/', { method: 'POST', headers: { Authorization: login.json.paste_token }, body: encForm })
+    assert.equal(uploaded.response.status, 200)
+    const token = 'secret-check'
+
+    const htmlNav = await request(`/file/${token}/raw`, { headers: { Accept: 'text/html,application/xhtml+xml' } })
+    assert.equal(htmlNav.response.status, 302)
+    assert.equal(htmlNav.response.headers.get('location'), `/file/${token}/preview`)
+
+    const rangeFetch = await request(`/file/${token}/raw`, { headers: { Accept: '*/*', Range: 'bytes=0-6' } })
+    assert.equal(rangeFetch.response.status, 206)
+    assert.equal(rangeFetch.response.headers.get('accept-ranges'), 'bytes')
+    assert.equal(rangeFetch.text, 'RPENC2\n')
+  })
 })

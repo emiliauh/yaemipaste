@@ -3,6 +3,7 @@ import {
   decryptStreamWithCryptoKey,
   ENCRYPTED_PREFIX_BYTES,
   hasEncryptedMagic,
+  prefixCoversPlaintext,
   verifyEncryptedPrefix,
   type CryptoProgress,
   type DecryptionResult,
@@ -174,6 +175,13 @@ export const fetchEncryptedPayload = fetchEncryptedPayloadBlob
 export interface FetchAndDecryptOptions extends DecryptStreamOptions {
   headers?: HeadersInit
   requestInit?: RequestInit
+  /**
+   * Fetch a bounded encrypted prefix (`Range: bytes=0-4210714`) first so
+   * wrong V2 keys, unconfirmed huge files, one-shot payloads, and Chunk-0
+   * text previews never trigger a full-file GET.
+   */
+  probePrefixFirst?: boolean
+  onPrefix?: (info: { totalSize: number | null; bytes: Uint8Array<ArrayBuffer> }) => void | 'abort'
 }
 
 function isAbortDomError(error: unknown): boolean {
@@ -187,11 +195,21 @@ function throwSignalIfAborted(signal?: AbortSignal): void {
   throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
 }
 
+function isIgnorableNonPayloadType(contentType: string, sawHtml: { value: boolean }): boolean {
+  const normalized = contentType.toLowerCase()
+  if (normalized.includes('text/html')) {
+    sawHtml.value = true
+    return true
+  }
+  return normalized.includes('application/json')
+}
+
 /**
- * Fetches and decrypts an encrypted file in a single streaming pass.
- * Fires the first `fetch()` concurrently with `keyPromise` so PBKDF2 key
- * derivation overlaps network TTFB, then streams straight into
- * `decryptStreamWithCryptoKey()`.
+ * Fetches and decrypts an encrypted file in a streaming pass.
+ * Overlaps `keyPromise` (PBKDF2 / key import) with the first network request.
+ * When `probePrefixFirst` is enabled, requests `ENCRYPTED_PREFIX_BYTES` first
+ * to fail fast on wrong keys, confirm huge files, and avoid re-fetching small
+ * or Chunk-0-satisfied payloads.
  */
 export async function fetchAndDecryptEncryptedFile(
   urls: string[],
@@ -209,80 +227,155 @@ export async function fetchAndDecryptEncryptedFile(
     headers: options.headers ?? options.requestInit?.headers,
     signal: options.signal,
   }
-
-  type FetchOutcome = { ok: true; response: Response } | { ok: false; error: unknown }
-  const attemptFetch = (url: string): Promise<FetchOutcome> =>
-    fetch(url, init).then(
-      (response) => ({ ok: true as const, response }),
-      (error) => ({ ok: false as const, error }),
-    )
-
-  const [firstFetchOutcome, keyOutcome] = await Promise.all([
-    attemptFetch(candidates[0]),
-    keyPromise.then(
-      (key) => ({ ok: true as const, key }),
-      (error) => ({ ok: false as const, error }),
-    ),
-  ])
-
-  if (!keyOutcome.ok) {
-    if (firstFetchOutcome.ok) void firstFetchOutcome.response.body?.cancel().catch(() => undefined)
-    throw keyOutcome.error
+  const streamOptions: DecryptStreamOptions = {
+    maxBytes: options.maxBytes,
+    maxPlaintextBytes: options.maxPlaintextBytes,
+    onHeader: options.onHeader,
+    onProgress: options.onProgress,
+    signal: options.signal,
   }
 
-  if (options.signal?.aborted) {
-    if (firstFetchOutcome.ok) void firstFetchOutcome.response.body?.cancel().catch(() => undefined)
-    throwSignalIfAborted(options.signal)
-  }
+  const settledKeyPromise = keyPromise.then(
+    (key) => ({ ok: true as const, key }),
+    (error) => ({ ok: false as const, error }),
+  )
 
-  const key = keyOutcome.key
   let sawNotFound = false
-  let sawHtmlPayload = false
+  const sawHtmlPayload = { value: false }
   let lastError: unknown = null
 
-  for (let index = 0; index < candidates.length; index += 1) {
-    const outcome = index === 0 ? firstFetchOutcome : await attemptFetch(candidates[index])
-    if (!outcome.ok) {
-      if (isAbortDomError(outcome.error)) throw outcome.error
-      lastError = outcome.error
-      continue
-    }
+  if (options.probePrefixFirst) {
+    type PrefixOutcome = { ok: true; prefix: PayloadPrefix } | { ok: false; error: unknown }
+    const attemptPrefix = (url: string): Promise<PrefixOutcome> =>
+      fetchEncryptedPrefix(url, init).then(
+        (prefix) => ({ ok: true as const, prefix }),
+        (error) => ({ ok: false as const, error }),
+      )
 
-    const { response } = outcome
-    if (!response.ok) {
-      void response.body?.cancel().catch(() => undefined)
-      if (response.status === 404) {
-        sawNotFound = true
+    const [firstPrefixOutcome, keyOutcome] = await Promise.all([
+      attemptPrefix(candidates[0]),
+      settledKeyPromise,
+    ])
+
+    throwSignalIfAborted(options.signal)
+
+    for (let index = 0; index < candidates.length; index += 1) {
+      const outcome = index === 0 ? firstPrefixOutcome : await attemptPrefix(candidates[index])
+      if (!outcome.ok) {
+        if (isAbortDomError(outcome.error)) throw outcome.error
+        lastError = outcome.error
         continue
       }
-      if (response.status === 401) throw new Error('Unauthorized')
-      if (response.status === 403) throw new Error('Access denied')
-      lastError = new Error(`Could not download encrypted payload (HTTP ${response.status})`)
-      continue
+
+      const { prefix } = outcome
+      if (!prefix.ok) {
+        if (prefix.status === 404) {
+          sawNotFound = true
+          continue
+        }
+        if (prefix.status === 401) throw new Error('Unauthorized')
+        if (prefix.status === 403) throw new Error('Access denied')
+        lastError = new Error(`Could not download encrypted payload (HTTP ${prefix.status})`)
+        continue
+      }
+
+      if (isIgnorableNonPayloadType(prefix.contentType, sawHtmlPayload)) continue
+      if (!prefix.encrypted) throw new Error('File payload is not encrypted')
+      if (!keyOutcome.ok) throw keyOutcome.error
+      const key = keyOutcome.key
+      if (options.maxBytes !== undefined && prefix.totalSize !== null && prefix.totalSize > options.maxBytes) {
+        throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
+      }
+
+      await verifyPrefixKey(prefix, key)
+      if (options.onPrefix?.({ totalSize: prefix.totalSize, bytes: prefix.bytes }) === 'abort') {
+        throw new DOMException('The operation was aborted.', 'AbortError')
+      }
+
+      const coveredByPrefix = isWholePayload(prefix)
+        || (options.maxPlaintextBytes !== undefined && prefixCoversPlaintext(prefix.bytes, options.maxPlaintextBytes))
+      if (coveredByPrefix) {
+        const prefixResponse = new Response(prefix.bytes, {
+          headers: prefix.contentType ? { 'content-type': prefix.contentType } : {},
+        })
+        return await decryptStreamWithCryptoKey(prefixResponse, key, streamOptions)
+      }
+
+      const fullResponse = await fetch(candidates[index], init)
+      if (!fullResponse.ok) {
+        void fullResponse.body?.cancel().catch(() => undefined)
+        if (fullResponse.status === 404) {
+          sawNotFound = true
+          continue
+        }
+        if (fullResponse.status === 401) throw new Error('Unauthorized')
+        if (fullResponse.status === 403) throw new Error('Access denied')
+        lastError = new Error(`Could not download encrypted payload (HTTP ${fullResponse.status})`)
+        continue
+      }
+      if (isIgnorableNonPayloadType(fullResponse.headers.get('content-type') ?? '', sawHtmlPayload)) {
+        void fullResponse.body?.cancel().catch(() => undefined)
+        continue
+      }
+
+      return await decryptStreamWithCryptoKey(fullResponse, key, streamOptions)
+    }
+  } else {
+    type FetchOutcome = { ok: true; response: Response } | { ok: false; error: unknown }
+    const attemptFetch = (url: string): Promise<FetchOutcome> =>
+      fetch(url, init).then(
+        (response) => ({ ok: true as const, response }),
+        (error) => ({ ok: false as const, error }),
+      )
+
+    const [firstFetchOutcome, keyOutcome] = await Promise.all([
+      attemptFetch(candidates[0]),
+      settledKeyPromise,
+    ])
+
+    if (!keyOutcome.ok) {
+      if (firstFetchOutcome.ok) void firstFetchOutcome.response.body?.cancel().catch(() => undefined)
+      throw keyOutcome.error
     }
 
-    const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
-    if (contentType.includes('text/html')) {
-      void response.body?.cancel().catch(() => undefined)
-      sawHtmlPayload = true
-      continue
-    }
-    if (contentType.includes('application/json')) {
-      void response.body?.cancel().catch(() => undefined)
-      continue
+    if (options.signal?.aborted) {
+      if (firstFetchOutcome.ok) void firstFetchOutcome.response.body?.cancel().catch(() => undefined)
+      throwSignalIfAborted(options.signal)
     }
 
-    return await decryptStreamWithCryptoKey(response, key, {
-      maxBytes: options.maxBytes,
-      maxPlaintextBytes: options.maxPlaintextBytes,
-      onHeader: options.onHeader,
-      onProgress: options.onProgress,
-      signal: options.signal,
-    })
+    const key = keyOutcome.key
+    for (let index = 0; index < candidates.length; index += 1) {
+      const outcome = index === 0 ? firstFetchOutcome : await attemptFetch(candidates[index])
+      if (!outcome.ok) {
+        if (isAbortDomError(outcome.error)) throw outcome.error
+        lastError = outcome.error
+        continue
+      }
+
+      const { response } = outcome
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined)
+        if (response.status === 404) {
+          sawNotFound = true
+          continue
+        }
+        if (response.status === 401) throw new Error('Unauthorized')
+        if (response.status === 403) throw new Error('Access denied')
+        lastError = new Error(`Could not download encrypted payload (HTTP ${response.status})`)
+        continue
+      }
+
+      if (isIgnorableNonPayloadType(response.headers.get('content-type') ?? '', sawHtmlPayload)) {
+        void response.body?.cancel().catch(() => undefined)
+        continue
+      }
+
+      return await decryptStreamWithCryptoKey(response, key, streamOptions)
+    }
   }
 
   if (sawNotFound) throw new Error('File not found or expired')
-  if (sawHtmlPayload) {
+  if (sawHtmlPayload.value) {
     throw new Error('Could not load encrypted payload on this device. Try opening the same link in your browser.')
   }
   if (lastError instanceof Error) throw lastError

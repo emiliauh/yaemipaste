@@ -1059,6 +1059,23 @@ export async function verifyEncryptedPrefix(prefix: Uint8Array, key: CryptoKey, 
   }
 }
 
+/**
+ * True when `prefix` is a complete V2 header plus all ciphertext bytes needed
+ * to decrypt Chunk 0 and produce at least `maxPlaintextBytes` plaintext bytes
+ * (or the entire file when smaller).
+ */
+export function prefixCoversPlaintext(prefix: Uint8Array, maxPlaintextBytes: number): boolean {
+  if (!hasMagicBytes(prefix, MAGIC_V2_BYTES)) return false
+  try {
+    const { header, bodyOffset } = readHeader(prefix, parseEncryptedHeaderV2)
+    if (maxPlaintextBytes > header.chunkSize && header.size > header.chunkSize) return false
+    const chunk0SealedBytes = Math.min(header.size, header.chunkSize) + GCM_TAG_BYTES
+    return prefix.byteLength >= bodyOffset + chunk0SealedBytes
+  } catch {
+    return false
+  }
+}
+
 export async function decryptEncryptedBlob(blob: Blob, rawKey: string, onProgress?: CryptoProgress): Promise<DecryptionResult> {
   const key = await importAesKey(rawKey)
   return decryptBlobWithKey(blob, key, onProgress)

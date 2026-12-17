@@ -92,7 +92,7 @@ function toggleCompactTheme() {
           type="button"
           class="brand-block"
           :title="`${appName} — Go to Files (G F)`"
-          :aria-label="`${appName}, go to Files`"
+          :aria-label="`${appName} home`"
           data-testid="sidebar-brand-home"
           @click="emit('select-files')"
         >

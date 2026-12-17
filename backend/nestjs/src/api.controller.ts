@@ -203,7 +203,8 @@ export class ApiController {
     const mode = String(_request.params.mode)
     if (!['preview', 'raw', 'download'].includes(mode)) throw apiError(404, 'file is not found or expired :(')
     const resolved = this.storage.resolveToken(token)
-    if ((mode === 'raw' || mode === 'download') && resolved.fileName.endsWith('.rpenc')) {
+    const acceptsHtml = String(_request.headers.accept ?? '').includes('text/html')
+    if ((mode === 'raw' || mode === 'download') && resolved.fileName.endsWith('.rpenc') && acceptsHtml && !_request.headers.range) {
       return response.redirect(302, `/file/${_request.params.token}/preview`)
     }
     // Keep canonical raw links direct. This makes /file/<token>/raw usable by

@@ -31,7 +31,7 @@ const activeTab = computed<'files' | 'history' | 'admin' | null>(() => {
   if (route.path === '/account-settings') return null
   return authEnabled && route.path === '/history' ? 'history' : 'files'
 })
-const workspacePageKey = computed(() => route.path.startsWith('/admin') ? 'admin' : route.fullPath)
+const workspacePageKey = computed(() => route.path.startsWith('/admin') ? 'admin' : route.path)
 const showGuestAccess = computed(() => authEnabled && !authState.loggedIn)
 const mobileNavStyle = computed(() => ({
   '--mobile-scrollbar-compensation': `${mobileScrollbarWidth.value}px`,
@@ -341,9 +341,9 @@ onBeforeUnmount(() => {
     --settings-panel-left: 0;
     --settings-panel-right: 0;
     --settings-panel-top: auto;
-    --settings-panel-bottom: 0;
+    --settings-panel-bottom: calc(66px + env(safe-area-inset-bottom, 0px));
     --settings-panel-width: 100%;
-    --settings-panel-max-height: 82dvh;
+    --settings-panel-max-height: calc(100dvh - 82px - env(safe-area-inset-bottom, 0px));
   }
 }
 @media (min-width: 601px) and (max-width: 960px) {

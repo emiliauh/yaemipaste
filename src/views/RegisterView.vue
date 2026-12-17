@@ -471,7 +471,7 @@ async function submit() {
 }
 
 @media (max-width: 600px) {
-  .page { padding: var(--space-7) var(--space-3) var(--space-5); }
+  .page { padding: var(--space-6) var(--space-3); }
   .register-card { padding: var(--space-4); }
   .field input,
   .form-footer button {

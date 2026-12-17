@@ -1,10 +1,12 @@
 import { computed, readonly, ref } from 'vue'
 import { adminPublicSettings, applyRuntimePublicSettings, type PublicAdminSettings } from './api'
-import { applyBranding, persistBrandingTitle } from './branding'
+import { applyBranding, persistBrandingTitle, readCachedBrandingTitle } from './branding'
+
+const cachedTitle = readCachedBrandingTitle()
 
 const FALLBACK_SETTINGS: PublicAdminSettings = {
-  app_name: 'yaemipaste',
-  public_title: 'yaemipaste',
+  app_name: cachedTitle || 'yaemipaste',
+  public_title: cachedTitle || 'yaemipaste',
   registration_enabled: true,
   base_api_url: '',
   turnstile_site_key: '',
@@ -37,7 +39,6 @@ export function hasCachedPublicSettings(): boolean {
 function applyDocumentTitle(settings: PublicAdminSettings) {
   if (typeof document === 'undefined') return
   const title = settings.public_title?.trim() || settings.app_name?.trim() || FALLBACK_SETTINGS.public_title
-  document.title = title
   persistBrandingTitle(title)
 }
 

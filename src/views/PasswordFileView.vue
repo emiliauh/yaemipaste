@@ -210,8 +210,21 @@ async function decrypt(allowLarge = false) {
     const textPreviewHint = isKnownTextFileName(resolvedFileName.value)
 
     const result = await fetchAndDecryptEncryptedFile(urls, keyPromise, {
+      probePrefixFirst: !allowLarge,
       signal: controller.signal,
       maxPlaintextBytes: textPreviewHint ? TEXT_PREVIEW_BYTES + 1 : undefined,
+      onPrefix: ({ totalSize }) => {
+        if (!allowLarge && (totalSize ?? 0) > LARGE_ENCRYPTED_BYTES) {
+          pendingLargeMeta = {
+            name: resolvedFileName.value.replace(/\.rpenc$/i, ''),
+            type: 'application/octet-stream',
+            size: totalSize!,
+            createdAt: '',
+            uploader: '',
+          }
+          return 'abort'
+        }
+      },
       onHeader: (headerMeta) => {
         if (!allowLarge && headerMeta.size > LARGE_ENCRYPTED_BYTES) {
           pendingLargeMeta = headerMeta

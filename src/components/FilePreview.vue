@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { getAuthJwt, type PasteFile, fileUrl, formatBytes, publicFileUrl, publicRawFileUrl, shareUrl } from '../lib/api'
+import { browserFileUrl, downloadFileUrl, getAuthJwt, type PasteFile, fileUrl, formatBytes, publicFileUrl, publicRawFileUrl, shareUrl } from '../lib/api'
 import { useDialogFocusTrap } from '../lib/dialogFocus'
 import {
   BlobSpool,
@@ -241,8 +241,14 @@ async function decryptPreview() {
     )
     const candidateUrls = props.sourceUrl
       ? [props.sourceUrl]
-      : [fileUrl(props.file.file_name), publicRawFileUrl(props.file.file_name)]
+      : Array.from(new Set([
+          fileUrl(props.file.file_name),
+          downloadFileUrl(props.file.file_name),
+          browserFileUrl(props.file.file_name),
+          publicRawFileUrl(props.file.file_name),
+        ].filter(Boolean)))
     const decrypted = await fetchAndDecryptEncryptedFile(candidateUrls, keyPromise, {
+      probePrefixFirst: true,
       headers: contentHeaders(),
       signal: controller.signal,
       ...(isProbablyTextBeforeDecrypt() ? { maxPlaintextBytes: TEXT_PREVIEW_BYTES } : {}),

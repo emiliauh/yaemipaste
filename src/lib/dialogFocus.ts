@@ -162,8 +162,15 @@ export function useDialogFocusTrap(options: UseDialogFocusTrapOptions) {
     const target = previousFocus
     previousFocus = null
     if (restore && target) {
+      const container = options.containerRef.value
       void nextTick(() => {
-        if (target.isConnected) target.focus()
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+        const focusMovedElsewhere =
+          activeEl instanceof HTMLElement
+          && activeEl !== document.body
+          && activeEl !== document.documentElement
+          && (!container || !container.contains(activeEl))
+        if (!focusMovedElsewhere && target.isConnected) target.focus()
       })
     }
   }

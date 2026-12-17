@@ -764,3 +764,132 @@ test('12. adminData loadAdminScope hits only tab endpoints, publicSettings retri
     globalThis.fetch = originalFetch
   }
 })
+
+test('13. probePrefixFirst rejects wrong keys, honors onPrefix abort, and reuses single Range for small/Chunk-0 payloads', async () => {
+  const originalFetch = globalThis.fetch
+
+  // Small V2 file (fits in single prefix)
+  const smallText = new TextEncoder().encode('one-shot prefix payload')
+  const smallEncrypted = await encryptFile(new File([smallText], 'small.txt', { type: 'text/plain' }), 'tester')
+  const smallBytes = new Uint8Array(await smallEncrypted.blob.arrayBuffer())
+
+  // Multi-chunk V2 text file (> 4 MiB)
+  const bigChunkText = new TextEncoder().encode('chunk-zero-head-'.repeat(300_000)) // ~4.8 MB
+  const bigEncrypted = await encryptFile(new File([bigChunkText], 'big.txt', { type: 'text/plain' }), 'tester')
+  const bigBytes = new Uint8Array(await bigEncrypted.blob.arrayBuffer())
+
+  const wrongKey = await resolveDecryptionKey({ rawKey: Buffer.alloc(32, 7).toString('base64url') })
+  const seenRanges: string[] = []
+  let activeBody = bigBytes
+  let declaredTotalSize: number | null = null
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const hdrs = new Headers(init?.headers)
+    const range = hdrs.get('range') ?? ''
+    seenRanges.push(range)
+    const match = range.match(/^bytes=0-(\d+)$/)
+    const total = declaredTotalSize ?? activeBody.byteLength
+    if (match) {
+      const end = Math.min(Number(match[1]), activeBody.byteLength - 1)
+      const slice = activeBody.subarray(0, end + 1)
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-range': `bytes 0-${end}/${total}`,
+        },
+      })
+    }
+    return new Response(activeBody, {
+      status: 200,
+      headers: { 'content-type': 'application/octet-stream' },
+    })
+  }) as typeof fetch
+
+  try {
+    // 1. Wrong key on large V2 fails after 1 bounded Range request
+    await assert.rejects(
+      fetchAndDecryptEncryptedFile(['https://example.test/big.txt.rpenc'], Promise.resolve(wrongKey), {
+        probePrefixFirst: true,
+      }),
+      /incorrect/i,
+    )
+    assert.deepEqual(seenRanges, ['bytes=0-4210714'])
+
+    // 2. Small file inside prefix decrypts in 1 Range request total
+    seenRanges.length = 0
+    activeBody = smallBytes
+    const smallRes = await fetchAndDecryptEncryptedFile(
+      ['https://example.test/small.txt.rpenc'],
+      resolveDecryptionKey({ rawKey: smallEncrypted.key }),
+      { probePrefixFirst: true },
+    )
+    assert.equal(await smallRes.blob.text(), 'one-shot prefix payload')
+    assert.deepEqual(seenRanges, ['bytes=0-4210714'])
+
+    // 3. onPrefix abort stops after 1 Range request (simulating huge >512 MiB confirmation)
+    seenRanges.length = 0
+    activeBody = bigBytes
+    declaredTotalSize = 600 * 1024 * 1024
+    let abortedSize = 0
+    await assert.rejects(
+      fetchAndDecryptEncryptedFile(
+        ['https://example.test/huge.bin.rpenc'],
+        resolveDecryptionKey({ rawKey: bigEncrypted.key }),
+        {
+          probePrefixFirst: true,
+          onPrefix: ({ totalSize }) => {
+            if ((totalSize ?? 0) > 512 * 1024 * 1024) {
+              abortedSize = totalSize!
+              return 'abort'
+            }
+          },
+        },
+      ),
+      (err: unknown) => (err as { name?: string })?.name === 'AbortError',
+    )
+    assert.equal(abortedSize, 600 * 1024 * 1024)
+    assert.deepEqual(seenRanges, ['bytes=0-4210714'])
+
+    // 4. Multi-chunk V2 text preview with maxPlaintextBytes inside Chunk 0 decrypts in 1 Range request
+    seenRanges.length = 0
+    declaredTotalSize = null
+    const previewRes = await fetchAndDecryptEncryptedFile(
+      ['https://example.test/big.txt.rpenc'],
+      resolveDecryptionKey({ rawKey: bigEncrypted.key }),
+      { probePrefixFirst: true, maxPlaintextBytes: 1024 },
+    )
+    assert.equal(previewRes.blob.size, 1024)
+    assert.deepEqual(seenRanges, ['bytes=0-4210714'])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('14. probePrefixFirst reports File payload is not encrypted before key failure on plain payloads', async () => {
+  const originalFetch = globalThis.fetch
+  const plainBytes = new TextEncoder().encode('plain preview content')
+  globalThis.fetch = (async () =>
+    new Response(plainBytes, {
+      status: 206,
+      headers: {
+        'content-type': 'text/plain',
+        'content-range': `bytes 0-${plainBytes.byteLength - 1}/${plainBytes.byteLength}`,
+      },
+    })) as typeof fetch
+
+  const rejectingKey = Promise.reject(new Error('Invalid decryption key'))
+  // Attach noop catch so Node does not flag an unhandled rejection while Promise.all awaits the prefix.
+  rejectingKey.catch(() => undefined)
+
+  try {
+    await assert.rejects(
+      fetchAndDecryptEncryptedFile(['https://example.test/plain-fragment.txt'], rejectingKey, {
+        probePrefixFirst: true,
+      }),
+      /File payload is not encrypted/,
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

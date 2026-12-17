@@ -502,7 +502,7 @@ async function loginWithPasskey() {
 }
 
 @media (max-width: 600px) {
-  .page { padding: var(--space-7) var(--space-3) var(--space-5); }
+  .page { padding: var(--space-6) var(--space-3); }
   .login-intro h1 { font-size: 29px; }
   .login-card { padding: var(--space-4); }
   .field input,

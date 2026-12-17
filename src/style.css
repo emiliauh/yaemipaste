@@ -736,6 +736,6 @@ button:active:not(:disabled),
   .file-table th.col-expiry { display: none; }
 
   .settings-panel {
-    border-radius: 16px 16px 0 0;
+    border-radius: 16px;
   }
 }

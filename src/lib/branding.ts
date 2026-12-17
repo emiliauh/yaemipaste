@@ -310,6 +310,10 @@ function persistBranding() {
   try { window.localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(vars)) } catch { /* storage unavailable */ }
 }
 
+export function readCachedBrandingTitle(): string | null {
+  return readCachedBrandingRecord().title ?? null
+}
+
 /** Persist the site title into the branding cache so it can be restored
  *  synchronously on the next visit, avoiding the default-title flash. */
 export function persistBrandingTitle(title: string) {

@@ -494,7 +494,12 @@ compose_for_uninstall() {
   # Compose interpolation while it removes the existing project resources.
   # Compose still validates required image-tag interpolation during `down`.
   # Use safe placeholders so cleanup works even when .env is incomplete.
+  local compose_network_name
+  compose_network_name="$(env_get_nonempty COMPOSE_NETWORK_NAME "")"
   printf 'JWT_SECRET=uninstall-placeholder\nAUTH_ADMIN_BEARER=uninstall-placeholder\nYAEMIPASTE_IMAGE_TAG=uninstall-placeholder\n' > "$uninstall_env"
+  if [[ -n "$compose_network_name" ]]; then
+    printf 'COMPOSE_NETWORK_NAME=%s\n' "$compose_network_name" >> "$uninstall_env"
+  fi
   if run "${COMPOSE_CMD[@]}" --env-file "$uninstall_env" --project-directory "$INSTALL_DIR" -f "${INSTALL_DIR}/${COMPOSE_FILE}" --project-name "$project_name" down "$@"; then
     :
   else
@@ -1102,6 +1107,41 @@ print_large_file_notes() {
   log "Cloudflare-proxied hosts cap request bodies by plan (100 MB on Free), so large uploads need a DNS-only API host. See docs/deployment/cloudflare.md."
 }
 
+ensure_data_volume_permissions() {
+  local deployment_mode split_role project_name
+  deployment_mode="$(env_get DEPLOYMENT_MODE "same")"
+  split_role="$(env_get SPLIT_ROLE "")"
+  [[ "$deployment_mode" == "split" && "$split_role" == "ui" ]] && return 0
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[DRY-RUN] would verify existing API data volume ownership (UID/GID 1000:1000)"
+    return 0
+  fi
+
+  command_exists docker || return 0
+  project_name="$(compose_project_name)"
+
+  local -a chown_targets=()
+  local volume_name mountpoint mismatch
+  for volume_name in "${project_name}_yaemipaste-auth" "${project_name}_yaemipaste-upload"; do
+    mountpoint="$(docker volume inspect --format '{{.Mountpoint}}' "$volume_name" 2>/dev/null || true)"
+    [[ -n "$mountpoint" && -d "$mountpoint" ]] || continue
+    mismatch="$(find "$mountpoint" -maxdepth 2 \( ! -user 1000 -o ! -group 1000 \) -print -quit 2>/dev/null || true)"
+    if [[ -n "$mismatch" ]]; then
+      chown_targets+=("$mountpoint")
+    fi
+  done
+
+  [[ "${#chown_targets[@]}" -gt 0 ]] || return 0
+
+  if [[ -n "$(docker ps -q --filter "label=com.docker.compose.project=${project_name}" --filter "label=com.docker.compose.service=paste-api" 2>/dev/null || true)" ]]; then
+    step "Stopping paste-api briefly to update data volume permissions"
+    compose stop paste-api >/dev/null 2>&1 || true
+  fi
+  step "Aligning existing data volumes with non-root API user (1000:1000)"
+  run chown -R 1000:1000 "${chown_targets[@]}"
+}
+
 stack_install_or_update() {
   section "Yaemipaste Install"
   ensure_runtime_prereqs
@@ -1117,11 +1157,14 @@ stack_install_or_update() {
   if [[ "$image_mode" == "build" ]]; then
     warn "Local image builds are enabled; dependency installation and compilation may take several minutes."
     ensure_internet_access "build Docker images and download build dependencies"
+    compose build
+    ensure_data_volume_permissions
     STACK_STARTED_THIS_RUN=1
-    compose up -d --build
+    compose up -d --no-build
   else
     ensure_internet_access "pull Docker images"
     compose pull
+    ensure_data_volume_permissions
     STACK_STARTED_THIS_RUN=1
     compose up -d
   fi
@@ -1152,6 +1195,7 @@ stack_start() {
   section "Service Control"
   ensure_runtime_prereqs
   ensure_repo_present
+  ensure_data_volume_permissions
   step "Starting Yaemipaste services"
   compose up -d
   success "Services started."

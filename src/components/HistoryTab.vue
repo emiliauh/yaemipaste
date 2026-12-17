@@ -4,6 +4,7 @@ import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
 import { zip } from 'fflate'
 import {
+  browserFileUrl,
   deleteFile,
   downloadFileUrl,
   fileUrl,
@@ -107,9 +108,12 @@ function authHeaders(): Record<string, string> {
 }
 
 function fileCandidateUrls(fileName: string): string[] {
-  const apiUrl = fileUrl(fileName)
-  const fallbackUrl = publicPathRawFileUrl(fileName)
-  return apiUrl === fallbackUrl ? [apiUrl] : [apiUrl, fallbackUrl]
+  return Array.from(new Set([
+    fileUrl(fileName),
+    downloadFileUrl(fileName),
+    browserFileUrl(fileName),
+    publicPathRawFileUrl(fileName),
+  ].filter(Boolean)))
 }
 
 const accountRequired = computed(() => !getAuthToken())
@@ -1180,6 +1184,7 @@ async function submitPasswordChange() {
   try {
     const keyPromise = resolveDecryptionKey({ password: currentPassword.value, salt })
     const decrypted = await fetchAndDecryptEncryptedFile(fileCandidateUrls(file.file_name), keyPromise, {
+      probePrefixFirst: true,
       headers: authHeaders(),
       onProgress: (percent) => {
         setPasswordChangeProgress('Downloading encrypted file…', percent * 0.42)
@@ -1257,6 +1262,7 @@ async function submitPasswordPreview() {
   try {
     const keyPromise = resolveDecryptionKey({ password: passwordPreviewValue.value, salt })
     const decrypted = await fetchAndDecryptEncryptedFile(fileCandidateUrls(file.file_name), keyPromise, {
+      probePrefixFirst: true,
       headers: authHeaders(),
       ...(wantTextPrefix ? { maxPlaintextBytes: TEXT_PREVIEW_BYTES } : {}),
     })
@@ -1297,6 +1303,7 @@ async function submitKeyPreview() {
   try {
     const keyPromise = resolveDecryptionKey({ rawKey: key })
     const decrypted = await fetchAndDecryptEncryptedFile(fileCandidateUrls(file.file_name), keyPromise, {
+      probePrefixFirst: true,
       headers: authHeaders(),
       ...(wantTextPrefix ? { maxPlaintextBytes: TEXT_PREVIEW_BYTES } : {}),
     })
@@ -2603,7 +2610,7 @@ onBeforeUnmount(() => {
                       <button
                         type="button"
                         class="btn-ghost btn-sm row-more-btn action-btn"
-                        :aria-label="`More actions for ${displayName(f)}`"
+                        :aria-label="`More options for ${displayName(f)}`"
                         aria-haspopup="menu"
                         :aria-controls="rowMoreMenuId(f.file_name)"
                         :aria-expanded="rowMoreOpen === f.file_name ? 'true' : 'false'"
@@ -3773,6 +3780,14 @@ onBeforeUnmount(() => {
     display: none;
   }
 
+  .enc-badge-label {
+    display: none;
+  }
+
+  .enc-badge {
+    padding: 2px 4px;
+  }
+
   .page-size-wrap {
     margin-left: 0;
   }
@@ -4010,12 +4025,17 @@ onBeforeUnmount(() => {
 
 @media (min-width: 601px) and (max-width: 820px) {
   .file-table { width: 100%; }
+  .file-table th,
+  .file-table td { padding: 8px 8px; }
+  .file-table th.select-col,
+  .file-table td.select-col { width: 34px; padding-left: 4px; padding-right: 4px; }
   .file-table th.col-size,
-  .file-table td.size { width: 84px; }
+  .file-table td.size { width: 72px; }
   .file-table th.col-expiry,
-  .file-table td.expiry { width: 110px; }
+  .file-table td.expiry { width: 98px; }
   .file-table th.col-actions,
-  .file-table td.actions { width: 110px; }
+  .file-table td.actions { width: 100px; }
+  .file-icon { width: 20px; height: 20px; flex: 0 0 20px; }
   .filename { width: 100%; min-width: 0; }
   .action-btn {
     min-width: 30px;

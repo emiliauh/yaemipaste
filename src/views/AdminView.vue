@@ -305,14 +305,14 @@ function webhookEventLabel(event: string): string {
 }
 
 const webhookEventsList = computed(() => webhookForm.value.events.split(',').map((v) => v.trim()).filter(Boolean))
-const enabledWebhookCount = computed(() => webhooks.value.filter((hook) => hook.enabled).length)
+const enabledWebhookCount = computed(() => (Array.isArray(webhooks.value) ? webhooks.value : []).filter((hook) => hook.enabled).length)
 const failedWebhookDeliveryCount = computed(() => {
   const raw = dashboard.value?.failed_webhook_deliveries as unknown
   if (Array.isArray(raw)) return raw.length
   return typeof raw === 'number' ? raw : 0
 })
 const hasFailedWebhookDeliveries = computed(() => (
-  deliveries.value.some((delivery) => delivery.status === 'failed')
+  (Array.isArray(deliveries.value) ? deliveries.value : []).some((delivery) => delivery.status === 'failed')
   || failedWebhookDeliveryCount.value > 0
 ))
 
@@ -894,11 +894,11 @@ function applySnapshot(snapshot: Partial<AdminDataSnapshot>, options: { resetSet
     dashboard.value = snapshot.dashboard
     loadedScopes.value.add('overview')
   }
-  if (snapshot.users !== undefined) {
+  if (Array.isArray(snapshot.users)) {
     users.value = snapshot.users
     loadedScopes.value.add('users')
   }
-  if (snapshot.uploads !== undefined) {
+  if (Array.isArray(snapshot.uploads)) {
     uploads.value = snapshot.uploads
     selectedUploads.value = new Set([...selectedUploads.value].filter((path) => snapshot.uploads!.some((upload) => upload.path === path)))
     loadedScopes.value.add('uploads')
@@ -913,15 +913,15 @@ function applySnapshot(snapshot: Partial<AdminDataSnapshot>, options: { resetSet
       fileSizeLimitUnit.value = unitForBytes(synced.file_size_limit_bytes)
     }
   }
-  if (snapshot.webhooks !== undefined) {
+  if (Array.isArray(snapshot.webhooks)) {
     webhooks.value = snapshot.webhooks
     loadedScopes.value.add('webhooks')
   }
-  if (snapshot.deliveries !== undefined) {
+  if (Array.isArray(snapshot.deliveries)) {
     deliveries.value = snapshot.deliveries
     loadedScopes.value.add('webhooks')
   }
-  if (snapshot.audit !== undefined) {
+  if (Array.isArray(snapshot.audit)) {
     audit.value = snapshot.audit
     loadedScopes.value.add('audit')
   }
@@ -3684,9 +3684,11 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
 }
+.upload-toolbar .upload-toolbar-main label.upload-search input[aria-label],
+.audit-heading .audit-filters label.upload-search input[aria-label],
 .upload-search input {
   width: 100%;
-  min-height: 38px;
+  min-height: 44px;
   padding-right: 34px;
 }
 .upload-search-placeholder {
@@ -4016,19 +4018,18 @@ onBeforeUnmount(() => {
   vertical-align: middle;
 }
 .upload-name-cell {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
   min-width: 180px;
+  white-space: nowrap;
 }
 .upload-file-icon,
 .upload-name-link {
   display: inline-flex;
   align-items: center;
+  vertical-align: middle;
   min-width: 0;
 }
 .upload-file-icon {
-  flex: none;
+  margin-right: var(--space-2);
   color: var(--text3);
 }
 .upload-name-link {
@@ -4051,9 +4052,13 @@ onBeforeUnmount(() => {
   color: var(--text3);
 }
 .upload-owner-cell {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
+  white-space: nowrap;
+}
+.upload-owner-cell > * {
+  vertical-align: middle;
+}
+.upload-owner-cell > span + * {
+  margin-left: var(--space-2);
 }
 .upload-hover-preview {
   position: fixed;
@@ -4107,7 +4112,7 @@ onBeforeUnmount(() => {
   text-decoration: none;
 }
 .upload-row-actions > .upload-action:first-child {
-  min-width: 112px;
+  min-width: 120px;
   padding-inline: var(--space-3);
 }
 .upload-row-menu {

@@ -288,12 +288,10 @@ onBeforeUnmount(() => {
               <StatusBadge variant="neutral" label="Public" />
             </div>
             <div class="preview-meta-strip">
-              <span>{{ effectiveMimeType }}</span>
-              <span aria-hidden="true">·</span>
-              <span>{{ formatBytes(meta.file_size) }}</span>
+              <span>{{ effectiveMimeType }} · {{ formatBytes(meta.file_size) }}</span>
               <span aria-hidden="true">·</span>
               <span class="preview-owner">
-                Uploaded by {{ displayUploader }}
+                Uploaded by <span class="preview-uploader-name">{{ displayUploader }}</span>
                 <ShareXBadge v-if="isShareXUpload" />
               </span>
               <span aria-hidden="true">·</span>
