@@ -83,4 +83,16 @@ describe('UI craft guardrails', () => {
     assert.equal(previewSrc.includes('preload="metadata"'), true)
     assert.equal(previewSrc.includes('fallback-download'), false)
   })
+
+  test('Declares explicit color-scheme metadata, dark/light media queries, and appearance resets', () => {
+    const htmlSrc = readFileSync(join(REPO_ROOT, 'index.html'), 'utf8')
+    assert.match(htmlSrc, /<meta\s+name="color-scheme"\s+content="dark light"/i)
+
+    const cssSrc = readFileSync(join(REPO_ROOT, 'src', 'style.css'), 'utf8')
+    assert.equal(cssSrc.includes('color-scheme: dark;'), true)
+    assert.equal(cssSrc.includes('color-scheme: light;'), true)
+    assert.equal(cssSrc.includes(':root[data-theme="dark"]'), true)
+    assert.equal(cssSrc.includes('@media (prefers-color-scheme: dark)'), true)
+    assert.equal(cssSrc.includes('appearance: none;'), true)
+  })
 })

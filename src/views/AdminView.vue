@@ -3176,7 +3176,9 @@ onBeforeUnmount(() => {
   width: 100%;
   min-height: 40px;
   margin-top: var(--space-2);
-  background: color-mix(in srgb, var(--bg2) 78%, var(--surface));
+  background-color: var(--bg2);
+  color: var(--text);
+  -webkit-text-fill-color: var(--text);
 }
 .turnstile-keys-fields {
   padding-top: var(--space-3);
@@ -3455,14 +3457,17 @@ onBeforeUnmount(() => {
 }
 .branding-accent-btn,
 .branding-logo-btn {
+  appearance: none;
+  -webkit-appearance: none;
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   padding: 6px var(--space-3);
   border: 1px solid var(--border2);
   border-radius: var(--radius-md);
-  background: var(--bg2);
+  background-color: var(--bg2);
   color: var(--text);
+  -webkit-text-fill-color: var(--text);
 }
 .branding-accent-btn:hover,
 .branding-logo-btn:hover {

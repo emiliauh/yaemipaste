@@ -568,6 +568,9 @@ test.describe('polish & audit verification', () => {
         ]),
       })
     })
+    await page.route('**/auth/admin/registration-tokens**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
     await page.route('**/auth/admin/settings**', async (route) => {
       await route.fulfill({
         status: 200,
@@ -626,5 +629,275 @@ test.describe('polish & audit verification', () => {
     await page.locator('.admin-tabs').getByRole('button', { name: 'Settings', exact: true }).click()
     await expect(page.getByText('Configured', { exact: true })).toBeVisible()
     expect(await page.evaluate(() => document.body.innerText.includes('\u2014'))).toBe(false)
+  })
+
+  test('7. Dark mode contrast guard: Auto (prefers-color-scheme: dark) and explicit Dark across all views (mobile + desktop)', async ({ page }) => {
+    test.setTimeout(90_000)
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await setupBaseApiMocks(page, { isAdmin: true })
+
+    await page.route('**/api/list**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { file_name: 'dark-audit.txt', file_size: 256, creation_date_utc: '2026-04-18T00:00:00Z', expires_at_utc: null },
+        ]),
+      })
+    })
+    await page.route('**/api/pins', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: [] }) })
+    })
+    await page.route('**/auth/passkeys', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+    await page.route('**/auth/admin/dashboard**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total_disk_usage_bytes: 1024,
+          upload_count: 1,
+          user_count: 1,
+          suspended_user_count: 0,
+          admin_count: 1,
+          users: [],
+          recent_uploads: [],
+          recent_audit: [],
+          failed_webhook_deliveries: [],
+          config_status: { registration_enabled: true },
+          warnings: [],
+        }),
+      })
+    })
+    await page.route('**/auth/admin/users**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { username: 'audit-admin', created_at: 1_775_000_000, is_admin: true, suspended_at: null, upload_count: 1, disk_usage_bytes: 256, upload_token_preview: 'tok…1' },
+        ]),
+      })
+    })
+    await page.route('**/auth/admin/registration-tokens**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+    await page.route('**/auth/admin/uploads**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+    await page.route('**/auth/admin/settings**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          app_name: 'yaemipaste',
+          public_title: 'yaemipaste',
+          base_api_url: 'https://papi.example.com',
+          registration_enabled: 'true',
+          passkeys_enabled: 'true',
+          turnstile_enabled: 'false',
+          turnstile_site_key: '',
+          turnstile_secret_configured: 'false',
+          upload_access_mode: 'public',
+          file_size_limit_bytes: '0',
+          file_size_limit_unlimited: 'true',
+        }),
+      })
+    })
+    await page.route(/\/auth\/admin\/webhooks\/deliveries(?:\?.*)?$/, async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+    await page.route(/\/auth\/admin\/webhooks(?:\?.*)?$/, async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+    await page.route('**/auth/admin/audit**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+
+    async function assertViewContrast(label: string) {
+      const result = await page.evaluate(() => {
+        function parseCssColor(raw: string): { r: number; g: number; b: number; a: number } | null {
+          const m = raw?.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\s*\)/)
+          if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) }
+          const ms = raw?.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)/)
+          if (ms) return { r: Number(ms[1]) * 255, g: Number(ms[2]) * 255, b: Number(ms[3]) * 255, a: ms[4] === undefined ? 1 : Number(ms[4]) }
+          return null
+        }
+        function blend(top: { r: number; g: number; b: number; a: number }, base: { r: number; g: number; b: number; a: number }) {
+          const a = top.a + base.a * (1 - top.a)
+          if (a === 0) return base
+          return {
+            r: (top.r * top.a + base.r * base.a * (1 - top.a)) / a,
+            g: (top.g * top.a + base.g * base.a * (1 - top.a)) / a,
+            b: (top.b * top.a + base.b * base.a * (1 - top.a)) / a,
+            a,
+          }
+        }
+        function effectiveBg(el: Element) {
+          const chain: Array<{ r: number; g: number; b: number; a: number }> = []
+          let cur: Element | null = el
+          while (cur) {
+            const c = parseCssColor(getComputedStyle(cur).backgroundColor)
+            if (c && c.a > 0) chain.push(c)
+            cur = cur.parentElement
+          }
+          let out = { r: 14, g: 12, b: 11, a: 1 }
+          for (let i = chain.length - 1; i >= 0; i -= 1) out = blend(chain[i], out)
+          return out
+        }
+        function lum(c: { r: number; g: number; b: number }) {
+          const lin = (v: number) => {
+            const s = v / 255
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+          }
+          return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        }
+        function ratio(c1: { r: number; g: number; b: number }, c2: { r: number; g: number; b: number }) {
+          const l1 = lum(c1)
+          const l2 = lum(c2)
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+        }
+
+        const root = document.documentElement
+        const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content ?? ''
+        const colorScheme = getComputedStyle(root).colorScheme
+        const issues: Array<Record<string, unknown>> = []
+
+        const controls = document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea, button:not(:disabled)')
+        for (const el of controls) {
+          const rect = el.getBoundingClientRect()
+          if (rect.width < 4 || rect.height < 4) continue
+          const cs = getComputedStyle(el)
+          if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) === 0) continue
+          if (el.tagName === 'BUTTON' && !(el.textContent ?? '').trim()) continue
+          const fg = parseCssColor(cs.webkitTextFillColor || cs.color) ?? parseCssColor(cs.color)
+          const bg = effectiveBg(el)
+          if (!fg) continue
+          const cr = ratio(fg, bg)
+          if (cr < 4.5) {
+            issues.push({
+              tag: el.tagName,
+              cls: el.className,
+              text: ((el as HTMLInputElement).value || el.textContent || '').trim().slice(0, 32),
+              fg: cs.color,
+              fill: cs.webkitTextFillColor,
+              bg: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})`,
+              ratio: Number(cr.toFixed(2)),
+            })
+          }
+        }
+
+        const mobileTabbar = document.querySelector('.mobile-tabbar')
+        const activeNavBtn = document.querySelector('.mobile-tabbar-grid button.active')
+        const activeNavLabel = document.querySelector('.mobile-tabbar-grid button.active .mobile-tab-label')
+        let mobileNavCheck: Record<string, number> | null = null
+        if (mobileTabbar && activeNavBtn && activeNavLabel && getComputedStyle(mobileTabbar).display !== 'none') {
+          const navBg = effectiveBg(mobileTabbar)
+          const lblCs = getComputedStyle(activeNavLabel)
+          const lblFg = parseCssColor(lblCs.webkitTextFillColor || lblCs.color) ?? parseCssColor(lblCs.color)
+          if (lblFg) {
+            mobileNavCheck = {
+              bgLum: Number(lum(navBg).toFixed(4)),
+              fgLum: Number(lum(lblFg).toFixed(4)),
+              ratio: Number(ratio(lblFg, navBg).toFixed(2)),
+            }
+          }
+        }
+
+        return {
+          theme: root.dataset.theme ?? '',
+          meta,
+          colorScheme,
+          issues,
+          mobileNavCheck,
+        }
+      })
+
+      expect(result.theme, `${label}: html data-theme`).toBe('dark')
+      expect(result.meta, `${label}: meta color-scheme`).toBe('dark')
+      expect(result.colorScheme, `${label}: computed colorScheme`).toContain('dark')
+      expect(result.issues, `${label}: low-contrast controls`).toEqual([])
+      if (result.mobileNavCheck) {
+        expect(result.mobileNavCheck.bgLum, `${label}: dark mobile tabbar`).toBeLessThan(0.12)
+        expect(result.mobileNavCheck.fgLum, `${label}: light active mobile nav label`).toBeGreaterThan(0.55)
+        expect(result.mobileNavCheck.ratio, `${label}: mobile nav label contrast`).toBeGreaterThanOrEqual(7.0)
+      }
+    }
+
+    // Guest views in Auto + prefers-color-scheme: dark
+    await page.setViewportSize({ width: 390, height: 844 })
+    for (const guestPath of ['/login', '/register']) {
+      await page.goto(guestPath, { waitUntil: 'networkidle' })
+      await assertViewContrast(`auto-mobile ${guestPath}`)
+    }
+
+    // Sign in with Auto mode (no rp_theme_mode stored), then check mobile & desktop across workspace views
+    await signInUser(page, { isAdmin: true })
+    const workspaceRoutes = ['/files', '/history', '/account-settings', '/admin/overview', '/admin/users', '/admin/uploads', '/admin/settings', '/admin/webhooks', '/admin/audit']
+
+    for (const vp of [{ name: 'mobile', width: 390, height: 844 }, { name: 'desktop', width: 1440, height: 900 }]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height })
+      for (const themeChoice of ['system', 'dark'] as const) {
+        await page.goto('/admin/settings', { waitUntil: 'networkidle' })
+        await page.evaluate((mode) => {
+          if (mode === 'system') localStorage.removeItem('rp_theme_mode')
+          else localStorage.setItem('rp_theme_mode', mode)
+        }, themeChoice)
+
+        for (const routePath of workspaceRoutes) {
+          await page.goto(routePath, { waitUntil: 'networkidle' })
+          await assertViewContrast(`${themeChoice}-${vp.name} ${routePath}`)
+          if (routePath === '/admin/settings') {
+            const brandingCheck = await page.evaluate(() => {
+              function parseCssColor(raw: string) {
+                const m = raw?.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\s*\)/)
+                if (m) return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]) }
+                const ms = raw?.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*[\d.]+)?\)/)
+                if (ms) return { r: Number(ms[1]) * 255, g: Number(ms[2]) * 255, b: Number(ms[3]) * 255 }
+                return null
+              }
+              function lum(c: { r: number; g: number; b: number }) {
+                const lin = (v: number) => {
+                  const s = v / 255
+                  return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+                }
+                return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+              }
+              function ratio(c1: { r: number; g: number; b: number }, c2: { r: number; g: number; b: number }) {
+                const l1 = lum(c1)
+                const l2 = lum(c2)
+                return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+              }
+              const targets = [...document.querySelectorAll('.settings-group-branding input:not([type="checkbox"]):not([type="range"]), .branding-accent-btn, .branding-logo-btn')]
+              return targets.map((el) => {
+                const cs = getComputedStyle(el)
+                const bg = parseCssColor(cs.backgroundColor)!
+                const fg = parseCssColor(cs.webkitTextFillColor || cs.color) ?? parseCssColor(cs.color)!
+                return { bgLum: lum(bg), fgLum: lum(fg), ratio: ratio(fg, bg) }
+              })
+            })
+            expect(brandingCheck.length).toBeGreaterThanOrEqual(5)
+            for (const item of brandingCheck) {
+              expect(item.bgLum).toBeLessThan(0.12)
+              expect(item.fgLum).toBeGreaterThan(0.55)
+              expect(item.ratio).toBeGreaterThanOrEqual(7.0)
+            }
+          }
+        }
+      }
+    }
+
+    // Live toggle Light -> Auto with prefers-color-scheme: dark active
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto('/admin/settings', { waitUntil: 'networkidle' })
+    await openPreferences(page)
+    await page.getByTestId('settings-theme-light').click()
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+    await page.getByTestId('settings-theme-system').click()
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('settings-layer')).toBeHidden()
+    await page.waitForTimeout(450)
+    await assertViewContrast('live-toggle-light-to-auto mobile /admin/settings')
   })
 })

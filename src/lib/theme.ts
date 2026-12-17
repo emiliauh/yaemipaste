@@ -13,13 +13,31 @@ let mediaQuery: MediaQueryList | null = null
 let initialized = false
 
 function resolveTheme(mode: ThemeMode): AppliedTheme {
-  if (mode === 'system') return mediaQuery?.matches ? 'dark' : 'light'
+  if (mode === 'system') {
+    if (mediaQuery) return mediaQuery.matches ? 'dark' : 'light'
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia(DARK_QUERY).matches ? 'dark' : 'light'
+    }
+    return 'dark'
+  }
   return mode
+}
+
+function syncColorSchemeMeta(theme: AppliedTheme) {
+  if (typeof document === 'undefined') return
+  let meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
+  if (!meta && document.head) {
+    meta = document.createElement('meta')
+    meta.name = 'color-scheme'
+    document.head.appendChild(meta)
+  }
+  if (meta) meta.content = theme === 'dark' ? 'dark' : 'light'
 }
 
 function applyTheme(theme: AppliedTheme) {
   document.documentElement.dataset.theme = theme
   document.documentElement.style.colorScheme = theme
+  syncColorSchemeMeta(theme)
   appliedTheme.value = theme
 }
 

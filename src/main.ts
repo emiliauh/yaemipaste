@@ -1,4 +1,5 @@
 import './lib/promiseWithResolvers'
+import './style.css'
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import App from './App.vue'
@@ -9,7 +10,6 @@ import { applyCachedBranding } from './lib/branding'
 import { loadAvatarFromServer } from './lib/avatar'
 import { hasCachedPublicSettings, usePublicSettings } from './lib/publicSettings'
 import { useNotificationStore } from './stores/notifications'
-import './style.css'
 
 export { isOnline }
 

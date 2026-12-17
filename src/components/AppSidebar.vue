@@ -891,8 +891,7 @@ function toggleCompactTheme() {
     display: block;
     height: calc(58px + env(safe-area-inset-bottom, 0px));
     padding: 4px 8px env(safe-area-inset-bottom, 0px);
-    background: color-mix(in srgb, var(--surface) 94%, transparent);
-    backdrop-filter: blur(14px);
+    background-color: var(--surface);
     border-top: 1px solid var(--border);
   }
 
@@ -906,6 +905,8 @@ function toggleCompactTheme() {
   }
 
   .mobile-tabbar-grid button {
+    appearance: none;
+    -webkit-appearance: none;
     position: relative;
     min-width: 0;
     min-height: 48px;
@@ -916,11 +917,12 @@ function toggleCompactTheme() {
     gap: 3px;
     padding: 4px 4px;
     color: var(--text2);
+    -webkit-text-fill-color: currentColor;
     font-size: 11px;
     font-weight: 500;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
-    background: transparent;
+    background-color: transparent;
     touch-action: manipulation;
   }
 
@@ -931,7 +933,13 @@ function toggleCompactTheme() {
 
   .mobile-tabbar-grid button.active {
     color: var(--text);
+    -webkit-text-fill-color: var(--text);
     font-weight: 600;
+  }
+
+  .mobile-tabbar-grid button.active .mobile-tab-label {
+    color: var(--text);
+    -webkit-text-fill-color: var(--text);
   }
 
   .mobile-tabbar-grid button.active::before {
@@ -988,6 +996,7 @@ function toggleCompactTheme() {
 
   .mobile-tab-label {
     display: block;
+    color: inherit;
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
