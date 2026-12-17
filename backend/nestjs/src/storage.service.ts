@@ -13,7 +13,8 @@ export type LocatedFile = { path: string; root: string; name: string; kind: 'fil
 
 export type StoredFile = { fileName: string; storedName: string; root: string; path: string; size: number }
 
-const hiddenDirs = new Set(['.rpmeta', tempDirName, 'url', 'oneshot', 'oneshot_url'])
+export const previewCacheDirName = '.rpcache'
+const hiddenDirs = new Set(['.rpmeta', previewCacheDirName, tempDirName, 'url', 'oneshot', 'oneshot_url'])
 /** Link targets are read into memory when served, so they stay small. */
 export const maxLinkBytes = 64 * 1024
 
@@ -77,6 +78,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   constructor(private readonly config: ConfigService, private readonly auth: AuthService) {
     this.root = resolve(config.value.uploadPath)
     this.ensureDir(this.root)
+    this.ensureDir(this.previewCacheRoot)
     for (const directory of ['', 'url', 'oneshot', 'oneshot_url']) this.ensureDir(join(this.root, directory))
     // Anything still here was abandoned by a previous process.
     rmSync(this.tempRoot, { recursive: true, force: true })
@@ -91,6 +93,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
 
   get uploadRoot() { return this.root }
   get tempRoot() { return join(this.root, tempDirName) }
+  get previewCacheRoot() { return join(this.root, previewCacheDirName) }
 
   onModuleInit() {
     if (this.config.value.cleanupEnabled) {
@@ -112,13 +115,36 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     const clean = value.replaceAll('\\', '/')
     const candidate = resolve(this.root, clean)
     const path = relative(this.root, candidate)
-    if (path.startsWith('..') || path.split('/')[0] === tempDirName) throw apiError(400, 'invalid upload path')
+    const first = path.split('/')[0]
+    if (path.startsWith('..') || first === tempDirName || first === previewCacheDirName) throw apiError(400, 'invalid upload path')
     if (!allowDotfiles && path.split('/').some(segment => segment.startsWith('.'))) throw apiError(404, 'File not found')
     if (existsSync(candidate)) {
       const target = realpathSync(candidate)
       if (relative(realpathSync(this.root), target).startsWith('..')) throw apiError(400, 'invalid upload path')
     }
     return candidate
+  }
+
+  /** Canonical relative path within `uploadRoot` used for cache keys and preview HMACs. */
+  canonicalPathFor(filePath: string): string {
+    return relative(this.root, resolve(filePath)).replaceAll('\\', '/')
+  }
+
+  /** Removes all cached preview thumbnails/storyboards associated with `filePath`. */
+  purgePreviewCacheForPath(filePath: string): void {
+    const canonical = this.canonicalPathFor(filePath)
+    if (!canonical || canonical.startsWith('..')) return
+    const pathHash = createHash('sha256').update(canonical).digest('hex').slice(0, 16)
+    const prefix = `${pathHash}-`
+    try {
+      for (const entry of readdirSync(this.previewCacheRoot)) {
+        if (entry.startsWith(prefix)) {
+          try { unlinkSync(join(this.previewCacheRoot, entry)) } catch { /* ignore */ }
+        }
+      }
+    } catch {
+      // Cache directory is best-effort.
+    }
   }
 
   rootForToken(token?: string): string {
@@ -289,6 +315,25 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     throw apiError(404, 'file is not found or expired :(')
   }
 
+  /** Returns all active stored non-oneshot file candidates matching `requested` across user roots. */
+  locateFileCandidates(requested: string): LocatedFile[] {
+    const clean = requested.replace(/^\/+/, '')
+    if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) return []
+    const roots = [this.root]
+    for (const entry of readdirSync(this.root, { withFileTypes: true })) {
+      if (entry.isDirectory() && !hiddenDirs.has(entry.name)) roots.push(join(this.root, entry.name))
+    }
+    const found: LocatedFile[] = []
+    for (const root of roots) {
+      if (!existsSync(root)) continue
+      const matches = this.candidateNames(root, clean)
+      if (matches.length === 1) {
+        found.push({ path: join(root, matches[0]), root, name: matches[0], kind: 'file' })
+      }
+    }
+    return found
+  }
+
   resolveToken(token: string): { fileName: string; rawPath: string; uploader?: string; located: LocatedFile } {
     const clean = token.replace(/^\/+/, '')
     if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) throw apiError(404, 'file is not found or expired :(')
@@ -325,6 +370,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
 
   remove(located: LocatedFile) {
     try { unlinkSync(located.path) } catch { throw apiError(404, 'file is not found or expired :(') }
+    this.purgePreviewCacheForPath(located.path)
     const sidecar = this.metadataPath(located.root, located.name)
     try { unlinkSync(sidecar) } catch { /* metadata is optional */ }
   }
@@ -339,6 +385,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     } catch {
       return 0
     }
+    this.purgePreviewCacheForPath(filePath)
     const relativePath = relative(this.root, filePath).replaceAll('\\', '/')
     const first = relativePath.split('/')[0]
     const isRootStore = first === relativePath || ['url', 'oneshot', 'oneshot_url'].includes(first)
@@ -404,8 +451,8 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     if (!existsSync(path)) return 0
     return readdirSync(path, { withFileTypes: true }).reduce((total, entry) => {
       const child = join(path, entry.name)
-      // In-flight temp files are not stored yet; store() adds the incoming size itself.
-      if (entry.isDirectory()) return entry.name === tempDirName ? total : total + this.directorySize(child)
+      // In-flight temp and preview cache files are not user uploads.
+      if (entry.isDirectory()) return entry.name === tempDirName || entry.name === previewCacheDirName ? total : total + this.directorySize(child)
       try { return total + statSync(child).size } catch { return total }
     }, 0)
   }
@@ -415,6 +462,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
       const expiry = expiryFromName(item.name)
       if (!expiry || expiry > Date.now()) continue
       try { unlinkSync(item.path) } catch { continue }
+      this.purgePreviewCacheForPath(item.path)
       try { unlinkSync(this.metadataPath(item.root, item.name)) } catch { /* metadata is optional */ }
     }
   }

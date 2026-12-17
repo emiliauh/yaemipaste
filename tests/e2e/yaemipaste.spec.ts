@@ -6603,10 +6603,35 @@ test.describe('large file handling', () => {
     expect(shown).toContain('…')
   })
 
-  test('history streams huge media from its URL and never hovers it', async ({ page }) => {
+  test('history streams huge media from its URL and hovers storyboard without raw fetch', async ({ page }) => {
     await signInWithToken(page)
     const seen: string[] = []
     await mockHistoryRow(page, [{ file_name: 'huge.mp4', file_size: 7 * GIB }])
+    await page.route('**/api/preview/storyboard/huge.mp4', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          supported: true,
+          duration: 120,
+          frame_count: 4,
+          frame_width: 320,
+          frame_height: 180,
+          timestamps: [6, 42, 78, 114],
+          sprite_path: '/preview/storyboard/huge.mp4/sprite?pt=1999999999.deadbeef',
+        }),
+      })
+    })
+    await page.route('**/api/preview/storyboard/huge.mp4/sprite**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'image/png',
+        body: Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+          'base64',
+        ),
+      })
+    })
     await page.route('**/api/file/**/raw', async (route) => {
       seen.push(route.request().resourceType())
       await route.fulfill({ status: 206, contentType: 'video/mp4', headers: { 'content-range': `bytes 0-0/${7 * GIB}` }, body: Buffer.alloc(1) })
@@ -6616,8 +6641,7 @@ test.describe('large file handling', () => {
     const row = page.locator('tr.file-row', { hasText: 'huge.mp4' })
     await expect(row).toContainText('7.0 GiB')
     await row.hover()
-    await page.waitForTimeout(300)
-    await expect(page.locator('.hover-preview')).toHaveCount(0)
+    await expect(page.locator('.hover-preview[data-hover-mode="storyboard"]')).toBeVisible()
     expect(seen).toEqual([])
 
     await row.locator('.filename').first().click()

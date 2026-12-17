@@ -10,7 +10,8 @@ import { ConfigService } from './config.service.js'
 import { apiError } from './errors.js'
 import { requestPinnedHttp, assertSafeRedirect, validateRedirectTarget } from './safe-http.js'
 import { safeRawFileHeaders, sendJsonWithEtag, streamFile } from './serve-file.js'
-import { StorageService, maxLinkBytes, type StoredFile, type UploadMetadata } from './storage.service.js'
+import { MediaPreviewService, type PreviewTokenKind } from './media-preview.service.js'
+import { StorageService, maxLinkBytes, type LocatedFile, type StoredFile, type UploadMetadata } from './storage.service.js'
 import { diskFull, maxUploadFiles, removeTempFile, saveRemoteBody, sha256File, tempFilePath, uploadOverheadBytes, uploadSizeLimit } from './temp-files.js'
 
 function flag(value: unknown) { return ['1', 'true', 'yes'].includes(String(value ?? '').trim().toLowerCase()) }
@@ -113,7 +114,12 @@ class UploadAccessGuard implements CanActivate {
 
 @Controller()
 export class ApiController {
-  constructor(private readonly config: ConfigService, private readonly auth: AuthService, private readonly storage: StorageService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly auth: AuthService,
+    private readonly storage: StorageService,
+    private readonly mediaPreview: MediaPreviewService,
+  ) {}
 
   @Get('/')
   index(@Res() response: Response) {
@@ -251,6 +257,81 @@ export class ApiController {
       'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
       Vary: 'Accept, User-Agent',
     }).send(body)
+  }
+
+  @Get('preview/thumb/:file')
+  async previewThumb(@Req() request: Request, @Res() response: Response, @Query('pt') pt?: string) {
+    const requested = String(request.params.file ?? '')
+    const located = this.locateForPreview(request, requested, 'thumb', pt)
+    const meta = this.storage.metadataFor(located)
+    const displayName = meta?.display_name ?? requested
+    const result = await this.mediaPreview.getImageThumbnail(located.path, displayName)
+    if (result.kind === 'unsupported') throw apiError(501, 'Thumbnail preview unavailable')
+    response.set({
+      'Content-Type': result.contentType,
+      'Cache-Control': 'private, max-age=3600',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    })
+    return streamFile(request, response, result.path)
+  }
+
+  @Get('preview/storyboard/:file/sprite')
+  async previewStoryboardSprite(@Req() request: Request, @Res() response: Response, @Query('pt') pt?: string) {
+    const requested = String(request.params.file ?? '')
+    const located = this.locateForPreview(request, requested, 'sprite', pt)
+    const spritePath = await this.mediaPreview.getVideoStoryboardSprite(located.path)
+    if (!spritePath) throw apiError(404, 'Storyboard preview unavailable')
+    response.set({
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': 'private, max-age=3600',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    })
+    return streamFile(request, response, spritePath)
+  }
+
+  @Get('preview/storyboard/:file')
+  async previewStoryboard(@Req() request: Request, @Res() response: Response) {
+    const requested = String(request.params.file ?? '')
+    if (!request.headers.authorization) throw apiError(401, 'Unauthorized')
+    const located = this.locateForPreview(request, requested, 'storyboard')
+    const manifest = await this.mediaPreview.getVideoStoryboard(located.path, requested)
+    response.set({
+      'Cache-Control': 'private, no-store',
+    })
+    return response.json(manifest)
+  }
+
+  private locateForPreview(
+    request: Request,
+    requested: string,
+    kind: PreviewTokenKind | 'storyboard',
+    previewToken?: string,
+  ): LocatedFile {
+    if (!this.auth.rateLimit(`preview:${request.ip}`, 180, 60_000)) throw apiError(429, 'Too many preview requests')
+    let located: LocatedFile
+    if (request.headers.authorization) {
+      const token = this.auth.uploadToken(request)
+      if (!token) throw apiError(401, 'Unauthorized')
+      located = this.storage.locate(requested, token)
+    } else if ((kind === 'thumb' || kind === 'sprite') && previewToken) {
+      const matched = this.storage
+        .locateFileCandidates(requested)
+        .find(candidate => this.mediaPreview.verifyPreviewToken(kind, previewToken, this.mediaPreview.canonicalPathFor(candidate.path)))
+      if (!matched) throw apiError(401, 'Unauthorized')
+      located = matched
+    } else {
+      throw apiError(401, 'Unauthorized')
+    }
+
+    if (located.kind !== 'file') throw apiError(404, 'file is not found or expired :(')
+    if (/\.rpenc(?:\.\d{10,})?$/i.test(requested) || /\.rpenc(?:\.\d{10,})?$/i.test(located.name)) {
+      throw apiError(415, 'Encrypted files do not support server previews')
+    }
+    return located
   }
 
   @Get(':id/:name')

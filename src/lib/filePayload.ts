@@ -16,7 +16,7 @@ const SNIFF_BYTES = 16
 // Removing the frame must never race a slow server's first byte.
 const DOWNLOAD_FRAME_LIFETIME_MS = 60 * 60 * 1000
 
-/** Hovering must stay cheap: nothing above this is ever fetched for a hover card. */
+/** Caps automatic client-side decryption of encrypted `.rpenc` files on hover; plaintext media uses lightweight server previews. */
 export const HOVER_PREVIEW_MAX_BYTES = 24 * 1024 * 1024
 /** Above this, previews stream from the URL (or need a download) instead of being held in a Blob. */
 export const BLOB_PREVIEW_MAX_BYTES = 64 * 1024 * 1024

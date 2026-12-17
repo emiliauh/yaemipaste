@@ -7,6 +7,7 @@ import { AuthController } from './auth.controller.js'
 import { AuthService } from './auth.service.js'
 import { ConfigService } from './config.service.js'
 import { DatabaseService } from './database.service.js'
+import { MediaPreviewService } from './media-preview.service.js'
 import { StorageService } from './storage.service.js'
 import { TempFileStorage, maxFieldBytes, maxUploadFields, maxUploadFiles, tempDirName } from './temp-files.js'
 
@@ -23,6 +24,6 @@ class ConfigModule {}
     }),
   ],
   controllers: [AuthController, AdminController, ApiController],
-  providers: [DatabaseService, AuthService, StorageService],
+  providers: [DatabaseService, AuthService, StorageService, MediaPreviewService],
 })
 export class AppModule {}

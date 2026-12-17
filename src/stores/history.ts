@@ -1,9 +1,13 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { registerSessionClearHook, type PasteFile, type PublicFileMeta } from '../lib/api'
+import { registerSessionClearHook, type PasteFile, type PublicFileMeta, type VideoStoryboardManifest } from '../lib/api'
 import type { DecryptionResult } from '../lib/e2ee'
 
 export const PREVIEW_CACHE_MAX_BYTES = 64 * 1024 * 1024
+export const HOVER_THUMB_CACHE_MAX_BYTES = 16 * 1024 * 1024
+export const HOVER_THUMB_CACHE_MAX_ENTRIES = 80
+export const STORYBOARD_CACHE_MAX_BYTES = 24 * 1024 * 1024
+export const STORYBOARD_CACHE_MAX_ENTRIES = 40
 
 export interface CachedHistoryPreview extends DecryptionResult {
   objectUrl?: string
@@ -16,6 +20,18 @@ export interface CachePreviewInput extends DecryptionResult {
   objectUrl?: string
   textContent?: string
   textTruncated?: boolean
+}
+
+export interface CachedHoverThumb {
+  url: string
+  mimeType: string
+  sizeBytes: number
+}
+
+export interface CachedStoryboard {
+  manifest: VideoStoryboardManifest
+  spriteUrl: string | null
+  sizeBytes: number
 }
 
 function revokeObjectUrlSafe(url?: string): void {
@@ -33,6 +49,10 @@ export const useHistoryStore = defineStore('history', () => {
   const loading = ref(false)
   const previewCacheBytes = ref(0)
   const previewCache = new Map<string, CachedHistoryPreview>()
+  const hoverThumbCacheBytes = ref(0)
+  const hoverThumbCache = new Map<string, CachedHoverThumb>()
+  const storyboardCacheBytes = ref(0)
+  const storyboardCache = new Map<string, CachedStoryboard>()
 
   function getCachedPreview(key: string): CachedHistoryPreview | undefined {
     const entry = previewCache.get(key)
@@ -43,13 +63,115 @@ export const useHistoryStore = defineStore('history', () => {
     return entry
   }
 
+  function deleteCachedHoverMedia(key: string): void {
+    const thumb = hoverThumbCache.get(key)
+    if (thumb) {
+      hoverThumbCache.delete(key)
+      hoverThumbCacheBytes.value = Math.max(0, hoverThumbCacheBytes.value - thumb.sizeBytes)
+      revokeObjectUrlSafe(thumb.url)
+    }
+    const board = storyboardCache.get(key)
+    if (board) {
+      storyboardCache.delete(key)
+      storyboardCacheBytes.value = Math.max(0, storyboardCacheBytes.value - board.sizeBytes)
+      if (board.spriteUrl) revokeObjectUrlSafe(board.spriteUrl)
+    }
+  }
+
   function deleteCachedPreview(key: string): boolean {
+    deleteCachedHoverMedia(key)
     const existing = previewCache.get(key)
     if (!existing) return false
     previewCache.delete(key)
     previewCacheBytes.value = Math.max(0, previewCacheBytes.value - existing.sizeBytes)
     revokeObjectUrlSafe(existing.objectUrl)
     return true
+  }
+
+  function getCachedHoverThumb(key: string): CachedHoverThumb | undefined {
+    const entry = hoverThumbCache.get(key)
+    if (!entry) return undefined
+    hoverThumbCache.delete(key)
+    hoverThumbCache.set(key, entry)
+    return entry
+  }
+
+  function setCachedHoverThumb(key: string, input: CachedHoverThumb): CachedHoverThumb | null {
+    const sizeBytes = Math.max(0, input.sizeBytes)
+    if (sizeBytes > HOVER_THUMB_CACHE_MAX_BYTES) {
+      revokeObjectUrlSafe(input.url)
+      return null
+    }
+    const existing = hoverThumbCache.get(key)
+    if (existing) {
+      hoverThumbCache.delete(key)
+      hoverThumbCacheBytes.value = Math.max(0, hoverThumbCacheBytes.value - existing.sizeBytes)
+      if (existing.url !== input.url) revokeObjectUrlSafe(existing.url)
+    }
+    while (
+      (hoverThumbCacheBytes.value + sizeBytes > HOVER_THUMB_CACHE_MAX_BYTES
+        || hoverThumbCache.size >= HOVER_THUMB_CACHE_MAX_ENTRIES)
+      && hoverThumbCache.size > 0
+    ) {
+      const oldestKey = hoverThumbCache.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = hoverThumbCache.get(oldestKey)
+      hoverThumbCache.delete(oldestKey)
+      if (oldest) {
+        hoverThumbCacheBytes.value = Math.max(0, hoverThumbCacheBytes.value - oldest.sizeBytes)
+        revokeObjectUrlSafe(oldest.url)
+      }
+    }
+    const entry: CachedHoverThumb = { url: input.url, mimeType: input.mimeType, sizeBytes }
+    hoverThumbCache.set(key, entry)
+    hoverThumbCacheBytes.value += sizeBytes
+    return entry
+  }
+
+  function getCachedStoryboard(key: string): CachedStoryboard | undefined {
+    const entry = storyboardCache.get(key)
+    if (!entry) return undefined
+    storyboardCache.delete(key)
+    storyboardCache.set(key, entry)
+    return entry
+  }
+
+  function setCachedStoryboard(key: string, input: CachedStoryboard): CachedStoryboard | null {
+    const sizeBytes = Math.max(0, input.sizeBytes)
+    if (sizeBytes > STORYBOARD_CACHE_MAX_BYTES) {
+      if (input.spriteUrl) revokeObjectUrlSafe(input.spriteUrl)
+      return null
+    }
+    const existing = storyboardCache.get(key)
+    if (existing) {
+      storyboardCache.delete(key)
+      storyboardCacheBytes.value = Math.max(0, storyboardCacheBytes.value - existing.sizeBytes)
+      if (existing.spriteUrl && existing.spriteUrl !== input.spriteUrl) {
+        revokeObjectUrlSafe(existing.spriteUrl)
+      }
+    }
+    while (
+      (storyboardCacheBytes.value + sizeBytes > STORYBOARD_CACHE_MAX_BYTES
+        || storyboardCache.size >= STORYBOARD_CACHE_MAX_ENTRIES)
+      && storyboardCache.size > 0
+    ) {
+      const oldestKey = storyboardCache.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = storyboardCache.get(oldestKey)
+      storyboardCache.delete(oldestKey)
+      if (oldest) {
+        storyboardCacheBytes.value = Math.max(0, storyboardCacheBytes.value - oldest.sizeBytes)
+        if (oldest.spriteUrl) revokeObjectUrlSafe(oldest.spriteUrl)
+      }
+    }
+    const entry: CachedStoryboard = {
+      manifest: input.manifest,
+      spriteUrl: input.spriteUrl,
+      sizeBytes,
+    }
+    storyboardCache.set(key, entry)
+    storyboardCacheBytes.value += sizeBytes
+    return entry
   }
 
   function setCachedPreview(key: string, input: CachePreviewInput): CachedHistoryPreview | null {
@@ -97,6 +219,16 @@ export const useHistoryStore = defineStore('history', () => {
     }
     previewCache.clear()
     previewCacheBytes.value = 0
+    for (const thumb of hoverThumbCache.values()) {
+      revokeObjectUrlSafe(thumb.url)
+    }
+    hoverThumbCache.clear()
+    hoverThumbCacheBytes.value = 0
+    for (const board of storyboardCache.values()) {
+      if (board.spriteUrl) revokeObjectUrlSafe(board.spriteUrl)
+    }
+    storyboardCache.clear()
+    storyboardCacheBytes.value = 0
   }
 
   function setFiles(next: PasteFile[]): void {
@@ -125,6 +257,12 @@ export const useHistoryStore = defineStore('history', () => {
     for (const key of [...previewCache.keys()]) {
       if (!knownNames.has(key)) deleteCachedPreview(key)
     }
+    for (const key of [...hoverThumbCache.keys()]) {
+      if (!knownNames.has(key)) deleteCachedHoverMedia(key)
+    }
+    for (const key of [...storyboardCache.keys()]) {
+      if (!knownNames.has(key)) deleteCachedHoverMedia(key)
+    }
   }
 
   function reset(): void {
@@ -149,6 +287,11 @@ export const useHistoryStore = defineStore('history', () => {
     getCachedPreview,
     setCachedPreview,
     deleteCachedPreview,
+    deleteCachedHoverMedia,
+    getCachedHoverThumb,
+    setCachedHoverThumb,
+    getCachedStoryboard,
+    setCachedStoryboard,
     clearPreviewCache,
     setFiles,
     setPinnedFiles,

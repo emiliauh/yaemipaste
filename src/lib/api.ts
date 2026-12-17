@@ -1542,6 +1542,31 @@ export function fileUrl(filename: string): string {
   return `${getPasteApiBase()}/file/${encodeFileToken(filename)}/raw`
 }
 
+export interface VideoStoryboardManifest {
+  supported: boolean
+  duration: number | null
+  frame_count: number
+  frame_width: number
+  frame_height: number
+  timestamps: number[]
+  sprite_path: string | null
+}
+
+export function previewThumbUrl(fileName: string): string {
+  return `${getPasteApiBase()}/preview/thumb/${encodeURIComponent(fileName)}`
+}
+
+export function previewStoryboardUrl(fileName: string): string {
+  return `${getPasteApiBase()}/preview/storyboard/${encodeURIComponent(fileName)}`
+}
+
+export function resolvePreviewPath(path: string): string {
+  const trimmed = path.trim()
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  const base = getPasteApiBase()
+  return `${base}${trimmed.startsWith('/') ? trimmed : `/${trimmed}`}`
+}
+
 export function adminUploadContentUrl(path: string): string {
   return `${AUTH_API}/admin/uploads/content?path=${encodeURIComponent(path)}`
 }

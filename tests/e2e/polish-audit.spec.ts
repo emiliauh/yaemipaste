@@ -900,4 +900,167 @@ test.describe('polish & audit verification', () => {
     await page.waitForTimeout(450)
     await assertViewContrast('live-toggle-light-to-auto mobile /admin/settings')
   })
+
+  test('8. History Hover Previews: large photo thumbnails, multi-frame video stop-motion storyboard, fallback, and touch safety', async ({ browser }) => {
+    const TINY_PNG = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7fM7cAAAAASUVORK5CYII=',
+      'base64',
+    )
+    const WIDE_SPRITE_PNG = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAYAAAABCAQAAACv8n9TAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+      'base64',
+    )
+
+    // Desktop hover context
+    const desktopCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
+    const page = await desktopCtx.newPage()
+    await signInUser(page)
+    await setupBaseApiMocks(page)
+
+    const seenThumbRequests: string[] = []
+    const seenRawFetchRequests: string[] = []
+    const seenStoryboardRequests: string[] = []
+    const seenSpriteRequests: string[] = []
+    let fallbackMode = false
+
+    await page.route('**/api/list**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            file_name: 'big-photo.png',
+            display_name: 'sunset-panorama.png',
+            file_size: 45 * 1024 * 1024,
+            creation_date_utc: '2026-04-18T00:00:00Z',
+            expires_at_utc: null,
+          },
+          {
+            file_name: 'big-clip.mp4',
+            display_name: 'feature-demo.mp4',
+            file_size: 186_331_955,
+            creation_date_utc: '2026-04-18T00:01:00Z',
+            expires_at_utc: null,
+          },
+          {
+            file_name: 'fallback-clip.mp4',
+            display_name: 'fallback-demo.mp4',
+            file_size: 92 * 1024 * 1024,
+            creation_date_utc: '2026-04-18T00:02:00Z',
+            expires_at_utc: null,
+          },
+        ]),
+      })
+    })
+    await page.route('**/api/pins', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: [] }) })
+    })
+    await page.route('**/api/preview/thumb/**', async (route) => {
+      seenThumbRequests.push(route.request().url())
+      await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
+    })
+    await page.route('**/api/preview/storyboard/*/sprite**', async (route) => {
+      seenSpriteRequests.push(route.request().url())
+      await route.fulfill({ status: 200, contentType: 'image/png', body: WIDE_SPRITE_PNG })
+    })
+    await page.route(/\/api\/preview\/storyboard\/[^/]+$/, async (route) => {
+      const url = route.request().url()
+      seenStoryboardRequests.push(url)
+      if (fallbackMode || url.includes('fallback-clip.mp4')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ supported: false, duration: null, frame_count: 0, frame_width: 0, frame_height: 0, timestamps: [], sprite_path: null }),
+        })
+        return
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          supported: true,
+          duration: 18,
+          frame_count: 6,
+          frame_width: 320,
+          frame_height: 180,
+          timestamps: [0.9, 4.14, 7.38, 10.62, 13.86, 17.1],
+          sprite_path: '/preview/storyboard/big-clip.mp4/sprite?pt=1999999999.abcdef1234',
+        }),
+      })
+    })
+    await page.route('**/api/file/**/raw', async (route) => {
+      if (['fetch', 'xhr'].includes(route.request().resourceType())) {
+        seenRawFetchRequests.push(route.request().url())
+      }
+      await route.fulfill({ status: 206, contentType: 'video/mp4', headers: { 'content-range': 'bytes 0-0/1024' }, body: Buffer.alloc(1) })
+    })
+
+    await page.goto('/history', { waitUntil: 'networkidle' })
+    const photoRow = page.locator('tr.file-row', { hasText: 'sunset-panorama.png' })
+    const videoRow = page.locator('tr.file-row', { hasText: 'feature-demo.mp4' })
+    const fallbackRow = page.locator('tr.file-row', { hasText: 'fallback-demo.mp4' })
+
+    // 1. Large 45 MiB photo hover uses lightweight thumbnail, never fetches raw
+    await photoRow.hover()
+    const hoverCard = page.locator('.hover-preview')
+    await expect(hoverCard).toBeVisible()
+    await expect(hoverCard).toHaveAttribute('data-hover-mode', 'image')
+    await expect(hoverCard.locator('img.hover-single-media')).toBeVisible()
+    await expect(hoverCard.locator('.hover-name')).toHaveText('sunset-panorama.png')
+    await expect(hoverCard.locator('.hover-meta')).toContainText('45.0 MiB')
+    expect(seenThumbRequests.length).toBe(1)
+    expect(seenRawFetchRequests).toEqual([])
+    expect(await hoverCard.evaluate((el) => el.textContent?.includes('\u2014') ?? false)).toBe(false)
+
+    // 2. Large 177.7 MiB video hover renders multi-frame storyboard and cycles frames smoothly
+    await videoRow.hover()
+    await expect(hoverCard).toHaveAttribute('data-hover-mode', 'storyboard')
+    await expect(hoverCard).toHaveAttribute('data-frame-count', '6')
+    await expect(hoverCard.locator('.hover-storyboard-sprite')).toBeVisible()
+    await expect(hoverCard.locator('.hover-progress-segment')).toHaveCount(6)
+    await expect(hoverCard.locator('.hover-time-badge')).toContainText('/ 0:18')
+    await expect(hoverCard.locator('.hover-meta')).toContainText('0:18')
+    expect(seenStoryboardRequests.some((u) => u.includes('big-clip.mp4'))).toBe(true)
+    expect(seenSpriteRequests.length).toBe(1)
+    expect(seenRawFetchRequests).toEqual([])
+
+    const initialIndex = Number(await hoverCard.getAttribute('data-frame-index'))
+    await expect.poll(async () => Number(await hoverCard.getAttribute('data-frame-index')), { timeout: 3000 })
+      .not.toBe(initialIndex)
+
+    // 3. Re-hovering video row hits in-memory storyboard cache (no duplicate API call)
+    await fallbackRow.hover()
+    await expect(hoverCard).toHaveAttribute('data-hover-mode', 'video-fallback')
+    await expect(hoverCard.locator('video.hover-single-media')).toBeVisible()
+    const storyboardCallsBeforeRehover = seenStoryboardRequests.length
+    await videoRow.hover()
+    await expect(hoverCard).toHaveAttribute('data-hover-mode', 'storyboard')
+    expect(seenStoryboardRequests.length).toBe(storyboardCallsBeforeRehover)
+
+    await desktopCtx.close()
+
+    // 4. Touch mobile viewport must never trigger hover previews
+    const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
+    const mobilePage = await mobileCtx.newPage()
+    await signInUser(mobilePage)
+    await setupBaseApiMocks(mobilePage)
+    await mobilePage.route('**/api/list**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { file_name: 'touch-photo.png', file_size: 2048, creation_date_utc: '2026-04-18T00:00:00Z', expires_at_utc: null },
+        ]),
+      })
+    })
+    await mobilePage.route('**/api/pins', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: [] }) })
+    })
+    await mobilePage.goto('/history', { waitUntil: 'networkidle' })
+    await mobilePage.locator('tr.file-row').first().dispatchEvent('pointerenter', { pointerType: 'touch' })
+    await mobilePage.locator('tr.file-row').first().dispatchEvent('mouseenter')
+    await mobilePage.waitForTimeout(250)
+    await expect(mobilePage.locator('.hover-preview')).toHaveCount(0)
+    await mobileCtx.close()
+  })
 })
