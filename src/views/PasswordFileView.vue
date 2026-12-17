@@ -405,7 +405,7 @@ onBeforeUnmount(() => {
             <img :src="previewObjectUrl" :alt="metadata.name" />
           </div>
           <div v-else-if="isVideo" class="preview-frame">
-            <video :src="previewObjectUrl" controls :aria-label="metadata.name" />
+            <video :src="previewObjectUrl" controls preload="metadata" playsinline :aria-label="metadata.name" />
           </div>
           <div v-else-if="isText" class="code-preview-frame">
             <div class="code-preview-header">

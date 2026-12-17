@@ -27,10 +27,10 @@ withDefaults(defineProps<{
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 22px;
-  padding: 2px 7px;
+  min-height: 20px;
+  padding: 1px 6px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-xs);
   background: var(--bg2);
   color: var(--text2);
   font-size: var(--fs-xs);

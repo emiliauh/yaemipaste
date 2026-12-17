@@ -51,7 +51,7 @@ onMounted(() => {
   <main class="redirect-page">
     <section class="card redirect-card">
       <div v-if="state === 'loading'" class="redirect-status" role="status" aria-live="polite">
-        <span class="status-dot" aria-hidden="true"></span>
+        <span class="loading-spinner" aria-hidden="true"></span>
         <span>Preparing download…</span>
       </div>
 
@@ -101,11 +101,16 @@ onMounted(() => {
   font-size: var(--fs-sm);
   padding: var(--space-2) 0;
 }
-.status-dot {
-  width: 8px;
-  height: 8px;
+.loading-spinner {
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
-  background: var(--accent);
+  border: 2px solid var(--border2);
+  border-top-color: var(--accent);
+  animation: redirectSpin 0.8s linear infinite;
+}
+@keyframes redirectSpin {
+  to { transform: rotate(360deg); }
 }
 .redirect-ready,
 .redirect-error {

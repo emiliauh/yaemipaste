@@ -198,14 +198,14 @@ test.describe('polish & audit verification', () => {
 
     await expect(enabledCard).toHaveClass(/is-enabled/)
     await expect(enabledCard.getByText('Enabled', { exact: true })).toBeVisible()
-    await expect(enabledCard.getByText('Paused — events will not be sent')).toHaveCount(0)
+    await expect(enabledCard.getByText('Paused. Events will not be sent.')).toHaveCount(0)
     await expect(enabledCard.getByText('Signed (whsec…9a8b)')).toBeVisible()
     await expect(enabledCard.getByRole('button', { name: 'Test', exact: true })).toBeEnabled()
     await expect(enabledCard.getByRole('button', { name: 'Disable', exact: true })).toBeVisible()
 
     await expect(disabledCard).toHaveClass(/is-disabled/)
     await expect(disabledCard.getByText('Disabled', { exact: true })).toBeVisible()
-    await expect(disabledCard.getByText('Paused — events will not be sent')).toBeVisible()
+    await expect(disabledCard.getByText('Paused. Events will not be sent.')).toBeVisible()
     await expect(disabledCard.getByText('Unsigned')).toBeVisible()
     const disabledTest = disabledCard.getByRole('button', { name: 'Test', exact: true })
     await expect(disabledTest).toBeDisabled()
@@ -519,5 +519,112 @@ test.describe('polish & audit verification', () => {
     await expect(page.locator('.text-preview')).toContainText('compact single-request decrypt payload')
     expect(payloadRequests).toBe(1)
     expect(metaCalls).toBe(0)
+  })
+
+  test('6. Mobile craft guard: 24x24 circular avatar, non-overlapping toasts, no ⌘V on mobile, zero em dashes, zero green pills', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await signInUser(page, { isAdmin: true })
+    await setupBaseApiMocks(page, { isAdmin: true })
+    await mockClipboard(page)
+
+    const manyFiles = Array.from({ length: 20 }, (_, i) => ({
+      file_name: `clip-${String(i).padStart(2, '0')}.mp4`,
+      file_size: i === 0 ? Math.round(177.7 * 1024 * 1024) : 4096 + i,
+      creation_date_utc: '2026-04-18T00:00:00Z',
+      expires_at_utc: null,
+    }))
+    await page.route('**/api/list**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(manyFiles) })
+    })
+    await page.route('**/api/pins', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: ['clip-00.mp4'] }) })
+    })
+    await page.route('**/auth/admin/dashboard**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total_disk_usage_bytes: 0,
+          upload_count: 1,
+          user_count: 2,
+          suspended_user_count: 0,
+          admin_count: 1,
+          users: [],
+          recent_uploads: [],
+          recent_audit: [],
+          failed_webhook_deliveries: [],
+          config_status: { registration_enabled: true },
+          warnings: [],
+        }),
+      })
+    })
+    await page.route('**/auth/admin/users**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { username: 'audit-admin', created_at: 1_775_000_000, is_admin: true, suspended_at: null, upload_count: 4, disk_usage_bytes: 2048, upload_token_preview: 'tok…1' },
+          { username: 'member-1', created_at: 1_775_000_100, is_admin: false, suspended_at: null, upload_count: 1, disk_usage_bytes: 512, upload_token_preview: '' },
+        ]),
+      })
+    })
+    await page.route('**/auth/admin/settings**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          app_name: 'yaemipaste',
+          public_title: 'yaemipaste',
+          registration_enabled: 'true',
+          passkeys_enabled: 'true',
+          turnstile_enabled: 'true',
+          turnstile_site_key: '0x4AAAAAAC-test',
+          turnstile_secret_configured: 'true',
+          upload_access_mode: 'public',
+          file_size_limit_bytes: '0',
+          file_size_limit_unlimited: 'true',
+        }),
+      })
+    })
+
+    // Files screen on mobile hides desktop Ctrl/Cmd+V prompt and keeps 24x24 circular avatar
+    await page.goto('/files')
+    const dropText = await page.locator('.upload-zone-title').textContent()
+    expect(dropText ?? '').not.toMatch(/⌘V|Ctrl\+V/i)
+    expect(await page.evaluate(() => document.body.innerText.includes('\u2014'))).toBe(false)
+
+    const avatarBox = await page.locator('[data-testid="mobile-nav-account"] .avatar-tile').boundingBox()
+    expect(avatarBox).not.toBeNull()
+    expect(Math.round(avatarBox!.width)).toBe(24)
+    expect(Math.round(avatarBox!.height)).toBe(24)
+    const avatarRadius = await page.locator('[data-testid="mobile-nav-account"] .avatar-tile').evaluate((el) => getComputedStyle(el).borderRadius)
+    expect(parseFloat(avatarRadius)).toBeGreaterThanOrEqual(12)
+
+    // History screen: Copy triggers top toast & never overlaps Next pagination
+    await page.getByTestId('mobile-nav-history').click()
+    await expect(page.locator('tr.file-row')).toHaveCount(16)
+    await page.locator('tr.file-row').first().getByRole('button', { name: /Copy link/ }).click()
+    await expect(page.getByTestId('notification-row')).toBeVisible()
+    const toastBox = await page.getByTestId('notification-list').boundingBox()
+    const nextBox = await page.getByRole('button', { name: 'Next', exact: true }).boundingBox()
+    expect(toastBox).not.toBeNull()
+    expect(nextBox).not.toBeNull()
+    expect(toastBox!.y + toastBox!.height).toBeLessThan(nextBox!.y)
+    await page.getByTestId('clear-notifications').click()
+
+    // Account screen & Admin screen have zero em dashes and zero green pill elements
+    await page.getByTestId('mobile-nav-account').click()
+    await expect(page.getByTestId('account-page')).toBeVisible()
+    expect(await page.evaluate(() => document.body.innerText.includes('\u2014'))).toBe(false)
+
+    await page.getByTestId('mobile-nav-admin').click()
+    await page.getByRole('button', { name: 'Users', exact: true }).click()
+    await expect(page.locator('.users-table')).toBeVisible()
+    expect(await page.evaluate(() => document.body.innerText.includes('\u2014'))).toBe(false)
+    expect(await page.locator('.status-badge').count()).toBe(0)
+
+    await page.locator('.admin-tabs').getByRole('button', { name: 'Settings', exact: true }).click()
+    await expect(page.getByText('Configured', { exact: true })).toBeVisible()
+    expect(await page.evaluate(() => document.body.innerText.includes('\u2014'))).toBe(false)
   })
 })

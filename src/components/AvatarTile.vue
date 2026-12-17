@@ -42,20 +42,24 @@ const glyphColor = computed(() => (swatchLuminance(props.prefs.color) > 0.18 ? '
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  aspect-ratio: 1 / 1;
   overflow: hidden;
   flex: none;
+  flex-shrink: 0;
   color: #ffffff;
   user-select: none;
 }
 .avatar-tile.sm {
   width: 28px;
   height: 28px;
-  min-height: 28px;
-  border-radius: 50%;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 9999px;
 }
 .avatar-tile.lg {
   width: 64px;
   height: 64px;
+  min-width: 64px;
   min-height: 64px;
   border-radius: var(--radius-md);
 }
@@ -74,6 +78,7 @@ const glyphColor = computed(() => (swatchLuminance(props.prefs.color) > 0.18 ? '
   width: 100%;
   height: 100%;
   object-fit: cover;
+  border-radius: inherit;
   display: block;
 }
 </style>

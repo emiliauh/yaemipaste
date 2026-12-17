@@ -88,6 +88,26 @@ const browserEncryptionReady = supportsBrowserEncryption()
 const notificationStore = useNotificationStore()
 const { publicSettings, refreshPublicSettings } = usePublicSettings()
 
+const isTouchViewport = ref(
+  typeof window !== 'undefined'
+  && (
+    window.matchMedia?.('(pointer: coarse)').matches
+    || window.matchMedia?.('(max-width: 640px)').matches
+    || (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0)
+  ),
+)
+let touchMediaQuery: MediaQueryList | null = null
+let widthMediaQuery: MediaQueryList | null = null
+
+function updateTouchViewport() {
+  if (typeof window === 'undefined') return
+  isTouchViewport.value = Boolean(
+    window.matchMedia?.('(pointer: coarse)').matches
+    || window.matchMedia?.('(max-width: 640px)').matches
+    || (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0),
+  )
+}
+
 const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const pasteShortcutLabel = formatShortcut('Mod+V', { mac: isMac })
 const submitShortcutLabel = isMac ? '⌘↵' : 'Ctrl+↵'
@@ -824,6 +844,11 @@ useShortcuts([
 ])
 
 onMounted(() => {
+  updateTouchViewport()
+  touchMediaQuery = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(pointer: coarse)') : null
+  widthMediaQuery = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(max-width: 640px)') : null
+  touchMediaQuery?.addEventListener?.('change', updateTouchViewport)
+  widthMediaQuery?.addEventListener?.('change', updateTouchViewport)
   window.addEventListener('paste', onGlobalPaste)
   window.addEventListener('dragenter', onWindowDragEnter)
   window.addEventListener('dragover', onWindowDragOver)
@@ -834,6 +859,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  touchMediaQuery?.removeEventListener?.('change', updateTouchViewport)
+  widthMediaQuery?.removeEventListener?.('change', updateTouchViewport)
   window.removeEventListener('paste', onGlobalPaste)
   window.removeEventListener('dragenter', onWindowDragEnter)
   window.removeEventListener('dragover', onWindowDragOver)
@@ -979,13 +1006,13 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <p v-if="!stagedFiles.length" class="password-note">
-              Used to encrypt locally — never sent to the server.
+              Used to encrypt locally; never sent to the server.
             </p>
           </div>
 
           <div v-if="stagedFiles.length" class="staged-files-bar" role="status">
             <span class="staged-note">
-              {{ stagedFiles.length }} {{ stagedFiles.length === 1 ? 'file' : 'files' }} staged — enter password and click Upload staged files
+              {{ stagedFiles.length }} {{ stagedFiles.length === 1 ? 'file' : 'files' }} staged. Enter password and click Upload staged.
             </span>
             <div class="staged-actions">
               <button
@@ -1036,8 +1063,12 @@ onBeforeUnmount(() => {
             </svg>
           </div>
 
-          <div class="upload-zone-title">Drop files, browse, or press {{ pasteShortcutLabel }}</div>
-          <p class="upload-zone-subtitle">Any file type · multiple files supported</p>
+          <div class="upload-zone-title">
+            {{ isTouchViewport ? 'Choose files or paste from clipboard' : `Drop files, browse, or press ${pasteShortcutLabel}` }}
+          </div>
+          <p class="upload-zone-subtitle">
+            {{ isTouchViewport ? 'Select one or multiple files to share' : 'Any file type · multiple files supported' }}
+          </p>
 
           <div class="upload-zone-actions" @click.stop>
             <button type="button" class="btn-secondary btn-sm" @click="openFilePicker">
@@ -1194,11 +1225,13 @@ onBeforeUnmount(() => {
               <polyline points="9 12 11.5 14.5 15.5 9.5" />
             </svg>
             <span class="share-file">{{ latestShare.name }}</span>
-            <div class="share-badges">
-              <span class="share-badge" :class="`mode-${latestShare.mode}`">{{ modeBadgeLabel(latestShare.mode) }}</span>
-              <span class="share-badge">{{ latestShare.expiryLabel }}</span>
-              <span class="share-badge">{{ formatBytes(latestShare.size) }}</span>
-            </div>
+            <span class="share-meta-line">
+              <span :class="`mode-${latestShare.mode}`">{{ modeBadgeLabel(latestShare.mode) }}</span>
+              <span aria-hidden="true"> · </span>
+              <span>{{ latestShare.expiryLabel }}</span>
+              <span aria-hidden="true"> · </span>
+              <span>{{ formatBytes(latestShare.size) }}</span>
+            </span>
           </div>
 
           <div v-if="shareLinks.length > 1" class="share-session-actions">
@@ -1365,13 +1398,13 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 
-/* Unified Composer Card */
+/* Unified Composer Surface */
 .upload-panel {
   position: relative;
   background: var(--bg1);
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-sm), var(--card-inset);
+  border-radius: var(--radius-md);
+  box-shadow: none;
   overflow: visible;
   display: flex;
   flex-direction: column;
@@ -1588,9 +1621,9 @@ onBeforeUnmount(() => {
 }
 
 .upload-zone {
-  border: 1.5px dashed var(--border2);
+  border: 1px dashed var(--border2);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--bg2) 48%, var(--bg1));
+  background: color-mix(in srgb, var(--bg2) 32%, var(--bg1));
   color: var(--text2);
   cursor: pointer;
   display: flex;
@@ -1598,7 +1631,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  min-height: 176px;
+  min-height: 172px;
   padding: 28px 20px;
   text-align: center;
   transition:
@@ -1731,7 +1764,7 @@ onBeforeUnmount(() => {
   height: 6px;
   background: var(--bg);
   border: 1px solid var(--border2);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-xs);
   overflow: hidden;
   position: relative;
 }
@@ -1740,7 +1773,7 @@ onBeforeUnmount(() => {
   height: 100%;
   width: 0;
   background: var(--accent);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-xs);
   transition: width 0.14s ease;
 }
 
@@ -1848,10 +1881,8 @@ onBeforeUnmount(() => {
 .share-result {
   margin-top: 16px;
   background: var(--bg1);
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--green);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-sm), var(--card-inset);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-md);
   overflow: hidden;
 }
 
@@ -1880,7 +1911,7 @@ onBeforeUnmount(() => {
 
 .share-check-icon {
   flex: none;
-  color: var(--green);
+  color: var(--accent);
 }
 
 .share-file {
@@ -1891,36 +1922,24 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-.share-badges {
+.share-meta-line {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
   flex-wrap: wrap;
-}
-
-.share-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: var(--radius-full);
-  border: 1px solid var(--border);
-  background: var(--bg2);
-  color: var(--text2);
+  gap: 4px;
+  color: var(--text3);
   font-size: var(--fs-xs);
-  font-weight: 500;
-  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
 }
 
-.share-badge.mode-key {
-  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
-  background: var(--accent-soft);
+.share-meta-line .mode-key {
   color: var(--accent);
+  font-weight: 500;
 }
 
-.share-badge.mode-password {
-  border-color: var(--amber-border);
-  background: var(--amber-bg);
+.share-meta-line .mode-password {
   color: var(--amber);
+  font-weight: 500;
 }
 
 .share-session-actions {

@@ -1184,6 +1184,42 @@ describe('large file handling', { concurrency: false }, () => {
     assert.equal((await request(path, { headers: { ...authHeader(), Range: 'bytes=99-' } })).response.status, 416)
   })
 
+  test('mints path-scoped admin stream tokens for native Range video playback', async () => {
+    assert.equal((await uploadParts([['file', '0123456789abcdef', 'stream-video.mp4']])).response.status, 200)
+    assert.equal((await request('/auth/admin/uploads/stream-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'stream-video.mp4' }),
+    })).response.status, 401)
+
+    const minted = await request('/auth/admin/uploads/stream-token', {
+      method: 'POST',
+      headers: authHeader(),
+      body: JSON.stringify({ path: 'stream-video.mp4' }),
+    })
+    assert.equal(minted.response.status, 200)
+    assert.equal(typeof minted.json.stream_token, 'string')
+
+    const partial = await request(
+      `/auth/admin/uploads/content?path=${encodeURIComponent('stream-video.mp4')}&stream_token=${encodeURIComponent(minted.json.stream_token)}`,
+      { headers: { Range: 'bytes=4-9' } },
+    )
+    assert.equal(partial.response.status, 206)
+    assert.equal(partial.text, '456789')
+    assert.equal(partial.response.headers.get('cache-control'), 'private, no-cache')
+    assert.equal(partial.response.headers.get('referrer-policy'), 'no-referrer')
+
+    const wrongPath = await request(
+      `/auth/admin/uploads/content?path=${encodeURIComponent('admin-range.txt')}&stream_token=${encodeURIComponent(minted.json.stream_token)}`,
+    )
+    assert.equal(wrongPath.response.status, 401)
+
+    const tampered = await request(
+      `/auth/admin/uploads/content?path=${encodeURIComponent('stream-video.mp4')}&stream_token=${encodeURIComponent(`${minted.json.stream_token.slice(0, -1)}0`)}`,
+    )
+    assert.equal(tampered.response.status, 401)
+  })
+
   test('allows Range and exposes range headers to the split UI origin', async () => {
     const preflight = await request('/hello.txt', { method: 'OPTIONS', headers: { Origin: 'https://allowed.example', 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'range' } })
     assert.equal(preflight.response.headers.get('access-control-allow-origin'), 'https://allowed.example')

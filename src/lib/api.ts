@@ -1546,6 +1546,20 @@ export function adminUploadContentUrl(path: string): string {
   return `${AUTH_API}/admin/uploads/content?path=${encodeURIComponent(path)}`
 }
 
+export async function adminUploadStreamUrl(path: string): Promise<string> {
+  const data = await adminRequest<{ stream_token?: string }>(
+    '/uploads/stream-token',
+    {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    },
+    'Could not start media stream',
+  )
+  const token = String(data?.stream_token ?? '').trim()
+  if (!token) throw new Error('Could not start media stream')
+  return `${adminUploadContentUrl(path)}&stream_token=${encodeURIComponent(token)}`
+}
+
 export function downloadFileUrl(filename: string): string {
   return browserFileUrl(filename, 'download=true')
 }

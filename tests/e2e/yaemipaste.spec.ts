@@ -1629,8 +1629,10 @@ test('encrypted decrypt success uses auto-clearing notification on mobile', asyn
   let notificationBox = await notification.boundingBox()
   expect(notificationBox).not.toBeNull()
   if (notificationBox) {
-    expect(notificationBox.width).toBeLessThanOrEqual(321)
-    expect(notificationBox.y).toBeGreaterThan(viewport.height / 2)
+    expect(notificationBox.width).toBeLessThanOrEqual(viewport.width - 16)
+    expect(notificationBox.y).toBeGreaterThanOrEqual(0)
+    expect(notificationBox.y).toBeLessThan(viewport.height / 2)
+    expect(notificationBox.y + notificationBox.height).toBeLessThanOrEqual(viewport.height)
   }
 
   await toggle.click()
@@ -1638,8 +1640,9 @@ test('encrypted decrypt success uses auto-clearing notification on mobile', asyn
   notificationBox = await notification.boundingBox()
   expect(notificationBox).not.toBeNull()
   if (notificationBox) {
-    expect(notificationBox.width).toBeLessThanOrEqual(321)
-    expect(notificationBox.y).toBeGreaterThan(viewport.height / 2)
+    expect(notificationBox.width).toBeLessThanOrEqual(viewport.width - 16)
+    expect(notificationBox.y).toBeGreaterThanOrEqual(0)
+    expect(notificationBox.y).toBeLessThan(viewport.height / 2)
     expect(notificationBox.y + notificationBox.height).toBeLessThanOrEqual(viewport.height)
   }
 
@@ -2726,7 +2729,12 @@ test('history prompts for a decryption key for locked rpenc previews', async ({ 
   await page.goto('/#/files')
   await page.getByRole('button', { name: 'History' }).click()
   const row = page.locator('tr.file-row').first()
-  await expect(row.locator('.lock-icon')).toBeVisible()
+  const viewportWidth = await page.evaluate(() => window.innerWidth)
+  if (viewportWidth <= 600) {
+    await expect(row.locator('.mobile-row-meta')).toContainText('Encrypted')
+  } else {
+    await expect(row.locator('.lock-icon')).toBeVisible()
+  }
   await row.locator('.filename').click()
   const modal = page.getByRole('dialog', { name: 'Preview encrypted file' })
   await expect(modal).toBeVisible()
@@ -3676,7 +3684,8 @@ test('history non-image preview shows size and download button', async ({ page }
   await expect(modal).toBeVisible()
   await expect(modal.getByText('No inline preview available')).toBeVisible()
   await expect(modal.getByText('File size: 12 B')).toBeVisible()
-  await expect(modal.getByRole('button', { name: 'Download file' })).toBeVisible()
+  await expect(modal.getByRole('button', { name: /^Download/ })).toHaveCount(1)
+  await expect(modal.getByRole('button', { name: /^Download/ })).toBeVisible()
 })
 
 test('history preview shows inline text content for text files', async ({ page }) => {
@@ -4430,7 +4439,7 @@ test('account page customizes the avatar and changes the password', async ({ pag
       'base64',
     ),
   })
-  const avatarImg = accountPage.locator('.profile-card img')
+  const avatarImg = accountPage.locator('.account-profile img')
   await expect(avatarImg).toBeVisible()
   await expect(avatarImg).toHaveAttribute('src', /^data:image\/png/)
 
@@ -4447,7 +4456,7 @@ test('account page customizes the avatar and changes the password', async ({ pag
 
   // The picture choice survives a reload (local persistence).
   await page.reload({ waitUntil: 'networkidle' })
-  await expect(page.locator('.profile-card img')).toHaveAttribute('src', /^data:image\/png/)
+  await expect(page.locator('.account-profile img')).toHaveAttribute('src', /^data:image\/png/)
 })
 
 test('passkey modal surfaces non-JSON API errors without JSON parse crashes', async ({ page }) => {
@@ -6633,7 +6642,8 @@ test.describe('large file handling', () => {
     await page.getByRole('button', { name: 'History' }).click()
     await page.locator('tr.file-row', { hasText: 'huge.mp4' }).locator('.filename').first().click()
     await expect(page.locator('.fallback-title')).toHaveText('Too large to preview here')
-    await expect(page.locator('.fallback-download')).toBeVisible()
+    await expect(page.locator('.modal-body .fallback-download')).toHaveCount(0)
+    await expect(page.locator('.modal-footer .btn-download')).toBeVisible()
     expect(rawFetched).toBe(false)
   })
 
@@ -6758,29 +6768,68 @@ test.describe('large file handling', () => {
     await expect(page.getByTestId('notification-list')).toContainText('1 of 4 download(s) could not be started', { timeout: 10_000 })
   })
 
-  test('admin media above the blob limit offers a download instead of a preview', async ({ page }) => {
+  test('admin video above the blob limit streams natively without duplicate download buttons', async ({ page }) => {
     await signInAsAdmin(page)
     await mockAdminApi(page)
     const hugeRow = {
       path: 'files/huge.mp4', owner: 'user-1', file_name: 'huge.mp4', display_name: 'huge.mp4', uploader: 'user-1', source: 'WebUI',
-      size_bytes: 7 * GIB, created_at: 1_775_100_100, expires_at: null, expired: false, content_type: 'video/mp4',
+      size_bytes: 177.7 * 1024 * 1024, created_at: 1_775_100_100, expires_at: null, expired: false, content_type: 'video/mp4',
     }
     const seen: string[] = []
+    let streamTokenMinted = false
     await page.route('**/auth/admin/uploads**', async (route) => {
-      if (route.request().url().includes('/content')) return route.fallback()
+      const url = route.request().url()
+      if (url.includes('/content') || url.includes('/stream-token')) return route.fallback()
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([hugeRow]) })
     })
-    await page.route('**/auth/admin/uploads/content?path=files%2Fhuge.mp4', async (route) => {
+    await page.route('**/auth/admin/uploads/stream-token', async (route) => {
       expect(route.request().headers().authorization).toBe('Bearer admin-jwt')
-      await rangedFile('video/mp4', Buffer.alloc(64), 7 * GIB, seen)(route)
+      streamTokenMinted = true
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ stream_token: '9999999999.abcd', expires_at: 9_999_999_999 }),
+      })
+    })
+    const TINY_VALID_MP4 = Buffer.from(
+      'AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMVbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAGQAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAj90cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAGQAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAABkAAAAAAABAAAAAAG3bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAoAAAABABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABYm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAASJzdGJsAAAAvnN0c2QAAAAAAAAAAQAAAK5hdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABFUxhdmM2MC4zMS4xMDIgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAANGF2Y0MBZAAK/+EAF2dkAAqs2V7ARAAAAwAEAAADAFA8SJZYAQAGaOvjyyLA/fj4AAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAN2QAADdkAAAABhzdHRzAAAAAAAAAAEAAAABAAAEAAAAABxzdHNjAAAAAAAAAAEAAAABAAAAAQAAAAEAAAAUc3RzegAAAAAAAALFAAAAAQAAABRzdGNvAAAAAAAAAAEAAANFAAAAYnVkdGEAAABabWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAtaWxzdAAAACWpdG9vAAAAHWRhdGEAAAABAAAAAExhdmY2MC4xNi4xMDAAAAAIZnJlZQAAAs1tZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzEwOCAzMWUxOWY5IC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyMyAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTEgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0zIGJfcHlyYW1pZD0yIGJfYWRhcHQ9MSBiX2JpYXM9MCBkaXJlY3Q9MSB3ZWlnaHRiPTEgb3Blbl9nb3A9MCB3ZWlnaHRwPTIga2V5aW50PTI1MCBrZXlpbnRfbWluPTEwIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj0yMy4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAAAD2WIhAA3//728P4FNlYEwQ==',
+      'base64',
+    )
+    await page.route('**/auth/admin/uploads/content?path=files%2Fhuge.mp4*', async (route) => {
+      const url = route.request().url()
+      if (url.includes('stream_token=9999999999.abcd')) {
+        const range = route.request().headers().range ?? ''
+        seen.push(range)
+        const match = range.match(/^bytes=(\d+)-(\d*)$/)
+        if (!match) throw new Error('Whole-file request for a large file')
+        const start = Number(match[1])
+        const end = match[2] ? Math.min(Number(match[2]), TINY_VALID_MP4.length - 1) : TINY_VALID_MP4.length - 1
+        await route.fulfill({
+          status: 206,
+          contentType: 'video/mp4',
+          headers: {
+            'content-range': `bytes ${start}-${end}/${TINY_VALID_MP4.length}`,
+            'accept-ranges': 'bytes',
+          },
+          body: TINY_VALID_MP4.subarray(start, end + 1),
+        })
+        return
+      }
+      expect(route.request().headers().authorization).toBe('Bearer admin-jwt')
+      await rangedFile('video/mp4', Buffer.alloc(64), Math.round(177.7 * 1024 * 1024), seen)(route)
     })
     await page.goto('/admin')
     await page.getByRole('button', { name: 'Uploads', exact: true }).click()
     await page.getByRole('button', { name: 'huge.mp4', exact: true }).click()
-    const tooLarge = page.getByTestId('preview-too-large')
-    await expect(tooLarge).toContainText('Too large to preview here')
-    await expect(tooLarge.getByRole('button', { name: 'Download file' })).toBeVisible()
-    expect(seen).toEqual(['bytes=0-15'])
+    const video = page.locator('video.preview-video')
+    await expect(video).toBeVisible()
+    await expect(video).toHaveAttribute('preload', 'metadata')
+    await expect(video).toHaveAttribute('src', /stream_token=9999999999\.abcd/)
+    await expect(page.getByText('Too large to preview here')).toHaveCount(0)
+    await expect(page.getByTestId('preview-too-large')).toHaveCount(0)
+    await expect(page.locator('.modal').getByRole('button', { name: /^Download/ })).toHaveCount(1)
+    expect(streamTokenMinted).toBe(true)
+    expect(seen[0]).toBe('bytes=0-15')
   })
 
   test('upload failures read as sentences rather than response bodies', async ({ page }) => {

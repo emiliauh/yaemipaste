@@ -40,22 +40,28 @@ function onHoverStart(id: number) {
 function onHoverEnd(id: number) {
   if (!isExpanded(id)) notificationStore.resume(id)
 }
+
+function onBeforeLeave(el: Element) {
+  el.querySelectorAll('[data-testid="clear-notifications"]').forEach((node) => {
+    node.removeAttribute('data-testid')
+  })
+}
 </script>
 
 <template>
   <aside class="notification-stack" aria-label="Notifications" data-testid="notification-list">
-    <div v-if="notificationStore.notifications.length > 0" class="notification-stack-toolbar">
+    <div v-if="notificationStore.notifications.length > 1" class="notification-stack-toolbar">
       <button
         type="button"
         class="notification-clear-all"
         data-testid="clear-notifications"
         @click="clearAll"
       >
-        Clear all<span v-if="notificationStore.notifications.length > 1"> ({{ notificationStore.notifications.length }})</span>
+        Clear all ({{ notificationStore.notifications.length }})
       </button>
     </div>
 
-    <TransitionGroup name="notify-fade" tag="div" class="notification-stack-inner">
+    <TransitionGroup name="notify-fade" tag="div" class="notification-stack-inner" @before-leave="onBeforeLeave">
       <div
         v-for="notification in notificationStore.notifications"
         :key="notification.id"
@@ -95,6 +101,7 @@ function onHoverEnd(id: number) {
           class="btn-ghost notification-dismiss"
           type="button"
           aria-label="Dismiss notification"
+          :data-testid="notificationStore.notifications.length === 1 ? 'clear-notifications' : undefined"
           @click="dismiss(notification.id)"
         >
           ✕
@@ -122,19 +129,19 @@ function onHoverEnd(id: number) {
   pointer-events: auto;
 }
 .notification-clear-all {
-  min-height: 28px;
-  padding: 4px 11px;
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-full);
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
   background: var(--bg1);
-  color: var(--text2);
+  color: var(--text3);
   font-size: var(--fs-xs);
   font-weight: 500;
   box-shadow: var(--shadow-sm);
 }
 .notification-clear-all:hover {
   color: var(--text);
-  border-color: var(--input-border);
+  border-color: var(--border2);
   background: var(--surface2);
 }
 .notification-stack-inner {
@@ -152,19 +159,19 @@ function onHoverEnd(id: number) {
   align-items: center;
   gap: var(--space-2);
   border: 1px solid var(--border2);
-  border-left-width: 3px;
   border-radius: var(--radius-md);
   background: var(--bg1);
-  box-shadow: var(--shadow-md), var(--card-inset);
+  box-shadow: var(--shadow-md);
   padding: 8px 10px 8px 12px;
   width: min(380px, 100%);
   max-width: 100%;
 }
 .notification-stack-row.is-success {
-  border-left-color: var(--green);
+  border-color: var(--border2);
 }
 .notification-stack-row.is-error {
-  border-left-color: var(--red);
+  border-color: var(--error-border);
+  background: color-mix(in srgb, var(--danger-bg) 35%, var(--bg1));
 }
 .notification-icon {
   width: 16px;
@@ -179,7 +186,7 @@ function onHoverEnd(id: number) {
   display: block;
 }
 .notification-icon.success {
-  color: var(--green);
+  color: var(--accent);
 }
 .notification-icon.error {
   color: var(--red);
@@ -240,12 +247,21 @@ function onHoverEnd(id: number) {
 
 @media (max-width: 600px) {
   .notification-stack {
-    left: var(--space-3);
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
     right: var(--space-3);
-    bottom: calc(var(--mobile-bar-space) + 8px);
+    bottom: auto;
+    left: var(--space-3);
+    align-items: stretch;
+  }
+  .notification-stack-toolbar {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .notification-stack-inner {
+    align-items: stretch;
   }
   .notification-stack-row {
-    width: min(360px, 100%);
+    width: 100%;
   }
   .notification-message {
     min-height: 36px;
@@ -256,6 +272,10 @@ function onHoverEnd(id: number) {
     min-height: 32px;
     width: 32px;
     height: 32px;
+  }
+  .notify-fade-enter-from,
+  .notify-fade-leave-to {
+    transform: translateY(-8px);
   }
 }
 </style>

@@ -1,6 +1,6 @@
 import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Query, Req, Res } from '@nestjs/common'
 import { compare, hash } from 'bcryptjs'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { basename, relative } from 'node:path'
 import type { Request, Response } from 'express'
@@ -16,6 +16,7 @@ const CONFIRM_DELETE_USER = 'DELETE USER'
 const CONFIRM_PURGE_UPLOADS = 'PURGE UPLOADS'
 const CONFIRM_PURGE_EXPIRED = 'PURGE EXPIRED'
 const MAX_CLAIM_TTL_SECONDS = 2_592_000
+const ADMIN_STREAM_TOKEN_TTL_SECONDS = 7_200
 
 function events(value: unknown): string[] {
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
@@ -347,14 +348,53 @@ export class AdminController {
     return this.storage.removeAdminFile(file)
   }
 
-  @Get('uploads/content')
-  uploadContent(@Req() request: Request, @Res() response: Response, @Query('path') path?: string) {
+  private signAdminStreamToken(canonicalPath: string, expiresAt: number): string {
+    return createHmac('sha256', `${this.auth.jwtSecret}:admin-stream`)
+      .update(`${expiresAt}\0${canonicalPath}`)
+      .digest('hex')
+  }
+
+  private verifyAdminStreamToken(token: string, canonicalPath: string): boolean {
+    const dot = token.indexOf('.')
+    if (dot <= 0) return false
+    const expRaw = token.slice(0, dot)
+    const sigHex = token.slice(dot + 1)
+    if (!/^\d+$/.test(expRaw) || !/^[a-f0-9]{64}$/i.test(sigHex)) return false
+    const expiresAt = Number(expRaw)
+    if (!Number.isSafeInteger(expiresAt) || expiresAt < nowSeconds()) return false
+    const expectedHex = this.signAdminStreamToken(canonicalPath, expiresAt)
+    return timingSafeEqual(Buffer.from(sigHex, 'hex'), Buffer.from(expectedHex, 'hex'))
+  }
+
+  @Post('uploads/stream-token')
+  @HttpCode(200)
+  createUploadStreamToken(@Req() request: Request, @Body() body: { path?: unknown }) {
     this.actor(request)
+    if (typeof body?.path !== 'string' || !body.path.trim()) throw apiError(400, 'path is required')
+    const file = this.storage.resolveAdminPath(body.path, false)
+    if (!existsSync(file) || !statSync(file).isFile()) throw apiError(404, 'File not found')
+    const canonicalPath = relative(this.storage.uploadRoot, file)
+    const expiresAt = nowSeconds() + ADMIN_STREAM_TOKEN_TTL_SECONDS
+    const streamToken = `${expiresAt}.${this.signAdminStreamToken(canonicalPath, expiresAt)}`
+    return { stream_token: streamToken, expires_at: expiresAt }
+  }
+
+  @Get('uploads/content')
+  uploadContent(@Req() request: Request, @Res() response: Response, @Query('path') path?: string, @Query('stream_token') streamToken?: string) {
     if (!path) throw apiError(400, 'path is required')
     const file = this.storage.resolveAdminPath(path, false)
+    const canonicalPath = relative(this.storage.uploadRoot, file)
+    if (request.headers.authorization) {
+      this.actor(request)
+    } else if (!streamToken || !this.verifyAdminStreamToken(streamToken, canonicalPath)) {
+      throw apiError(401, 'Unauthorized')
+    }
     if (!existsSync(file) || !statSync(file).isFile()) throw apiError(404, 'File not found')
     const name = basename(file)
-    response.set(safeRawFileHeaders(this.storage.contentType(name), name, false))
+    response.set({
+      ...safeRawFileHeaders(this.storage.contentType(name), name, false),
+      ...(streamToken ? { 'Referrer-Policy': 'no-referrer' } : {}),
+    })
     return streamFile(request, response, file)
   }
 

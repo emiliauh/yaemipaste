@@ -1,0 +1,86 @@
+import { describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+
+const REPO_ROOT = resolve(import.meta.dirname, '..', '..')
+
+function collectFiles(dir: string, exts = new Set(['.ts', '.tsx', '.js', '.jsx', '.vue', '.css', '.html'])): string[] {
+  const out: string[] = []
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry)
+    const stat = statSync(full)
+    if (stat.isDirectory()) {
+      out.push(...collectFiles(full, exts))
+    } else if (Array.from(exts).some((ext) => full.endsWith(ext))) {
+      out.push(full)
+    }
+  }
+  return out
+}
+
+describe('UI craft guardrails', () => {
+  test('contains zero em dashes across src, public, and index.html', () => {
+    const files = [
+      ...collectFiles(join(REPO_ROOT, 'src')),
+      ...collectFiles(join(REPO_ROOT, 'public')),
+      join(REPO_ROOT, 'index.html'),
+    ]
+    const offenders: string[] = []
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8')
+      if (text.includes('\u2014') || /&mdash;/i.test(text) || /\\u2014/i.test(text)) {
+        offenders.push(file)
+      }
+    }
+    assert.deepEqual(offenders, [], `Found forbidden em dash in: ${offenders.join(', ')}`)
+  })
+
+  test('contains zero green palette tokens or pill-dot status classes in src', () => {
+    const files = collectFiles(join(REPO_ROOT, 'src'))
+    const forbidden = [
+      /--green(?:-bg|-border)?\b/i,
+      /--success-border\b/i,
+      /#4ade80\b/i,
+      /#22c55e\b/i,
+      /#16a34a\b/i,
+      /#10b981\b/i,
+      /#146c35\b/i,
+      /#e7f6ec\b/i,
+      /#9bd4ae\b/i,
+      /\bstatus-dot\b/,
+      /\bstatus-badge\b/,
+    ]
+    const offenders: Array<{ file: string; match: string }> = []
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8')
+      for (const re of forbidden) {
+        const hit = text.match(re)
+        if (hit) offenders.push({ file, match: hit[0] })
+      }
+    }
+    assert.deepEqual(offenders, [], `Found forbidden green/pill tokens: ${JSON.stringify(offenders)}`)
+  })
+
+  test('StatusBadge is a plain inline label with no circle dots or full pill border-radius', () => {
+    const badgeSrc = readFileSync(join(REPO_ROOT, 'src', 'components', 'StatusBadge.vue'), 'utf8')
+    assert.equal(badgeSrc.includes('border-radius: var(--radius-full)'), false)
+    assert.equal(badgeSrc.includes('<circle'), false)
+    assert.equal(badgeSrc.includes('status-badge'), false)
+  })
+
+  test('Admin toggle controls render switches directly without redundant StatusBadge labels', () => {
+    const adminSrc = readFileSync(join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'utf8')
+    const toggleControlMatches = adminSrc.matchAll(/<div class="setting-toggle-control">([\s\S]*?)<\/div>/g)
+    for (const match of toggleControlMatches) {
+      assert.equal(match[1].includes('<StatusBadge'), false, 'Toggle switch must not include redundant StatusBadge')
+    }
+  })
+
+  test('FilePreview never blocks unencrypted videos with Too large to preview here or renders fallback Download duplicates', () => {
+    const previewSrc = readFileSync(join(REPO_ROOT, 'src', 'components', 'FilePreview.vue'), 'utf8')
+    assert.equal(previewSrc.includes('v-else-if="isImage && mediaTooLarge"'), true)
+    assert.equal(previewSrc.includes('preload="metadata"'), true)
+    assert.equal(previewSrc.includes('fallback-download'), false)
+  })
+})

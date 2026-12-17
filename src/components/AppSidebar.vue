@@ -91,7 +91,7 @@ function toggleCompactTheme() {
         <button
           type="button"
           class="brand-block"
-          :title="`${appName} — Go to Files (G F)`"
+          :title="`${appName} · Go to Files (G F)`"
           :aria-label="`${appName} home`"
           data-testid="sidebar-brand-home"
           @click="emit('select-files')"
@@ -248,7 +248,7 @@ function toggleCompactTheme() {
             class="account-chip"
             data-testid="sidebar-account"
             :class="{ active: accountActive }"
-            :title="`Account settings — ${account.name} (G P)`"
+            :title="`Account settings · ${account.name} (G P)`"
             :aria-label="'Open account settings for ' + account.name"
             :aria-current="accountActive ? 'page' : undefined"
             @click="emit('open-account')"
@@ -333,7 +333,7 @@ function toggleCompactTheme() {
           class="compact-account-btn"
           :class="{ active: accountActive }"
           data-testid="collapsed-account"
-          :title="`Account settings — ${account.name} (G P)`"
+          :title="`Account settings · ${account.name} (G P)`"
           :aria-label="'Open account settings for ' + account.name"
           :aria-current="accountActive ? 'page' : undefined"
           @click="emit('open-account')"
@@ -956,10 +956,34 @@ function toggleCompactTheme() {
     flex: none;
   }
 
+  .mobile-tabbar .nav-icon-avatar {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+    aspect-ratio: 1 / 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
   .nav-icon-avatar :deep(.avatar-tile) {
-    width: 20px;
-    height: 20px;
-    font-size: 9px;
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+    aspect-ratio: 1 / 1;
+    border-radius: 9999px;
+    flex-shrink: 0;
+    font-size: 10px;
+  }
+
+  .nav-icon-avatar :deep(.avatar-tile img) {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: 9999px;
   }
 
   .mobile-tab-label {

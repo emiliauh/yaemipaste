@@ -17,7 +17,7 @@ export const AVATAR_COLORS = [
   '#b45309',
   '#d97706',
   '#b91c1c',
-  '#15803d',
+  '#366356',
   '#1d4ed8',
   '#7c3aed',
   '#0f766e',

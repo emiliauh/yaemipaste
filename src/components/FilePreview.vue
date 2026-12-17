@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { browserFileUrl, downloadFileUrl, getAuthJwt, type PasteFile, fileUrl, formatBytes, publicFileUrl, publicRawFileUrl, shareUrl } from '../lib/api'
+import { adminUploadStreamUrl, browserFileUrl, downloadFileUrl, getAuthJwt, type PasteFile, fileUrl, formatBytes, publicFileUrl, publicRawFileUrl, shareUrl } from '../lib/api'
 import { useDialogFocusTrap } from '../lib/dialogFocus'
 import {
   BlobSpool,
@@ -428,6 +428,15 @@ async function readAdminMediaStream(response: Response, signal: AbortSignal): Pr
   return { encrypted: false, tooLarge: false, blob: await spool.finish(mimeType) }
 }
 
+function extractAdminContentPath(rawUrl: string): string {
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost'
+    return new URL(rawUrl, base).searchParams.get('path') ?? ''
+  } catch {
+    return ''
+  }
+}
+
 async function loadMediaPreview() {
   const request = ++mediaRequest
   mediaAbortController?.abort()
@@ -444,11 +453,11 @@ async function loadMediaPreview() {
   const controller = new AbortController()
   mediaAbortController = controller
 
-  // Admin content needs a Bearer header, which <img>/<video> cannot send.
-  // For files already known to exceed the blob cap, issue a 16-byte Range
-  // sniff instead of transferring gigabytes. Otherwise stream in a single fetch.
+  // Admin content requires authorization: probe the first 16 bytes for encryption,
+  // then stream videos of any size with a short-lived path-scoped stream token so
+  // the browser can issue native HTTP Range requests.
   try {
-    if ((props.file.file_size ?? 0) > BLOB_PREVIEW_MAX_BYTES) {
+    if (isVideo.value || (props.file.file_size ?? 0) > BLOB_PREVIEW_MAX_BYTES) {
       const probe = await sniffPayload(url.value, { headers: contentHeaders(), signal: controller.signal })
       if (request !== mediaRequest) return
       if (!probe.ok) throw new Error('Could not load media preview')
@@ -456,8 +465,23 @@ async function loadMediaPreview() {
         detectedEncrypted.value = true
         return
       }
-      mediaTooLarge.value = true
-      return
+      if (isVideo.value) {
+        const adminPath = extractAdminContentPath(url.value)
+        try {
+          const streamUrl = await adminUploadStreamUrl(adminPath || props.file.file_name)
+          if (request !== mediaRequest) return
+          mediaUrl.value = streamUrl
+          return
+        } catch (streamError) {
+          if (request !== mediaRequest) return
+          if ((props.file.file_size ?? 0) > BLOB_PREVIEW_MAX_BYTES) {
+            throw streamError instanceof Error ? streamError : new Error('Could not load video preview')
+          }
+        }
+      } else {
+        mediaTooLarge.value = true
+        return
+      }
     }
 
     const response = await fetch(url.value, {
@@ -919,16 +943,15 @@ onBeforeUnmount(() => {
             :src="mediaUrl"
             :aria-label="`Video preview: ${name}`"
             controls
+            preload="metadata"
+            playsinline
             class="preview-video"
             @error="onMediaElementError"
           />
 
-          <div v-else-if="(isImage || isVideo) && mediaTooLarge" class="fallback-preview" data-testid="preview-too-large">
+          <div v-else-if="isImage && mediaTooLarge" class="fallback-preview" data-testid="preview-too-large">
             <div class="fallback-title">Too large to preview here</div>
-            <div class="fallback-meta">File size: {{ sizeLabel }}</div>
-            <button type="button" class="btn-primary fallback-download" @click="emit('download', props.file)">
-              Download file
-            </button>
+            <div class="fallback-meta">File size: {{ sizeLabel }}. Use Download below.</div>
           </div>
 
           <div v-else-if="(isImage || isVideo) && mediaError" class="fallback-preview media-error-card" role="alert">
@@ -936,9 +959,6 @@ onBeforeUnmount(() => {
             <div class="fallback-meta">{{ mediaError }}</div>
             <div class="media-error-actions">
               <button type="button" class="btn-secondary btn-sm" @click="retryMediaPreview">Retry</button>
-              <button type="button" class="btn-primary btn-sm fallback-download" @click="emit('download', props.file)">
-                Download file
-              </button>
             </div>
           </div>
 
@@ -982,10 +1002,7 @@ onBeforeUnmount(() => {
 
           <div v-else class="fallback-preview">
             <div class="fallback-title">{{ props.tooLarge ? 'Too large to preview here' : 'No inline preview available' }}</div>
-            <div class="fallback-meta">File size: {{ sizeLabel }}</div>
-            <button type="button" class="btn-primary fallback-download" @click="emit('download', props.file)">
-              Download file
-            </button>
+            <div class="fallback-meta">File size: {{ sizeLabel }}. Use Download below.</div>
           </div>
         </div>
 
@@ -1182,8 +1199,10 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-md);
 }
 .preview-video {
+  width: min(760px, 84vw);
   max-width: 100%;
   max-height: 70vh;
+  background: #000;
   border-radius: var(--radius-md);
 }
 .text-preview-shell {
@@ -1308,11 +1327,6 @@ onBeforeUnmount(() => {
 .fallback-meta {
   font-size: var(--fs-sm);
   color: var(--text2);
-}
-.fallback-download {
-  font-size: var(--fs-sm);
-  border-radius: var(--radius-sm);
-  text-decoration: none;
 }
 .password-modal {
   width: min(440px, 100%);
@@ -1565,6 +1579,7 @@ onBeforeUnmount(() => {
   }
   .preview-img,
   .preview-video {
+    width: 100%;
     max-height: 50vh;
   }
   .fallback-preview {

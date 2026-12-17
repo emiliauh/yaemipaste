@@ -1,7 +1,7 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
-  /* ── Dark Theme (Default) — Warm Stone Charcoal + Honey Amber ── */
+  /* Dark Theme (Default): Warm Stone Charcoal + Honey Amber */
   --bg:               #0e0c0b;
   --surface:          #13110f;
   --bg1:              #171412;
@@ -31,10 +31,6 @@
   --checked-bg:       #2a200e;
 
   /* Semantic Status Tokens */
-  --green:            #4ade80;
-  --green-bg:         #12261b;
-  --green-border:     #1f5c3a;
-  --success-border:   var(--green-border);
   --red:              #f87171;
   --red-h:            #fca5a5;
   --red-solid:        #dc2626;
@@ -148,10 +144,6 @@
   --accent-soft:      color-mix(in srgb, var(--accent) 9%, var(--bg2));
   --checked-bg:       #fef3dc;
 
-  --green:            #146c35;
-  --green-bg:         #e7f6ec;
-  --green-border:     #9bd4ae;
-  --success-border:   var(--green-border);
   --red:              #b91c1c;
   --red-h:            #991b1b;
   --red-solid:        #dc2626;
@@ -466,6 +458,13 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 .btn-orange:hover:not(:disabled) {
   background: var(--primary-action-h);
 }
+.btn-primary:disabled,
+.btn-orange:disabled {
+  background: var(--bg3);
+  border-color: var(--border);
+  color: var(--text3);
+  opacity: 1;
+}
 
 /* Secondary: crisp bordered card surface. */
 .btn-secondary {
@@ -557,9 +556,9 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 .card {
   background: var(--bg1);
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   padding: var(--space-5);
-  box-shadow: var(--shadow-sm), var(--card-inset);
+  box-shadow: none;
 }
 
 .upload-panel,

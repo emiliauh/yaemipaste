@@ -1691,11 +1691,12 @@ async function buildPreview(f: PasteFile, x = 0, y = 0, signal?: AbortSignal): P
         loading: false,
       }
     }
+    if (kind === 'video') return streamedPreview()
     if (f.file_size > BLOB_PREVIEW_MAX_BYTES) return streamedPreview()
     const response = await fetchPreviewPayload()
     const rawBlob = await response.blob()
     const rawType = response.headers.get('content-type')
-      || (kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : 'application/octet-stream')
+      || (kind === 'image' ? 'image/*' : 'application/octet-stream')
     const safeType = sanitizeDecryptedMimeType(rawType, 'preview')
     const payload = rawBlob.type === safeType ? rawBlob : new Blob([rawBlob], { type: safeType })
     const metadata = {
@@ -1860,7 +1861,7 @@ async function openPreview(f: PasteFile) {
     url: '',
     ownsUrl: false,
     name: previewName(f),
-    type: isImage(previewName(f)) ? 'image/*' : 'application/octet-stream',
+    type: isImage(previewName(f)) ? 'image/*' : isVideo(previewName(f)) ? 'video/*' : 'application/octet-stream',
     x: 0,
     y: 0,
     loading: true,
@@ -2555,6 +2556,19 @@ onBeforeUnmount(() => {
                         <span v-if="displayExtension(f)" class="filename-ext">{{ displayExtension(f) }}</span>
                       </span>
                     </button>
+                    <div class="mobile-row-meta">
+                      <span>{{ formatBytes(f.file_size) }}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{{ f.expires_at ? formatTimestamp(f.expires_at) : 'Never' }}</span>
+                      <template v-if="isPinned(f.file_name)">
+                        <span aria-hidden="true">·</span>
+                        <span class="mobile-meta-accent">Pinned</span>
+                      </template>
+                      <template v-if="isEncryptedFile(f)">
+                        <span aria-hidden="true">·</span>
+                        <span :class="isPasswordEncryptedFile(f) ? 'mobile-meta-warn' : ''">{{ isPasswordEncryptedFile(f) ? 'Password' : 'Encrypted' }}</span>
+                      </template>
+                    </div>
                   </div>
                 </td>
                 <td class="size">{{ formatBytes(f.file_size) }}</td>
@@ -3044,11 +3058,11 @@ onBeforeUnmount(() => {
 }
 
 .history-panel {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: var(--space-4);
-  background: var(--surface);
-  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  overflow: visible;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -3118,8 +3132,8 @@ onBeforeUnmount(() => {
   display: inline-flex;
   padding: 2px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-full);
-  background: var(--bg);
+  border-radius: var(--radius-sm);
+  background: var(--bg1);
 }
 
 .page-size-btn {
@@ -3127,7 +3141,7 @@ onBeforeUnmount(() => {
   min-height: 28px;
   padding: 2px 10px;
   border: 0;
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--text2);
   font-size: var(--fs-xs);
@@ -3180,7 +3194,7 @@ onBeforeUnmount(() => {
   min-height: 26px;
   padding: 2px 10px;
   border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
@@ -3375,7 +3389,7 @@ onBeforeUnmount(() => {
 .table-wrap {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--bg);
+  background: var(--bg1);
   overflow: hidden;
 }
 
@@ -3480,8 +3494,14 @@ onBeforeUnmount(() => {
 
 .name-cell-inner {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
   min-width: 0;
+}
+
+.mobile-row-meta {
+  display: none;
 }
 
 .filename {
@@ -3528,8 +3548,8 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 4px;
   padding: 1px 6px;
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-full);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
   background: var(--bg2);
   color: var(--text2);
   font-family: var(--font);
@@ -3795,8 +3815,8 @@ onBeforeUnmount(() => {
 
 @media (max-width: 600px) {
   .history-panel {
-    border-radius: var(--radius-md);
-    padding: var(--space-3);
+    border-radius: 0;
+    padding: 0;
   }
 
   .skeleton-row {
@@ -3830,12 +3850,32 @@ onBeforeUnmount(() => {
     grid-template-columns: 1fr 1fr;
   }
 
-  .enc-badge-label {
+  .file-icon,
+  .pin-indicator,
+  .enc-badge {
     display: none;
   }
 
-  .enc-badge {
-    padding: 2px 4px;
+  .mobile-row-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    color: var(--text3);
+    font-family: var(--font);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+  }
+
+  .mobile-meta-accent {
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .mobile-meta-warn {
+    color: var(--amber);
+    font-weight: 500;
   }
 
   .file-table {
@@ -3854,10 +3894,10 @@ onBeforeUnmount(() => {
 
   .file-table thead tr {
     display: grid;
-    grid-template-columns: 40px minmax(0, 1fr) 116px;
+    grid-template-columns: 36px minmax(0, 1fr) 116px;
     column-gap: var(--space-2);
-    padding: 0 var(--space-2);
-    background: color-mix(in srgb, var(--bg1) 70%, var(--bg));
+    padding: 0 8px;
+    background: color-mix(in srgb, var(--bg2) 55%, var(--bg1));
     border-bottom: 0;
   }
 
@@ -3905,13 +3945,13 @@ onBeforeUnmount(() => {
 
   .file-table tr.file-row {
     display: grid;
-    grid-template-columns: 40px minmax(0, 1fr) 116px;
+    grid-template-columns: 36px minmax(0, 1fr) 116px;
     column-gap: var(--space-2);
     align-items: center;
-    min-height: 56px;
-    padding: var(--space-2);
+    min-height: 60px;
+    padding: 10px 8px;
     border-bottom: 1px solid var(--border);
-    background: var(--bg);
+    background: var(--bg1);
     transition: background var(--duration-fast) var(--ease-out);
   }
 
@@ -3947,7 +3987,7 @@ onBeforeUnmount(() => {
   .file-table tr.file-row td.select-col {
     grid-column: 1;
     grid-row: 1;
-    width: 40px;
+    width: 36px;
     align-self: center;
   }
 
@@ -3994,19 +4034,19 @@ onBeforeUnmount(() => {
 
   .file-table tr.pinned-section-row {
     display: grid;
-    grid-template-columns: 40px minmax(0, 1fr) 116px;
+    grid-template-columns: 36px minmax(0, 1fr) 116px;
     column-gap: var(--space-2);
     align-items: center;
     min-height: 28px;
-    padding: 0 var(--space-2);
-    background: var(--bg1);
+    padding: 0 8px;
+    background: var(--bg2);
   }
 
   .file-table tr.pinned-section-row td {
     display: block;
     grid-column: 2 / -1;
     height: auto;
-    padding: 0 var(--space-3) !important;
+    padding: 0 !important;
     border: 0 !important;
     background: transparent;
   }
@@ -4019,6 +4059,7 @@ onBeforeUnmount(() => {
   .pagination {
     justify-content: space-between;
     gap: var(--space-2);
+    padding: var(--space-3);
     font-size: var(--fs-xs);
   }
 }

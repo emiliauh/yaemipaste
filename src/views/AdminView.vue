@@ -273,6 +273,16 @@ function updateAdminTabsScrollState() {
   adminTabsCanScrollRight.value = scrollLeft < maxScrollLeft - 2
 }
 
+function centerActiveAdminTab() {
+  const container = adminTabsScroll.value
+  if (!container) return
+  const activeBtn = container.querySelector<HTMLElement>('button.active')
+  if (activeBtn) {
+    activeBtn.scrollIntoView({ inline: 'center', block: 'nearest' })
+  }
+  updateAdminTabsScrollState()
+}
+
 function scrollAdminTabs(direction: -1 | 1) {
   const element = adminTabsScroll.value
   if (!element) return
@@ -285,6 +295,7 @@ function scrollAdminTabs(direction: -1 | 1) {
 
 watch(() => route.params.section, () => {
   tab.value = tabFromRoute()
+  void nextTick(centerActiveAdminTab)
 }, { immediate: true })
 
 function openAccentDialog() { accentDialogOpen.value = true }
@@ -311,10 +322,6 @@ const failedWebhookDeliveryCount = computed(() => {
   if (Array.isArray(raw)) return raw.length
   return typeof raw === 'number' ? raw : 0
 })
-const hasFailedWebhookDeliveries = computed(() => (
-  (Array.isArray(deliveries.value) ? deliveries.value : []).some((delivery) => delivery.status === 'failed')
-  || failedWebhookDeliveryCount.value > 0
-))
 
 function tabCount(item: AdminTab): number | null {
   if (item === 'Users') {
@@ -355,7 +362,7 @@ function lastDeliverySummary(webhookId: number): { text: string; tone: 'delivere
 }
 
 function webhookEndpointLabel(webhookId: number | null): { label: string; title?: string } {
-  if (webhookId == null) return { label: '—' }
+  if (webhookId == null) return { label: '-' }
   const hook = webhooks.value.find((item) => item.id === webhookId)
   if (!hook) return { label: `Endpoint #${webhookId}` }
   try {
@@ -383,7 +390,7 @@ function deliveryStatusLabel(status: string): string {
 function deliveryResultText(delivery: WebhookDelivery): string {
   if (delivery.error) return delivery.error
   if (delivery.status_code !== null && delivery.status_code !== undefined) return `HTTP ${delivery.status_code}`
-  return '—'
+  return '-'
 }
 
 function toggleFormEvent(eventValue: string, checked: boolean) {
@@ -779,7 +786,7 @@ function downloadPreviewUpload() {
 
 function ts(value: number | string | null | undefined): string {
   const formatted = formatTimestamp(value)
-  return formatted === 'N/A' ? '—' : formatted
+  return formatted === 'N/A' ? '-' : formatted
 }
 
 function requestConfirmation(request: ConfirmationRequest) {
@@ -1380,7 +1387,7 @@ watch(pagedUploads, (nextUploads) => {
 })
 
 onMounted(() => {
-  void nextTick(updateAdminTabsScrollState)
+  void nextTick(centerActiveAdminTab)
   void refreshPublicSettings()
   const activeScope = tabToScope(tab.value)
   if (!loadedScopes.value.has(activeScope)) {
@@ -1460,12 +1467,6 @@ onBeforeUnmount(() => {
               @click="selectTab(item)"
             >
               <span>{{ item }}</span>
-              <span
-                v-if="item === 'Webhooks' && hasFailedWebhookDeliveries"
-                class="tab-alert-dot"
-                aria-hidden="true"
-                title="Failed webhook deliveries"
-              ></span>
               <span v-if="tabCount(item) !== null" class="tab-count" aria-hidden="true">{{ tabCount(item) }}</span>
             </button>
           </nav>
@@ -1666,7 +1667,7 @@ onBeforeUnmount(() => {
                           <input v-model="newUser.is_admin" type="checkbox" />
                           <span>Grant administrator permissions</span>
                         </label>
-                        <button class="btn-primary" type="submit" :disabled="actionBusy">
+                        <button class="btn-primary form-submit-btn" type="submit" :disabled="actionBusy">
                           {{ actionBusy ? 'Creating…' : 'Create user' }}
                         </button>
                       </template>
@@ -1690,7 +1691,7 @@ onBeforeUnmount(() => {
                           </div>
                         </div>
                         <p class="subtle token-help">This token can be used once to create one account.</p>
-                        <button class="btn-primary" type="submit" :disabled="actionBusy">
+                        <button class="btn-primary form-submit-btn" type="submit" :disabled="actionBusy">
                           {{ actionBusy ? 'Generating…' : 'Generate token' }}
                         </button>
                       </template>
@@ -1753,19 +1754,23 @@ onBeforeUnmount(() => {
                         <td class="user-name-cell" data-label="User">
                           <div class="user-name-row">
                             <span>{{ user.username }}</span>
-                            <StatusBadge v-if="isCurrentUser(user.username)" variant="neutral" label="You" />
+                            <span v-if="isCurrentUser(user.username)" class="user-self-tag">(you)</span>
                           </div>
                           <div class="subtle">{{ user.upload_token_preview ? 'token configured' : 'no token' }}</div>
                         </td>
                         <td data-label="Role">
-                          <StatusBadge :variant="user.is_admin ? 'enabled' : 'neutral'" :label="user.is_admin ? 'Admin' : 'Member'" />
+                          <span class="user-role-text" :class="{ 'is-admin': user.is_admin }">
+                            {{ user.is_admin ? 'Admin' : 'Member' }}
+                          </span>
                         </td>
                         <td data-label="Status">
-                          <StatusBadge
-                            :variant="user.suspended_at ? 'error' : 'enabled'"
-                            :label="user.suspended_at ? 'Suspended' : 'Active'"
+                          <span
+                            class="user-status-text"
+                            :class="user.suspended_at ? 'is-suspended' : 'is-active'"
                             :title="user.suspended_at ? `Suspended ${ts(user.suspended_at)}` : undefined"
-                          />
+                          >
+                            {{ user.suspended_at ? 'Suspended' : 'Active' }}
+                          </span>
                         </td>
                         <td class="user-uploads-cell" data-label="Uploads">{{ user.upload_count }}</td>
                         <td data-label="Storage">{{ formatBytes(user.disk_usage_bytes) }}</td>
@@ -2204,10 +2209,6 @@ onBeforeUnmount(() => {
                         <small>When disabled, visitors can still sign in but cannot create accounts.</small>
                       </div>
                       <div class="setting-toggle-control">
-                        <StatusBadge
-                          :variant="settingsForm.registration_enabled ? 'enabled' : 'disabled'"
-                          :label="settingsForm.registration_enabled ? 'Enabled' : 'Disabled'"
-                        />
                         <button
                           type="button"
                           class="toggle-switch"
@@ -2227,10 +2228,6 @@ onBeforeUnmount(() => {
                         <small>Allow passkey registration and passwordless login for supported browsers.</small>
                       </div>
                       <div class="setting-toggle-control">
-                        <StatusBadge
-                          :variant="settingsForm.passkeys_enabled ? 'enabled' : 'disabled'"
-                          :label="settingsForm.passkeys_enabled ? 'Enabled' : 'Disabled'"
-                        />
                         <button
                           type="button"
                           class="toggle-switch"
@@ -2250,10 +2247,6 @@ onBeforeUnmount(() => {
                         <small>Require Cloudflare Turnstile verification before account login.</small>
                       </div>
                       <div class="setting-toggle-control">
-                        <StatusBadge
-                          :variant="settingsForm.turnstile_enabled ? 'enabled' : 'disabled'"
-                          :label="settingsForm.turnstile_enabled ? 'Enabled' : 'Disabled'"
-                        />
                         <button
                           type="button"
                           class="toggle-switch"
@@ -2267,7 +2260,7 @@ onBeforeUnmount(() => {
                       </div>
                     </div>
 
-                    <div v-if="settingsForm.turnstile_enabled" class="settings-fields span-2">
+                    <div v-if="settingsForm.turnstile_enabled" class="settings-fields turnstile-keys-fields span-2">
                       <label class="turnstile-key-field">
                         <span>Turnstile site key</span>
                         <small>Public site key shown in the browser.</small>
@@ -2276,14 +2269,14 @@ onBeforeUnmount(() => {
                       <label class="turnstile-key-field">
                         <span class="turnstile-secret-label-row">
                           <span>Turnstile secret key</span>
-                          <StatusBadge v-if="settings.turnstile_secret_configured === 'true'" variant="enabled" label="Configured" />
+                          <span v-if="settings.turnstile_secret_configured === 'true'" class="field-meta-note">Configured</span>
                         </span>
                         <small>Private server verification key. It is never displayed after saving.</small>
                         <input
                           v-model="settingsForm.turnstile_secret_key"
                           type="password"
                           autocomplete="new-password"
-                          :placeholder="settings.turnstile_secret_configured === 'true' ? 'Enter a new secret key to replace the saved key' : 'Enter Cloudflare Turnstile secret key'"
+                          :placeholder="settings.turnstile_secret_configured === 'true' ? 'Replace saved secret key' : 'Enter Cloudflare Turnstile secret key'"
                         />
                       </label>
                     </div>
@@ -2364,10 +2357,6 @@ onBeforeUnmount(() => {
                     <small>Send selected events as soon as this endpoint is saved.</small>
                   </div>
                   <div class="setting-toggle-control">
-                    <StatusBadge
-                      :variant="webhookForm.enabled ? 'enabled' : 'disabled'"
-                      :label="webhookForm.enabled ? 'Enabled' : 'Disabled'"
-                    />
                     <button
                       type="button"
                       class="toggle-switch"
@@ -2381,7 +2370,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <button
-                  class="btn-primary"
+                  class="btn-primary form-submit-btn"
                   type="submit"
                   :disabled="!webhookForm.url.trim() || !webhookEventsList.length || actionBusy"
                 >
@@ -2411,7 +2400,7 @@ onBeforeUnmount(() => {
                             :variant="hook.enabled ? 'enabled' : 'disabled'"
                             :label="hook.enabled ? 'Enabled' : 'Disabled'"
                           />
-                          <span v-if="!hook.enabled" class="webhook-paused-note">Paused — events will not be sent</span>
+                          <span v-if="!hook.enabled" class="webhook-paused-note">Paused. Events will not be sent.</span>
                           <span class="webhook-signing" :class="hook.secret_configured ? 'is-signed' : 'is-unsigned'">
                             {{ hook.secret_configured ? `Signed (${hook.secret_preview || 'configured'})` : 'Unsigned' }}
                           </span>
@@ -2520,10 +2509,6 @@ onBeforeUnmount(() => {
                           <small>Control whether events are delivered to this URL.</small>
                         </div>
                         <div class="setting-toggle-control">
-                          <StatusBadge
-                            :variant="editWebhookForm.enabled ? 'enabled' : 'disabled'"
-                            :label="editWebhookForm.enabled ? 'Enabled' : 'Disabled'"
-                          />
                           <button
                             type="button"
                             class="toggle-switch"
@@ -2633,11 +2618,11 @@ onBeforeUnmount(() => {
                       <td data-label="Time">{{ ts(entry.created_at) }}</td>
                       <td data-label="Actor">{{ entry.actor ?? 'system' }}</td>
                       <td data-label="Action">{{ entry.action }}</td>
-                      <td data-label="Target">{{ entry.target ?? '—' }}</td>
+                      <td data-label="Target">{{ entry.target ?? '-' }}</td>
                       <td data-label="Status">
                         <StatusBadge :variant="auditStatusVariant(entry.status)" :label="auditStatusLabel(entry.status)" />
                       </td>
-                      <td data-label="Reason">{{ entry.reason ?? '—' }}</td>
+                      <td data-label="Reason">{{ entry.reason ?? '-' }}</td>
                     </tr>
                   </tbody>
                 </table>
@@ -2803,19 +2788,19 @@ onBeforeUnmount(() => {
   left: 12px;
   right: 12px;
   bottom: 0;
-  height: 3px;
-  border-radius: var(--radius-full);
+  height: 2px;
+  border-radius: 2px;
   background: var(--accent);
 }
 .tab-count {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 20px;
+  min-width: 18px;
   height: 18px;
-  padding: 0 6px;
-  border-radius: var(--radius-full);
-  background: color-mix(in srgb, var(--surface2) 85%, transparent);
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bg2);
   color: var(--text3);
   font-size: 11px;
   font-weight: 500;
@@ -2823,13 +2808,6 @@ onBeforeUnmount(() => {
 }
 .admin-tabs button.active .tab-count {
   color: var(--text2);
-}
-.tab-alert-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--red);
-  flex: none;
 }
 .admin-tabs-scroll-button {
   display: inline-flex;
@@ -2956,6 +2934,10 @@ onBeforeUnmount(() => {
   display: grid;
   gap: var(--space-3);
 }
+.form-submit-btn {
+  justify-self: start;
+  min-width: 156px;
+}
 .create-user-card {
   display: grid;
   gap: var(--space-3);
@@ -3049,6 +3031,32 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: var(--space-2);
 }
+.user-self-tag {
+  color: var(--text3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+}
+.user-role-text {
+  color: var(--text2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+.user-role-text.is-admin {
+  color: var(--text);
+  font-weight: 600;
+}
+.user-status-text {
+  color: var(--text2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+.user-status-text.is-active {
+  color: var(--text);
+}
+.user-status-text.is-suspended {
+  color: var(--red);
+  font-weight: 600;
+}
 .user-actions {
   display: inline-flex;
   align-items: center;
@@ -3120,8 +3128,8 @@ onBeforeUnmount(() => {
   gap: clamp(var(--space-4), 5vw, var(--space-7));
   padding: clamp(var(--space-4), 3vw, var(--space-6));
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--surface) 92%, var(--bg));
+  border-radius: var(--radius-md);
+  background: var(--bg1);
 }
 .settings-group-heading {
   display: flex;
@@ -3170,16 +3178,26 @@ onBeforeUnmount(() => {
   margin-top: var(--space-2);
   background: color-mix(in srgb, var(--bg2) 78%, var(--surface));
 }
+.turnstile-keys-fields {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
 .turnstile-key-field {
   display: grid;
   grid-template-rows: auto minmax(calc(1.45em * 2), auto) auto;
   align-content: start;
 }
-.turnstile-secret-label-row {
-  display: inline-flex;
+.settings-fields label > span.turnstile-secret-label-row {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: var(--space-2);
-  flex-wrap: wrap;
+  width: 100%;
+}
+.field-meta-note {
+  color: var(--text3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
 }
 .setting-slider-heading {
   display: flex;
@@ -3324,10 +3342,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--bg1) 70%, transparent);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
 }
 .setting-toggle-copy {
   min-width: 0;
@@ -3355,28 +3372,32 @@ onBeforeUnmount(() => {
   position: relative;
   display: inline-flex;
   align-items: center;
-  width: 42px;
-  height: 24px;
+  width: 40px;
+  min-width: 40px;
+  height: 22px;
+  min-height: 22px;
   padding: 2px;
-  border: 1px solid var(--border2);
+  box-sizing: border-box;
+  border: 1px solid var(--input-border);
   border-radius: var(--radius-full);
-  background: var(--bg2);
+  background: var(--bg3);
   transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
 }
 .toggle-switch[aria-checked="true"] {
-  border-color: var(--green-border);
-  background: var(--green);
+  border-color: var(--accent);
+  background: var(--accent);
 }
 .toggle-switch-thumb {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
-  background: var(--text);
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
   transition: transform var(--duration-fast) var(--ease-out);
 }
 .toggle-switch[aria-checked="true"] .toggle-switch-thumb {
   transform: translateX(18px);
-  background: #0c120d;
+  background: #ffffff;
 }
 .toggle-switch:focus-visible {
   outline: 2px solid var(--accent);
@@ -3416,9 +3437,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  padding: var(--space-3) 0 0;
+  border-top: 1px solid var(--border);
 }
 .branding-field-copy {
   display: grid;
@@ -3548,13 +3568,11 @@ onBeforeUnmount(() => {
 }
 .webhook-endpoint.is-enabled {
   background: var(--bg1);
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--green);
+  border: 1px solid var(--border2);
 }
 .webhook-endpoint.is-disabled {
   background: var(--bg);
   border: 1px dashed var(--border2);
-  border-left: 3px solid var(--border2);
 }
 .webhook-endpoint-row {
   display: flex;
@@ -3567,7 +3585,6 @@ onBeforeUnmount(() => {
   display: grid;
   gap: var(--space-2);
 }
-.webhook-endpoint-topline,
 .webhook-event-list,
 .webhook-endpoint-actions {
   display: flex;
@@ -3575,42 +3592,48 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: var(--space-2);
 }
+.webhook-endpoint-topline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
 .webhook-paused-note {
   color: var(--text2);
   font-size: 12px;
   font-weight: 500;
 }
 .webhook-signing,
-.webhook-event-chip,
 .webhook-last-delivery {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 24px;
-  padding: 3px 9px;
-  border-radius: var(--radius-full);
   font-size: var(--fs-xs);
   white-space: nowrap;
 }
 .webhook-signing {
   color: var(--text2);
-  background: color-mix(in srgb, var(--surface2) 72%, transparent);
 }
 .webhook-signing.is-signed { color: var(--accent); }
 .webhook-signing.is-unsigned { color: var(--text3); }
 .webhook-last-delivery {
   color: var(--text2);
-  background: color-mix(in srgb, var(--surface2) 55%, transparent);
 }
-.webhook-last-delivery.tone-delivered { color: var(--green); }
+.webhook-last-delivery.tone-delivered { color: var(--text); font-weight: 500; }
 .webhook-last-delivery.tone-failed { color: var(--red); }
 .webhook-last-delivery.tone-pending { color: var(--amber); }
 .webhook-last-delivery.tone-empty { color: var(--text3); }
 
 .webhook-event-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
   color: var(--text2);
-  border: 1px solid color-mix(in srgb, var(--border2) 70%, transparent);
-  background: transparent;
+  border: 1px solid var(--border);
+  background: var(--bg2);
 }
 .webhook-endpoint.is-disabled .webhook-event-chip {
   border-style: dashed;
@@ -3764,7 +3787,7 @@ onBeforeUnmount(() => {
 .select-all-pages {
   padding: var(--space-1) var(--space-2);
   border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 .select-all-pages:hover:not(:disabled) {
@@ -4205,8 +4228,10 @@ onBeforeUnmount(() => {
     grid-template-columns: auto minmax(0, 1fr);
   }
   .registration-token-heading-actions {
-    align-items: flex-end;
-    flex-direction: column;
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
     gap: var(--space-2);
   }
   .registration-token-badge {
@@ -4253,14 +4278,24 @@ onBeforeUnmount(() => {
   .settings-fields {
     grid-template-columns: 1fr;
   }
+  .form-submit-btn {
+    justify-self: stretch;
+    width: 100%;
+  }
   .setting-toggle-row,
-  .webhook-enable-row,
+  .webhook-enable-row {
+    flex-direction: row;
+    align-items: center;
+  }
   .branding-field {
     flex-direction: column;
     align-items: stretch;
   }
+  .upload-access-toggle {
+    width: 100%;
+  }
   .setting-toggle-control {
-    justify-content: space-between;
+    justify-content: flex-end;
   }
   .branding-accent-btn,
   .branding-logo-btn {
@@ -4476,7 +4511,7 @@ onBeforeUnmount(() => {
     padding: var(--space-3);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
-    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    background: var(--bg1);
   }
   .users-table td {
     min-width: 0;
@@ -4489,6 +4524,7 @@ onBeforeUnmount(() => {
   }
   .users-table td[data-label]:not(.user-name-cell):not(.user-actions-cell) {
     display: grid;
+    justify-items: start;
     gap: 2px;
     color: var(--text2);
     font-size: var(--fs-sm);
