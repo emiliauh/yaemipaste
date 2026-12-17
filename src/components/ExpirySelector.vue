@@ -290,10 +290,7 @@ onBeforeUnmount(() => {
           @focus="activeIndex = boundedOptions.length"
           @click="choose(foreverOption.value, true)"
         >
-          <span class="expiry-option-copy">
-            <span class="expiry-option-label">{{ foreverOption.label }}</span>
-            <span class="expiry-option-sub">No auto-delete</span>
-          </span>
+          <span class="expiry-option-label">{{ foreverOption.label }}</span>
           <svg v-if="foreverOption.value === model" class="expiry-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="20 6 9 17 4 12" />
           </svg>
@@ -465,21 +462,8 @@ onBeforeUnmount(() => {
   color: var(--amber);
 }
 
-.expiry-option-copy {
-  display: grid;
-  gap: 1px;
-  min-width: 0;
-}
-
 .expiry-option-label {
   line-height: 1.25;
-}
-
-.expiry-option-sub {
-  font-size: var(--fs-xs);
-  font-weight: 400;
-  color: var(--text2);
-  line-height: 1.2;
 }
 
 @media (max-width: 640px) {

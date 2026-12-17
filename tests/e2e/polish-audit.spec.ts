@@ -1259,7 +1259,19 @@ test.describe('polish & audit verification', () => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ path: 'tok/sample.txt', owner: 'audit-admin', size_bytes: 42, created_at: 1_775_000_000, expires_at: null, expired: false }]) })
     })
     await page.route('**/auth/admin/settings', async (route) => {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ app_name: 'yaemipaste', public_title: 'yaemipaste' }) })
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          app_name: 'yaemipaste',
+          public_title: 'yaemipaste',
+          file_size_limit_bytes: '0',
+          file_size_limit_unlimited: 'true',
+          turnstile_enabled: 'true',
+          turnstile_site_key: '0x4AAAAAAC-test',
+          turnstile_secret_configured: 'true',
+        }),
+      })
     })
     await page.route('**/auth/admin/webhooks', async (route) => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
@@ -1338,6 +1350,42 @@ test.describe('polish & audit verification', () => {
     await assertRoundedTableSurfaces('desktop /admin/webhooks')
     await page.goto('/admin/audit', { waitUntil: 'networkidle' })
     await assertRoundedTableSurfaces('desktop /admin/audit')
+
+    // Check aligned Turnstile key inputs, InfoTip tooltips, and single Unlimited readout on /admin/settings
+    await page.goto('/admin/settings', { waitUntil: 'networkidle' })
+    await assertNoDanglingAriaDescribedBy('desktop /admin/settings')
+
+    const sliderBlock = page.locator('.setting-slider')
+    const unlimitedSwitch = sliderBlock.getByRole('switch', { name: 'Unlimited' })
+    await expect(unlimitedSwitch).toHaveAttribute('aria-checked', 'true')
+    const sliderTextUnlimited = await sliderBlock.innerText()
+    expect((sliderTextUnlimited.match(/\bUnlimited\b/g) ?? []).length).toBe(1)
+    await expect(page.getByTestId('file-limit-body')).toHaveCount(0)
+
+    await unlimitedSwitch.click()
+    await expect(unlimitedSwitch).toHaveAttribute('aria-checked', 'false')
+    await expect(page.getByTestId('file-limit-body')).toBeVisible()
+    await expect(sliderBlock.locator('.range-labels')).not.toContainText('Unlimited')
+
+    const siteKeyBox = await page.locator('#setting-turnstile-site-key').boundingBox()
+    const secretKeyBox = await page.locator('#setting-turnstile-secret-key').boundingBox()
+    expect(siteKeyBox).not.toBeNull()
+    expect(secretKeyBox).not.toBeNull()
+    expect(Math.abs(siteKeyBox!.y - secretKeyBox!.y)).toBeLessThanOrEqual(1)
+
+    const turnstileTipTrigger = page.getByTestId('tip-turnstile-secret')
+    await turnstileTipTrigger.click()
+    await expect(page.getByRole('tooltip')).toContainText('Write-only and not shown after saving.')
+    await assertNoDanglingAriaDescribedBy('desktop /admin/settings with tooltip open')
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('tooltip')).toHaveCount(0)
+
+    await page.goto('/account-settings', { waitUntil: 'networkidle' })
+    await assertNoDanglingAriaDescribedBy('desktop /account-settings')
+    await page.getByTestId('tip-profile-picture').click()
+    await expect(page.getByRole('tooltip')).toContainText('128×128')
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('tooltip')).toHaveCount(0)
 
     // Check Mobile rounded Overview tables and bottom nav Preferences label fits without clipping
     await page.setViewportSize({ width: 390, height: 844 })

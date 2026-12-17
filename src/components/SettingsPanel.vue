@@ -24,6 +24,7 @@ import { useTheme, type ThemeMode } from '../lib/theme'
 import RepositoryLink from './RepositoryLink.vue'
 import { useAvatar } from '../lib/avatar'
 import AvatarTile from './AvatarTile.vue'
+import InfoTip from './InfoTip.vue'
 
 const emit = defineEmits<{ close: [], login: [], register: [], 'open-account': [] }>()
 const notificationStore = useNotificationStore()
@@ -266,30 +267,35 @@ async function submitRename(item: PasskeySummary) {
     </div>
 
     <div class="field">
-      <label class="field-heading" for="api-base-url">Upload API base URL</label>
+      <div class="field-heading-row">
+        <label class="field-heading" for="api-base-url">Upload API base URL</label>
+        <InfoTip text="Leave blank to use the default API." />
+      </div>
       <input
         id="api-base-url"
         v-model="apiBase"
         type="text"
         autocomplete="off"
         :placeholder="defaultApiBase"
-        aria-describedby="api-base-url-hint"
         @input="apiBaseEdited = true"
       />
-      <p id="api-base-url-hint" class="field-hint">Leave blank for default.</p>
     </div>
 
     <div v-if="hasAccount" class="field">
-      <h3 class="field-heading">ShareX config</h3>
-      <p v-if="!sharexEnabled" class="field-hint">Unavailable on this deployment.</p>
-      <button type="button" class="btn-secondary btn-sm settings-full-btn" :disabled="downloading || !sharexEnabled" @click="downloadShareX">
+      <div class="field-heading-row">
+        <h3 class="field-heading">ShareX config</h3>
+        <InfoTip v-if="!sharexEnabled" text="Unavailable on this deployment." />
+      </div>
+      <button type="button" class="btn-secondary btn-sm settings-full-btn" :disabled="downloading || !sharexEnabled" :title="!sharexEnabled ? 'Unavailable on this deployment.' : undefined" @click="downloadShareX">
         {{ downloading ? 'Generating…' : 'Download .sxcu' }}
       </button>
     </div>
 
     <div v-if="hasAccount" class="field">
-      <h3 class="field-heading">Passkeys</h3>
-      <p v-if="!publicSettings.passkeys_enabled" class="field-hint">Passkeys are disabled. Existing keys can still be removed.</p>
+      <div class="field-heading-row">
+        <h3 class="field-heading">Passkeys</h3>
+        <InfoTip v-if="!publicSettings.passkeys_enabled" text="Passkeys are disabled. Existing keys can still be removed." />
+      </div>
       <button class="btn-secondary btn-sm passkey-open-btn" type="button" data-testid="open-passkey-modal" @click="openPasskeyModal">
         <span>Manage passkeys</span>
       </button>
@@ -469,6 +475,11 @@ async function submitRename(item: PasskeySummary) {
   gap: var(--space-1);
   margin-bottom: var(--space-3);
 }
+.field-heading-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .field-heading {
   color: var(--text2);
   font-size: var(--fs-xs);
@@ -477,11 +488,6 @@ async function submitRename(item: PasskeySummary) {
 .field input {
   width: 100%;
   font-size: var(--fs-sm);
-}
-.field-hint {
-  color: var(--text2);
-  font-size: var(--fs-xs);
-  margin-bottom: 4px;
 }
 .settings-full-btn {
   width: 100%;

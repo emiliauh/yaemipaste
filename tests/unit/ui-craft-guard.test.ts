@@ -102,6 +102,12 @@ describe('UI craft guardrails', () => {
       'Used to encrypt locally; never sent to the server.',
       'Shortcuts are paused automatically while typing in inputs.',
       'Fetching the file details and reserving the preview space.',
+      'Write-only; never shown after saving.',
+      '<small>Shown in navigation.</small>',
+      'Browser tab and share pages.',
+      'Sidebar and favicon.',
+      'Resized to 128×128.',
+      'No auto-delete',
     ]
     const offenders: Array<{ file: string; phrase: string }> = []
     for (const file of files) {
@@ -111,6 +117,17 @@ describe('UI craft guardrails', () => {
       }
     }
     assert.deepEqual(offenders, [], `Found banned filler copy: ${JSON.stringify(offenders)}`)
+
+    for (const rel of ['views/AdminView.vue', 'components/SettingsPanel.vue', 'views/AccountSettingsView.vue']) {
+      const src = readFileSync(join(REPO_ROOT, 'src', rel), 'utf8')
+      assert.equal(/<small[\s>]/i.test(src), false, `${rel} must use InfoTip instead of inline <small> descriptions`)
+      assert.equal(/class=["'][^"']*field-hint/.test(src), false, `${rel} must not render inline .field-hint blocks`)
+    }
+    const adminSrc = readFileSync(join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'utf8')
+    assert.equal(adminSrc.includes('<output'), false, 'File size limit must not duplicate Unlimited/limit in an <output> element')
+    const rangeMatch = adminSrc.match(/<div class="range-labels">([\s\S]*?)<\/div>/)
+    assert.ok(rangeMatch, 'AdminView range-labels block missing')
+    assert.equal(rangeMatch[1].includes('Unlimited'), false, 'Slider range-labels must not repeat Unlimited')
   })
 
   test('non-login secret inputs avoid native password/new-password autofill traps and use CSS masking', () => {

@@ -26,7 +26,6 @@ import {
   displayUploaderName,
   fileUrl,
   formatBytes,
-  formatGigabytes,
   formatTimestamp,
   getAuthUsername,
   isOnline,
@@ -47,6 +46,7 @@ import ActionConfirmDialog from '../components/ActionConfirmDialog.vue'
 import AccentColorDialog from '../components/AccentColorDialog.vue'
 import CustomSelect, { type SelectOption } from '../components/CustomSelect.vue'
 import FilePreview from '../components/FilePreview.vue'
+import InfoTip from '../components/InfoTip.vue'
 import LogoDialog from '../components/LogoDialog.vue'
 import ShareXBadge from '../components/ShareXBadge.vue'
 import StatusBadge, { type StatusVariant } from '../components/StatusBadge.vue'
@@ -710,38 +710,27 @@ const fileSizeIsUnlimited = computed(
 const fileSizeLimitMax = computed(() => (fileSizeLimitUnit.value === 'MB' ? 1024 : 100))
 const fileSizeLimitValue = computed({
   get: () => {
-    if (fileSizeIsUnlimited.value) return 0
+    if (fileSizeIsUnlimited.value) return 1
     if (fileSizeLimitUnit.value === 'MB') {
-      return Math.min(1024, Math.max(0, Math.round(settingsForm.value.file_size_limit_bytes / (1024 ** 2))))
+      return Math.min(1024, Math.max(1, Math.round(settingsForm.value.file_size_limit_bytes / (1024 ** 2))))
     }
-    return Math.min(100, Math.max(0, Number((settingsForm.value.file_size_limit_bytes / (1024 ** 3)).toFixed(2))))
+    return Math.min(100, Math.max(1, Number((settingsForm.value.file_size_limit_bytes / (1024 ** 3)).toFixed(2))))
   },
   set: (value: number) => {
-    const numeric = Number.isFinite(value) ? Math.max(0, value) : 0
-    if (numeric <= 0) {
-      settingsForm.value.file_size_limit_unlimited = true
-      settingsForm.value.file_size_limit_bytes = 0
-      return
-    }
+    const raw = Number.isFinite(value) ? value : 1
+    const clamped = Math.min(fileSizeLimitMax.value, Math.max(1, raw))
     const unitBytes = fileSizeLimitUnit.value === 'MB' ? 1024 ** 2 : 1024 ** 3
-    const clamped = Math.min(fileSizeLimitMax.value, numeric)
     settingsForm.value.file_size_limit_unlimited = false
     settingsForm.value.file_size_limit_bytes = Math.round(clamped * unitBytes)
   },
 })
 
-const fileSizeLimitLabel = computed(() => {
-  if (fileSizeIsUnlimited.value) return 'Unlimited'
-  if (settingsForm.value.file_size_limit_bytes < 1024 ** 3) {
-    return `${Math.max(1, Math.round(settingsForm.value.file_size_limit_bytes / (1024 ** 2)))} MB`
-  }
-  return formatGigabytes(settingsForm.value.file_size_limit_bytes)
-})
-
 function toggleFileSizeUnlimited() {
   if (fileSizeIsUnlimited.value) {
     settingsForm.value.file_size_limit_unlimited = false
-    settingsForm.value.file_size_limit_bytes = fileSizeLimitUnit.value === 'MB' ? 512 * 1024 ** 2 : 1024 ** 3
+    if (settingsForm.value.file_size_limit_bytes <= 0) {
+      settingsForm.value.file_size_limit_bytes = fileSizeLimitUnit.value === 'MB' ? 512 * 1024 ** 2 : 1024 ** 3
+    }
   } else {
     settingsForm.value.file_size_limit_unlimited = true
     settingsForm.value.file_size_limit_bytes = 0
@@ -750,6 +739,14 @@ function toggleFileSizeUnlimited() {
 
 function setFileSizeUnit(unit: 'MB' | 'GB') {
   fileSizeLimitUnit.value = unit
+  if (!fileSizeIsUnlimited.value) {
+    const unitBytes = unit === 'MB' ? 1024 ** 2 : 1024 ** 3
+    if (unit === 'GB' && settingsForm.value.file_size_limit_bytes < unitBytes) {
+      settingsForm.value.file_size_limit_bytes = unitBytes
+    } else if (unit === 'MB' && settingsForm.value.file_size_limit_bytes > 1024 * unitBytes) {
+      settingsForm.value.file_size_limit_bytes = 1024 * unitBytes
+    }
+  }
 }
 
 function pageCount(total: number, size = PAGE_SIZE): number {
@@ -2256,12 +2253,38 @@ onBeforeUnmount(() => {
                     <h3>Identity</h3>
                   </header>
                   <div class="settings-fields">
-                    <label><span>App name</span><small>Shown in navigation.</small><input v-model="settingsForm.app_name" /></label>
-                    <label><span>Public title</span><small>Browser tab and share pages.</small><input v-model="settingsForm.public_title" /></label>
-                    <label class="span-2"><span>Base API URL</span><small>Leave blank for default.</small><input v-model="settingsForm.base_api_url" placeholder="https://papi.example.com" /></label>
+                    <div class="setting-field">
+                      <div class="setting-label-row">
+                        <span class="setting-label-group">
+                          <label for="setting-app-name">App name</label>
+                          <InfoTip text="Shown in navigation." />
+                        </span>
+                      </div>
+                      <input id="setting-app-name" v-model="settingsForm.app_name" />
+                    </div>
+                    <div class="setting-field">
+                      <div class="setting-label-row">
+                        <span class="setting-label-group">
+                          <label for="setting-public-title">Public title</label>
+                          <InfoTip text="Shown in browser tabs and share pages." />
+                        </span>
+                      </div>
+                      <input id="setting-public-title" v-model="settingsForm.public_title" />
+                    </div>
+                    <div class="setting-field span-2">
+                      <div class="setting-label-row">
+                        <span class="setting-label-group">
+                          <label for="setting-base-api-url">Base API URL</label>
+                          <InfoTip text="Leave blank to use the default API origin." />
+                        </span>
+                      </div>
+                      <input id="setting-base-api-url" v-model="settingsForm.base_api_url" placeholder="https://papi.example.com" />
+                    </div>
                     <div class="branding-field span-2">
                       <div class="branding-field-copy">
-                        <span>Accent color</span>
+                        <span class="setting-label-group">
+                          <span>Accent color</span>
+                        </span>
                       </div>
                       <button class="branding-accent-btn" type="button" data-testid="accent-open" @click="openAccentDialog">
                         <span class="accent-swatch" :style="{ background: currentAccent }"></span>
@@ -2271,8 +2294,10 @@ onBeforeUnmount(() => {
                     </div>
                     <div class="branding-field span-2">
                       <div class="branding-field-copy">
-                        <span>Site logo</span>
-                        <small>Sidebar and favicon.</small>
+                        <span class="setting-label-group">
+                          <span>Site logo</span>
+                          <InfoTip text="Shown in the sidebar and favicon." />
+                        </span>
                       </div>
                       <button class="branding-logo-btn" type="button" data-testid="logo-open" @click="openLogoDialog">
                         <span class="logo-swatch" aria-hidden="true">
@@ -2294,33 +2319,6 @@ onBeforeUnmount(() => {
                     <div class="setting-slider span-2">
                       <div class="setting-slider-heading">
                         <strong>File size limit</strong>
-                        <output :class="{ 'is-unlimited': fileSizeIsUnlimited }">{{ fileSizeLimitLabel }}</output>
-                      </div>
-                      <div class="file-limit-controls">
-                        <div class="file-limit-input-row">
-                          <input
-                            v-model.number="fileSizeLimitValue"
-                            type="number"
-                            min="0"
-                            :max="fileSizeLimitMax"
-                            step="1"
-                            aria-label="Maximum file size value"
-                          />
-                          <div class="unit-segment" role="group" aria-label="File size unit">
-                            <button
-                              type="button"
-                              :class="{ active: fileSizeLimitUnit === 'MB' }"
-                              :aria-pressed="fileSizeLimitUnit === 'MB' ? 'true' : 'false'"
-                              @click="setFileSizeUnit('MB')"
-                            >MB</button>
-                            <button
-                              type="button"
-                              :class="{ active: fileSizeLimitUnit === 'GB' }"
-                              :aria-pressed="fileSizeLimitUnit === 'GB' ? 'true' : 'false'"
-                              @click="setFileSizeUnit('GB')"
-                            >GB</button>
-                          </div>
-                        </div>
                         <div class="file-limit-unlimited-control">
                           <span id="limit-unlimited-label">Unlimited</span>
                           <button
@@ -2335,18 +2333,46 @@ onBeforeUnmount(() => {
                           </button>
                         </div>
                       </div>
-                      <input
-                        v-model.number="fileSizeLimitValue"
-                        type="range"
-                        min="0"
-                        :max="fileSizeLimitMax"
-                        step="1"
-                        :aria-label="fileSizeLimitUnit === 'MB' ? 'Maximum file size in megabytes' : 'Maximum file size in gigabytes'"
-                      />
-                      <div class="range-labels">
-                        <span>Unlimited</span>
-                        <span>{{ fileSizeLimitUnit === 'MB' ? '512 MB' : '50 GB' }}</span>
-                        <span>{{ fileSizeLimitUnit === 'MB' ? '1024 MB' : '100 GB' }}</span>
+                      <div v-if="!fileSizeIsUnlimited" class="file-limit-body" data-testid="file-limit-body">
+                        <div class="file-limit-controls">
+                          <div class="file-limit-input-row">
+                            <input
+                              v-model.number="fileSizeLimitValue"
+                              type="number"
+                              min="1"
+                              :max="fileSizeLimitMax"
+                              step="1"
+                              :aria-label="fileSizeLimitUnit === 'MB' ? 'Maximum file size in megabytes' : 'Maximum file size in gigabytes'"
+                            />
+                            <div class="unit-segment" role="group" aria-label="File size unit">
+                              <button
+                                type="button"
+                                :class="{ active: fileSizeLimitUnit === 'MB' }"
+                                :aria-pressed="fileSizeLimitUnit === 'MB' ? 'true' : 'false'"
+                                @click="setFileSizeUnit('MB')"
+                              >MB</button>
+                              <button
+                                type="button"
+                                :class="{ active: fileSizeLimitUnit === 'GB' }"
+                                :aria-pressed="fileSizeLimitUnit === 'GB' ? 'true' : 'false'"
+                                @click="setFileSizeUnit('GB')"
+                              >GB</button>
+                            </div>
+                          </div>
+                        </div>
+                        <input
+                          v-model.number="fileSizeLimitValue"
+                          type="range"
+                          min="1"
+                          :max="fileSizeLimitMax"
+                          step="1"
+                          :aria-label="fileSizeLimitUnit === 'MB' ? 'Maximum file size slider in megabytes' : 'Maximum file size slider in gigabytes'"
+                        />
+                        <div class="range-labels">
+                          <span>{{ fileSizeLimitUnit === 'MB' ? '1 MB' : '1 GB' }}</span>
+                          <span>{{ fileSizeLimitUnit === 'MB' ? '512 MB' : '50 GB' }}</span>
+                          <span>{{ fileSizeLimitUnit === 'MB' ? '1024 MB' : '100 GB' }}</span>
+                        </div>
                       </div>
                     </div>
 
@@ -2402,8 +2428,10 @@ onBeforeUnmount(() => {
 
                     <div class="setting-toggle-row span-2">
                       <div class="setting-toggle-copy">
-                        <strong id="setting-turnstile-label">Enable Turnstile</strong>
-                        <small>Require Cloudflare Turnstile on login.</small>
+                        <span class="setting-label-group">
+                          <strong id="setting-turnstile-label">Enable Turnstile</strong>
+                          <InfoTip text="Requires Cloudflare Turnstile on login." />
+                        </span>
                       </div>
                       <div class="setting-toggle-control">
                         <button
@@ -2420,9 +2448,12 @@ onBeforeUnmount(() => {
                     </div>
 
                     <div v-if="settingsForm.turnstile_enabled" class="settings-fields turnstile-keys-fields span-2">
-                      <label class="turnstile-key-field">
-                        <span>Turnstile site key</span>
+                      <div class="setting-field">
+                        <div class="setting-label-row">
+                          <label for="setting-turnstile-site-key">Turnstile site key</label>
+                        </div>
                         <input
+                          id="setting-turnstile-site-key"
                           v-model="settingsForm.turnstile_site_key"
                           autocomplete="off"
                           data-bwignore="true"
@@ -2432,14 +2463,17 @@ onBeforeUnmount(() => {
                           data-form-type="other"
                           placeholder="0x4AAAAAAA..."
                         />
-                      </label>
-                      <label class="turnstile-key-field">
-                        <span class="turnstile-secret-label-row">
-                          <span>Turnstile secret key</span>
+                      </div>
+                      <div class="setting-field">
+                        <div class="setting-label-row">
+                          <span class="setting-label-group">
+                            <label for="setting-turnstile-secret-key">Turnstile secret key</label>
+                            <InfoTip test-id="tip-turnstile-secret" text="Write-only and not shown after saving." />
+                          </span>
                           <span v-if="settings.turnstile_secret_configured === 'true'" class="field-meta-note">Configured</span>
-                        </span>
-                        <small>Write-only; never shown after saving.</small>
+                        </div>
                         <input
+                          id="setting-turnstile-secret-key"
                           v-model="settingsForm.turnstile_secret_key"
                           type="text"
                           class="secret-masked"
@@ -2454,7 +2488,7 @@ onBeforeUnmount(() => {
                           data-form-type="other"
                           :placeholder="settings.turnstile_secret_configured === 'true' ? 'Replace saved secret key' : 'Enter Cloudflare Turnstile secret key'"
                         />
-                      </label>
+                      </div>
                     </div>
                   </div>
                 </section>
@@ -2520,8 +2554,13 @@ onBeforeUnmount(() => {
                     </label>
                   </div>
                 </fieldset>
-                <label class="field-group" for="webhook-secret">
-                  <span>Signing secret (optional)</span>
+                <div class="field-group">
+                  <div class="setting-label-row">
+                    <span class="setting-label-group">
+                      <label for="webhook-secret">Signing secret (optional)</label>
+                      <InfoTip text="Write-only HMAC secret used to sign webhook payloads." />
+                    </span>
+                  </div>
                   <input
                     id="webhook-secret"
                     v-model="webhookForm.secret"
@@ -2538,7 +2577,7 @@ onBeforeUnmount(() => {
                     data-form-type="other"
                     placeholder="Optional HMAC signing secret"
                   />
-                </label>
+                </div>
                 <div class="webhook-enable-row">
                   <div class="setting-toggle-copy">
                     <strong id="webhook-create-enabled-label">Enabled</strong>
@@ -2728,8 +2767,13 @@ onBeforeUnmount(() => {
                           </label>
                         </div>
                       </fieldset>
-                      <label class="field-group" :for="`edit-webhook-secret-${hook.id}`">
-                        <span>Signing secret (optional)</span>
+                      <div class="field-group">
+                        <div class="setting-label-row">
+                          <span class="setting-label-group">
+                            <label :for="`edit-webhook-secret-${hook.id}`">Signing secret (optional)</label>
+                            <InfoTip text="Write-only HMAC secret used to sign webhook payloads." />
+                          </span>
+                        </div>
                         <input
                           :id="`edit-webhook-secret-${hook.id}`"
                           v-model="editWebhookForm.secret"
@@ -2746,7 +2790,7 @@ onBeforeUnmount(() => {
                           data-form-type="other"
                           placeholder="Leave blank to keep current secret"
                         />
-                      </label>
+                      </div>
                       <div class="webhook-enable-row">
                         <div class="setting-toggle-copy">
                           <strong :id="`edit-webhook-enabled-${hook.id}`">Enabled</strong>
@@ -3394,29 +3438,42 @@ onBeforeUnmount(() => {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-5) var(--space-4);
 }
-.settings-fields label {
+.setting-field {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
   margin: 0;
 }
-.settings-fields label > span {
-  display: block;
+.setting-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 22px;
+  width: 100%;
+}
+.setting-label-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.setting-label-group > label,
+.setting-label-group > span,
+.setting-label-group > strong,
+.setting-label-row > label {
+  margin: 0;
   color: var(--text);
   font-size: var(--fs-sm);
   font-weight: 600;
 }
-.settings-fields label > small,
-.setting-slider small {
-  display: block;
-  margin-top: 4px;
-  max-width: 42ch;
-  color: var(--text3);
-  font-size: var(--fs-xs);
-  font-weight: 400;
-  line-height: 1.45;
+.field-group .setting-label-group > label {
+  font-weight: 500;
 }
 .settings-fields input:not([type="checkbox"]):not([type="range"]) {
   width: 100%;
   min-height: 40px;
-  margin-top: var(--space-2);
+  margin-top: 0;
   background-color: var(--bg2);
   color: var(--text);
   -webkit-text-fill-color: var(--text);
@@ -3424,18 +3481,6 @@ onBeforeUnmount(() => {
 .turnstile-keys-fields {
   padding-top: var(--space-3);
   border-top: 1px solid var(--border);
-}
-.turnstile-key-field {
-  display: grid;
-  grid-template-rows: auto minmax(calc(1.45em * 2), auto) auto;
-  align-content: start;
-}
-.settings-fields label > span.turnstile-secret-label-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  width: 100%;
 }
 .field-meta-note {
   color: var(--text3);
@@ -3446,23 +3491,15 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: space-between;
   gap: var(--space-4);
-  align-items: flex-start;
+  align-items: center;
 }
-.setting-slider-heading > div {
-  flex: 1 1 0;
-  min-width: 0;
-}
-.setting-slider output {
-  flex: 0 0 auto;
-  min-width: 6ch;
+.setting-slider-heading > strong {
   color: var(--text);
+  font-size: var(--fs-sm);
   font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-  white-space: nowrap;
 }
-.setting-slider output.is-unlimited {
-  color: var(--text2);
+.file-limit-body {
+  margin-top: var(--space-3);
 }
 .file-limit-controls {
   display: flex;
@@ -3470,7 +3507,6 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-3);
-  margin-top: var(--space-3);
 }
 .file-limit-input-row {
   display: inline-flex;
@@ -3684,17 +3720,13 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--border);
 }
 .branding-field-copy {
-  display: grid;
-  gap: 2px;
+  display: flex;
+  align-items: center;
 }
-.branding-field-copy > span {
+.branding-field-copy .setting-label-group > span {
   color: var(--text);
   font-size: var(--fs-sm);
   font-weight: 600;
-}
-.branding-field-copy > small {
-  color: var(--text3);
-  font-size: var(--fs-xs);
 }
 .branding-accent-btn,
 .branding-logo-btn {
@@ -4537,9 +4569,6 @@ onBeforeUnmount(() => {
 }
 
 @media (min-width: 701px) {
-  .settings-group-branding .settings-fields label > small {
-    min-height: calc(1.45em * 2);
-  }
   .settings-group-branding .settings-fields {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

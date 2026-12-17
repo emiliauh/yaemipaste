@@ -4933,9 +4933,8 @@ test('admin dashboard paginates users and uploads, filters uploads, and saves sa
   await page.getByLabel('App name').fill('Verified Paste')
   await page.getByLabel('Public title').fill('Verified public title')
   await page.getByLabel('Maximum file size in gigabytes').fill('2')
-  // Dragging the slider must not cause the label ("no application-level limit"
-  // description) to reflow/jump; the output should stay right-aligned and stable.
-  await expect(page.locator('.setting-slider output')).toHaveText('2 GB')
+  await expect(page.getByLabel('Maximum file size in gigabytes')).toHaveValue('2')
+  await expect(page.getByRole('group', { name: 'File size unit' }).getByRole('button', { name: 'GB', exact: true })).toHaveAttribute('aria-pressed', 'true')
   await page.getByRole('button', { name: 'Public uploads' }).click()
   await page.getByRole('switch', { name: /Allow new registrations/ }).click()
   await page.getByRole('switch', { name: /Enable passkeys/ }).click()

@@ -13,6 +13,7 @@ import { AVATAR_COLORS, readAvatarImage, useAvatar } from '../lib/avatar'
 import { useNotificationStore } from '../stores/notifications'
 import { usePublicSettings } from '../lib/publicSettings'
 import AvatarTile from '../components/AvatarTile.vue'
+import InfoTip from '../components/InfoTip.vue'
 import LogoutConfirmDialog from '../components/LogoutConfirmDialog.vue'
 
 const router = useRouter()
@@ -178,7 +179,10 @@ onMounted(async () => {
 
       <section class="account-section" aria-label="Profile picture">
         <div class="section-heading">
-          <h2 class="section-title">Profile picture</h2>
+          <div class="section-title-group">
+            <h2 class="section-title">Profile picture</h2>
+            <InfoTip test-id="tip-profile-picture" text="Uploaded images are resized to 128×128." />
+          </div>
         </div>
         <div class="picture-controls">
           <div class="picture-actions">
@@ -202,7 +206,6 @@ onMounted(async () => {
               Remove picture
             </button>
           </div>
-          <p class="field-hint">Resized to 128×128.</p>
           <input
             ref="avatarInput"
             type="file"
@@ -463,6 +466,11 @@ onMounted(async () => {
   justify-content: space-between;
   gap: var(--space-2);
 }
+.section-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .section-title {
   color: var(--text);
   font-size: var(--fs-h2);
@@ -484,12 +492,6 @@ onMounted(async () => {
   display: grid;
   gap: var(--space-2);
   margin-top: var(--space-1);
-}
-.field-hint {
-  margin: 0;
-  color: var(--text3);
-  font-size: var(--fs-xs);
-  line-height: var(--lh-body);
 }
 .avatar-color-grid {
   display: flex;
