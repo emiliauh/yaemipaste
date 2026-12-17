@@ -1,6 +1,75 @@
 import type { Request, Response } from 'express'
+import { createHash } from 'node:crypto'
 import { createReadStream, statSync } from 'node:fs'
 import { Transform, pipeline } from 'node:stream'
+
+const SAFE_INLINE_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/bmp',
+  'text/plain',
+  'application/pdf',
+  'application/json',
+  'text/csv',
+  'text/markdown',
+  'text/css',
+])
+
+function isSafeInlineMime(mime: string): boolean {
+  return SAFE_INLINE_TYPES.has(mime) || mime.startsWith('video/') || mime.startsWith('audio/')
+}
+
+/** Build Content-Type, Content-Disposition, and sandbox CSP headers for raw file delivery. */
+export function safeRawFileHeaders(rawMime: string, downloadName: string, forceDownload: boolean): Record<string, string> {
+  const mime = rawMime.split(';')[0].trim().toLowerCase()
+  if (forceDownload) {
+    return {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': contentDisposition('attachment', downloadName),
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'X-Content-Type-Options': 'nosniff',
+    }
+  }
+  if (isSafeInlineMime(mime)) {
+    return {
+      'Content-Type': rawMime,
+      'Content-Disposition': contentDisposition('inline', downloadName),
+      'Content-Security-Policy': mime === 'application/pdf' ? "default-src 'none'; object-src 'self'" : "default-src 'none'; sandbox",
+      'X-Content-Type-Options': 'nosniff',
+    }
+  }
+  return {
+    'Content-Type': mime.startsWith('text/') ? 'text/plain' : 'application/octet-stream',
+    'Content-Disposition': contentDisposition('attachment', downloadName),
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'X-Content-Type-Options': 'nosniff',
+  }
+}
+
+export function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(header) ? header.join(',') : header
+  if (!raw) return false
+  return raw.split(',').some(part => {
+    const trimmed = part.trim()
+    return trimmed === '*' || trimmed === etag || trimmed === `W/${etag}`
+  })
+}
+
+export function sendJsonWithEtag(request: Request, response: Response, payload: unknown, cacheControl = 'private, no-cache') {
+  const body = JSON.stringify(payload)
+  const etag = `"${createHash('sha256').update(body).digest('base64url').slice(0, 27)}"`
+  response.set({
+    ETag: etag,
+    'Cache-Control': cacheControl,
+  })
+  if (matchesIfNoneMatch(request.headers['if-none-match'], etag)) {
+    return response.status(304).end()
+  }
+  return response.type('application/json').send(body)
+}
 
 /** ASCII fallback plus RFC 5987 form: Node rejects non-Latin-1 header values outright. */
 export function contentDisposition(type: 'inline' | 'attachment', name: string): string {
@@ -37,7 +106,15 @@ export function streamFile(request: Request, response: Response, path: string, l
   const ifRange = request.headers['if-range']
   const range = request.method === 'GET' && (!ifRange || ifRange === etag) ? parseRange(request.headers.range, size) : undefined
   if (range === null) return response.status(416).set({ 'Content-Range': `bytes */${size}` }).end()
-  response.set({ 'Accept-Ranges': 'bytes', ETag: etag, 'Content-Length': String(range ? range.end - range.start + 1 : size) })
+  response.set({
+    'Accept-Ranges': 'bytes',
+    ETag: etag,
+    'Cache-Control': lastByte ? 'no-store' : 'private, no-cache',
+  })
+  if (!lastByte && !range && (request.method === 'GET' || request.method === 'HEAD') && matchesIfNoneMatch(request.headers['if-none-match'], etag)) {
+    return response.status(304).end()
+  }
+  response.set({ 'Content-Length': String(range ? range.end - range.start + 1 : size) })
   if (range) response.status(206).set({ 'Content-Range': `bytes ${range.start}-${range.end}/${size}` })
   if (request.method === 'HEAD') return response.end()
   const source = createReadStream(path, range ?? {})

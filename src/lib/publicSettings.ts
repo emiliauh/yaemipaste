@@ -19,9 +19,20 @@ const FALLBACK_SETTINGS: PublicAdminSettings = {
   branding_logo: undefined,
 }
 
+const BRANDING_CACHE_KEY = 'yp_branding'
+
 const publicSettings = ref<PublicAdminSettings>({ ...FALLBACK_SETTINGS })
 let loaded = false
 let inflight: Promise<PublicAdminSettings> | null = null
+
+export function hasCachedPublicSettings(): boolean {
+  if (typeof window === 'undefined' || !('localStorage' in window)) return false
+  try {
+    return !!window.localStorage.getItem(BRANDING_CACHE_KEY)
+  } catch {
+    return false
+  }
+}
 
 function applyDocumentTitle(settings: PublicAdminSettings) {
   if (typeof document === 'undefined') return
@@ -33,8 +44,8 @@ function applyDocumentTitle(settings: PublicAdminSettings) {
 export function usePublicSettings() {
   async function refreshPublicSettings(force = false): Promise<PublicAdminSettings> {
     if (loaded && !force) return publicSettings.value
-    if (inflight) return inflight
-    inflight = adminPublicSettings()
+    if (inflight && !force) return inflight
+    const request = adminPublicSettings()
       .then((settings) => {
         publicSettings.value = {
           ...FALLBACK_SETTINGS,
@@ -49,14 +60,17 @@ export function usePublicSettings() {
         return publicSettings.value
       })
       .catch(() => {
-        loaded = true
-        applyDocumentTitle(publicSettings.value)
+        // Keep `loaded` false so transient boot errors retry cleanly on next navigation.
+        if (typeof document !== 'undefined' && !document.title) {
+          document.title = FALLBACK_SETTINGS.public_title
+        }
         return publicSettings.value
       })
       .finally(() => {
-        inflight = null
+        if (inflight === request) inflight = null
       })
-    return inflight
+    inflight = request
+    return request
   }
 
   return {

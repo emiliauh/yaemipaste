@@ -1,122 +1,225 @@
 <script setup lang="ts">
-import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { storeToRefs } from 'pinia'
 import { useRouter } from 'vue-router'
-import { zipSync } from 'fflate'
-import { downloadFileUrl, fileUrl, formatTimestamp, getPasteApiBase, getPins, listFiles, updatePins, deleteFile, formatBytes, getPublicFileMeta, publicPathRawFileUrl, shareUrl, uploadFile, type PasteFile, type PublicFileMeta } from '../lib/api'
-import { decryptBlobWithCryptoKey, decryptEncryptedBlob, encryptedShareUrl, getStoredEncryptedFile, rememberEncryptedFile, resolveDecryptionKey } from '../lib/e2ee'
-import { BLOB_PREVIEW_MAX_BYTES, fetchEncryptedPayloadBlob, fetchPayloadPrefix, HOVER_PREVIEW_MAX_BYTES, LARGE_ENCRYPTED_BYTES, readResponseToBlob, sniffPayload, startDirectDownload } from '../lib/filePayload'
-import FilePreview from './FilePreview.vue'
-import ActionConfirmDialog from './ActionConfirmDialog.vue'
-import SortArrow from './SortArrow.vue'
-import { useNotificationStore } from '../stores/notifications'
+import { zip } from 'fflate'
+import {
+  deleteFile,
+  downloadFileUrl,
+  fileUrl,
+  formatBytes,
+  formatTimestamp,
+  getPins,
+  getPublicFileMeta,
+  isOnline,
+  listFiles,
+  publicPathRawFileUrl,
+  shareUrl,
+  updatePins,
+  uploadFile,
+  type PasteFile,
+  type PublicFileMeta,
+} from '../lib/api'
+import { useDialogFocusTrap } from '../lib/dialogFocus'
+import {
+  encryptedShareUrl,
+  getStoredEncryptedFile,
+  rememberEncryptedFile,
+  resolveDecryptionKey,
+  sanitizeDecryptedMimeType,
+  type DecryptionResult,
+} from '../lib/e2ee'
+import {
+  BLOB_PREVIEW_MAX_BYTES,
+  fetchAndDecryptEncryptedFile,
+  fetchPayloadPrefix,
+  HOVER_PREVIEW_MAX_BYTES,
+  LARGE_ENCRYPTED_BYTES,
+  sniffPayload,
+  startDirectDownload,
+} from '../lib/filePayload'
 import { usePublicSettings } from '../lib/publicSettings'
-import sharexLogoUrl from '../assets/sharex-logo-white-transparent.png'
+import { useShortcuts } from '../lib/shortcuts'
+import { useHistoryStore, type CachedHistoryPreview } from '../stores/history'
+import { useNotificationStore } from '../stores/notifications'
+import ActionConfirmDialog from './ActionConfirmDialog.vue'
+import FilePreview from './FilePreview.vue'
+import ShareXBadge from './ShareXBadge.vue'
+import SortArrow from './SortArrow.vue'
+
+type HistoryFileEntry = PasteFile & {
+  display_name?: string | null
+  source?: string | null
+  mime_type?: string | null
+  password_salt?: string | null
+}
 
 interface PreviewState {
   file: PasteFile
   url: string
+  ownsUrl: boolean
   name: string
   type: string
   textContent?: string
+  textTruncated?: boolean
   tooLarge?: boolean
   x: number
   y: number
   loading: boolean
 }
 
-interface CachedPreview {
-  blob: Blob
-  name: string
-  type: string
-  textContent?: string
-}
-
 type DeleteConfirmMode = 'all' | 'selected'
-
 type PageSize = 15 | 30 | 45
+type SortKey = 'file_name' | 'file_size' | 'expires_at' | 'created_at'
+
 const PAGE_SIZES: PageSize[] = [15, 30, 45]
 const HISTORY_REFRESH_EVENT = 'rp:history-refresh'
-const AUTO_REFRESH_MS = 2_000
+const AUTO_REFRESH_MS = 20_000
+const AUTO_REFRESH_MAX_MS = 60_000
+const FOCUS_REFRESH_COOLDOWN_MS = 3_000
+const HOVER_DEBOUNCE_MS = 200
+const SEARCH_DEBOUNCE_MS = 150
 const PASSWORD_CHANGE_LIMIT = 3
 const PASSWORD_CHANGE_COUNT_KEY = 'rp_pw_change_counts'
 const HISTORY_WS_ENV = (import.meta.env.VITE_HISTORY_WS ?? '').trim()
 const TEXT_PREVIEW_BYTES = 256 * 1024
 const TEXT_PREVIEW_CHARS = 32_000
-const PREVIEW_CACHE_MAX_BYTES = 64 * 1024 * 1024
-const PREVIEW_CACHE_ENTRY_MAX_BYTES = 24 * 1024 * 1024
 const DELETE_CONCURRENCY = 6
-// zipSync builds the whole archive in memory, and typed arrays top out near 2 GiB.
+const ZIP_DOWNLOAD_CONCURRENCY = 4
+// fflate zip builds the archive in memory, and typed arrays top out near 2 GiB.
 const ZIP_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 // Paces separate downloads instead of starting them all in one burst.
 const DIRECT_DOWNLOAD_SPACING_MS = 1_000
 
-const files = ref<PasteFile[]>([])
-const loading = ref(true)
+const historyStore = useHistoryStore()
+const { files, pinnedFiles, fileMetaMap } = storeToRefs(historyStore)
+const notificationStore = useNotificationStore()
+const router = useRouter()
+const { refreshPublicSettings } = usePublicSettings()
+
+function getAuthToken(): string {
+  return localStorage.getItem('rp_token') ?? sessionStorage.getItem('rp_token') ?? ''
+}
+
+function authHeaders(): Record<string, string> {
+  const token = getAuthToken().trim()
+  return token ? { Authorization: token } : {}
+}
+
+function fileCandidateUrls(fileName: string): string[] {
+  const apiUrl = fileUrl(fileName)
+  const fallbackUrl = publicPathRawFileUrl(fileName)
+  return apiUrl === fallbackUrl ? [apiUrl] : [apiUrl, fallbackUrl]
+}
+
+const accountRequired = computed(() => !getAuthToken())
+const loading = ref(!historyStore.loaded && !accountRequired.value)
 const error = ref('')
-const pinnedFiles = ref<string[]>([])
+const passwordSaltMap = ref<Record<string, string>>({})
 const search = ref('')
+const debouncedSearch = ref('')
 const searching = ref(false)
-const sortKey = ref<'file_name' | 'file_size' | 'expires_at' | 'created_at'>('created_at')
+const searchInputRef = ref<HTMLInputElement | null>(null)
+const sortKey = ref<SortKey>('created_at')
 const sortDir = ref<1 | -1>(-1)
 const preview = ref<PreviewState | null>(null)
 const hoverPreview = ref<PreviewState | null>(null)
 const deleting = ref<Set<string>>(new Set())
 const selectedFiles = ref<Set<string>>(new Set())
-const actionsOpen = ref(false)
+const activeRowName = ref<string | null>(null)
+
 const rowMoreOpen = ref<string | null>(null)
+const rowMoreTrigger = ref<HTMLButtonElement | null>(null)
+const rowMoreMenuRef = ref<HTMLElement | null>(null)
+const rowMoreMenuStyle = ref<Record<string, string>>({})
 let lastMenuOpen = 0
+
 const copiedFileName = ref<string | null>(null)
 const bulkDeleting = ref(false)
 const bulkDownloading = ref(false)
 const pageSize = ref<PageSize>(15)
 const currentPage = ref(1)
-const actionsMenuRef = ref<HTMLElement | null>(null)
-const fileMetaMap = ref<Record<string, PublicFileMeta>>({})
+
 const passwordModalOpen = ref(false)
 const passwordModalFile = ref<PasteFile | null>(null)
+const passwordModalRef = ref<HTMLElement | null>(null)
+const passwordModalCurrentInputRef = ref<HTMLInputElement | null>(null)
 const currentPassword = ref('')
 const newPassword = ref('')
 const confirmPassword = ref('')
+const showChangePasswords = ref(false)
 const changingPassword = ref(false)
 const passwordChangeError = ref('')
 const passwordChangeStatus = ref('')
 const passwordChangePercent = ref(0)
+
 const passwordPreviewOpen = ref(false)
 const passwordPreviewFile = ref<PasteFile | null>(null)
+const passwordPreviewModalRef = ref<HTMLElement | null>(null)
+const passwordPreviewInputRef = ref<HTMLInputElement | null>(null)
 const passwordPreviewValue = ref('')
+const showPasswordPreviewValue = ref(false)
 const passwordPreviewBusy = ref(false)
 const passwordPreviewError = ref('')
 const passwordPromptAction = ref<'preview' | 'download'>('preview')
+
 const keyPreviewOpen = ref(false)
 const keyPreviewFile = ref<PasteFile | null>(null)
+const keyPreviewModalRef = ref<HTMLElement | null>(null)
+const keyPreviewInputRef = ref<HTMLInputElement | null>(null)
 const keyPreviewValue = ref('')
+const showKeyPreviewValue = ref(false)
 const keyPreviewBusy = ref(false)
 const keyPreviewError = ref('')
 const keyPromptAction = ref<'preview' | 'download'>('preview')
+
 const deleteConfirmOpen = ref(false)
 const deleteConfirmMode = ref<DeleteConfirmMode>('selected')
 const deleteAcknowledged = ref(false)
 const wsConnected = ref(false)
-const compactFileNames = ref(window.matchMedia('(max-width: 820px)').matches)
-const hoverEnabled = window.matchMedia('(hover: hover) and (pointer: fine)').matches
-const notificationStore = useNotificationStore()
-const router = useRouter()
-const { refreshPublicSettings } = usePublicSettings()
+const compactFileNames = ref(typeof window !== 'undefined' ? window.matchMedia('(max-width: 820px)').matches : false)
+const hoverEnabled = typeof window !== 'undefined' ? window.matchMedia('(hover: hover) and (pointer: fine)').matches : false
+
 let hoverToken = 0
+let hoverTimer: ReturnType<typeof setTimeout> | null = null
+let hoverClientX = 0
+let hoverClientY = 0
+let hoverAbortController: AbortController | null = null
 let previewToken = 0
 let compactFileNamesMediaQuery: MediaQueryList | null = null
-let hoverAbortController: AbortController | null = null
-let previewCacheBytes = 0
 let historyRequestSequence = 0
 let copiedFileTimer: ReturnType<typeof setTimeout> | null = null
-let searchIndicatorTimer: ReturnType<typeof setTimeout> | null = null
-const previewCache = new Map<string, CachedPreview>()
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+let refreshBackoffMs = AUTO_REFRESH_MS
+let lastForegroundRefreshAt = 0
+let isUnmounted = false
+let historySocket: WebSocket | null = null
+let historySocketReconnectTimer: ReturnType<typeof setTimeout> | null = null
+let historySocketReconnectDelay = 1_000
+
+const inflightMeta = new Set<string>()
 // A successful delete can race the periodic/WebSocket refresh with a briefly
 // stale server snapshot. Keep the row hidden until a snapshot confirms that
 // the server has removed it, so the UI never resurrects deleted history.
 const optimisticDeletedFiles = new Set<string>()
 
-function reconcileHistoryFiles(nextFiles: PasteFile[]): PasteFile[] {
+function isAbortError(value: unknown): boolean {
+  return (value instanceof DOMException && value.name === 'AbortError')
+    || (typeof value === 'object' && value !== null && 'name' in value && (value as { name?: unknown }).name === 'AbortError')
+}
+
+function showToast(msg: string, type: 'success' | 'error' = 'success') {
+  notificationStore.push(msg, type)
+}
+
+function clearPreviewObjectUrl(state: PreviewState | null) {
+  if (state?.ownsUrl && state.url.startsWith('blob:')) {
+    URL.revokeObjectURL(state.url)
+  }
+}
+
+function reconcileHistoryFiles(nextFiles: HistoryFileEntry[]): HistoryFileEntry[] {
   const serverNames = new Set(nextFiles.map((file) => file.file_name))
   for (const fileName of optimisticDeletedFiles) {
     if (!serverNames.has(fileName)) optimisticDeletedFiles.delete(fileName)
@@ -124,16 +227,69 @@ function reconcileHistoryFiles(nextFiles: PasteFile[]): PasteFile[] {
   return nextFiles.filter((file) => !optimisticDeletedFiles.has(file.file_name))
 }
 
-async function readPreviewText(blob: Blob): Promise<string> {
-  const previewText = await blob.slice(0, TEXT_PREVIEW_BYTES).text()
-  if (blob.size > TEXT_PREVIEW_BYTES || previewText.length > TEXT_PREVIEW_CHARS) {
-    return `${previewText.slice(0, TEXT_PREVIEW_CHARS)}\n\n…`
-  }
-  return previewText
+function hasInlineListMeta(item: HistoryFileEntry): boolean {
+  return !(
+    item.display_name === undefined
+    && item.source === undefined
+    && item.mime_type === undefined
+    && item.password_salt === undefined
+  )
 }
 
-function showToast(msg: string, type: 'success' | 'error' = 'success') {
-  notificationStore.push(msg, type)
+function mergeListMetadata(items: HistoryFileEntry[]) {
+  const metaUpdates: Record<string, PublicFileMeta> = {}
+  let saltChanged = false
+  const nextSalts = { ...passwordSaltMap.value }
+
+  for (const item of items) {
+    if (typeof item.password_salt === 'string' && item.password_salt.trim()) {
+      if (nextSalts[item.file_name] !== item.password_salt.trim()) {
+        nextSalts[item.file_name] = item.password_salt.trim()
+        saltChanged = true
+      }
+    }
+    if (!hasInlineListMeta(item)) continue
+    const existing = fileMetaMap.value[item.file_name]
+    const resolvedDisplay = item.display_name ?? existing?.display_name ?? item.file_name
+    metaUpdates[item.file_name] = {
+      file_name: item.file_name,
+      display_name: resolvedDisplay,
+      uploader: existing?.uploader ?? 'Unknown (token user)',
+      source: item.source !== undefined ? item.source : (existing?.source ?? null),
+      upload_date_utc: existing?.upload_date_utc ?? item.created_at ?? null,
+      download_name: resolvedDisplay,
+      file_size: item.file_size,
+      mime_type: item.mime_type ?? existing?.mime_type ?? 'application/octet-stream',
+    }
+  }
+
+  if (Object.keys(metaUpdates).length) {
+    historyStore.mergeFileMeta(metaUpdates)
+  }
+  if (saltChanged) {
+    passwordSaltMap.value = nextSalts
+  }
+}
+
+function prunePasswordSalts(knownNames: Set<string>) {
+  const entries = Object.entries(passwordSaltMap.value)
+  if (!entries.length) return
+  const next: Record<string, string> = {}
+  let changed = false
+  for (const [name, salt] of entries) {
+    if (knownNames.has(name)) next[name] = salt
+    else changed = true
+  }
+  if (changed) passwordSaltMap.value = next
+}
+
+async function readPreviewText(blob: Blob): Promise<{ text: string; truncated: boolean }> {
+  const previewText = await blob.slice(0, TEXT_PREVIEW_BYTES).text()
+  const truncated = blob.size > TEXT_PREVIEW_BYTES || previewText.length > TEXT_PREVIEW_CHARS
+  return {
+    text: truncated ? `${previewText.slice(0, TEXT_PREVIEW_CHARS)}\n\n…` : previewText,
+    truncated,
+  }
 }
 
 function readPasswordChangeCounts(): Record<string, number> {
@@ -170,33 +326,31 @@ function passwordChangesRemaining(fileName: string): number {
   return Math.max(0, PASSWORD_CHANGE_LIMIT - getPasswordChangeCount(fileName))
 }
 
-function mapRawHistoryFile(raw: Record<string, unknown>): PasteFile | null {
+function mapRawHistoryFile(raw: Record<string, unknown>): HistoryFileEntry | null {
   if (typeof raw.file_name !== 'string' || !raw.file_name) return null
   const fileSize = Number(raw.file_size)
-  return {
+  const entry: HistoryFileEntry = {
     file_name: raw.file_name,
     file_size: Number.isFinite(fileSize) ? fileSize : 0,
     expires_at: typeof raw.expires_at_utc === 'string' ? raw.expires_at_utc : null,
     created_at: typeof raw.creation_date_utc === 'string' ? raw.creation_date_utc : null,
   }
-}
-
-function applyHistorySnapshot(rawFiles: unknown[]) {
-  const parsed: PasteFile[] = []
-  for (const item of rawFiles) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-    const normalized = mapRawHistoryFile(item as Record<string, unknown>)
-    if (normalized) parsed.push(normalized)
+  if ('display_name' in raw) {
+    entry.display_name = typeof raw.display_name === 'string' ? raw.display_name : null
   }
-  const reconciled = reconcileHistoryFiles(parsed)
-  if (sameHistoryList(files.value, reconciled)) return
-  files.value = reconciled
-  const knownNames = new Set(files.value.map((file) => file.file_name))
-  selectedFiles.value = new Set([...selectedFiles.value].filter((name) => knownNames.has(name)))
-  fileMetaMap.value = Object.fromEntries(Object.entries(fileMetaMap.value).filter(([name]) => knownNames.has(name)))
+  if ('source' in raw) {
+    entry.source = typeof raw.source === 'string' ? raw.source : null
+  }
+  if ('mime_type' in raw) {
+    entry.mime_type = typeof raw.mime_type === 'string' ? raw.mime_type : null
+  }
+  if ('password_salt' in raw) {
+    entry.password_salt = typeof raw.password_salt === 'string' ? raw.password_salt : null
+  }
+  return entry
 }
 
-function sameHistoryList(a: PasteFile[], b: PasteFile[]): boolean {
+function sameHistoryList(a: HistoryFileEntry[], b: HistoryFileEntry[]): boolean {
   if (a.length !== b.length) return false
   return a.every((file, index) => {
     const other = b[index]
@@ -204,22 +358,42 @@ function sameHistoryList(a: PasteFile[], b: PasteFile[]): boolean {
       && file.file_size === other.file_size
       && file.expires_at === other.expires_at
       && file.created_at === other.created_at
+      && file.display_name === other.display_name
+      && file.source === other.source
+      && file.mime_type === other.mime_type
+      && file.password_salt === other.password_salt
   })
 }
 
+function reconcileAndApplyFiles(nextFiles: HistoryFileEntry[]): boolean {
+  const reconciled = reconcileHistoryFiles(nextFiles)
+  mergeListMetadata(reconciled)
+  const changed = !sameHistoryList(files.value as HistoryFileEntry[], reconciled)
+  if (!changed && historyStore.loaded) return false
+  historyStore.setFiles(reconciled)
+  const knownNames = new Set(reconciled.map((file) => file.file_name))
+  selectedFiles.value = new Set([...selectedFiles.value].filter((name) => knownNames.has(name)))
+  historyStore.pruneForKnownFiles(knownNames)
+  prunePasswordSalts(knownNames)
+  return true
+}
+
+function applyHistorySnapshot(rawFiles: unknown[]) {
+  const parsed: HistoryFileEntry[] = []
+  for (const item of rawFiles) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const normalized = mapRawHistoryFile(item as Record<string, unknown>)
+    if (normalized) parsed.push(normalized)
+  }
+  if (reconcileAndApplyFiles(parsed)) {
+    void ensureVisibleMeta()
+  }
+}
+
 function resolveHistorySocketUrl(): string | null {
-  const base = HISTORY_WS_ENV || (() => {
-    try {
-      const url = new URL(getPasteApiBase(), window.location.origin)
-      const proto = url.protocol === 'https:' ? 'wss:' : 'ws:'
-      return `${proto}//${url.host}/ws/history`
-    } catch {
-      return ''
-    }
-  })()
-  if (!base) return null
+  if (!HISTORY_WS_ENV) return null
   try {
-    const url = new URL(base, window.location.origin)
+    const url = new URL(HISTORY_WS_ENV, window.location.origin)
     if (window.location.protocol === 'https:' && url.protocol !== 'wss:') return null
     return getAuthToken() ? url.toString() : null
   } catch {
@@ -227,26 +401,59 @@ function resolveHistorySocketUrl(): string | null {
   }
 }
 
+function clearRefreshTimer() {
+  if (!refreshTimer) return
+  clearTimeout(refreshTimer)
+  refreshTimer = null
+}
+
+function scheduleNextRefresh() {
+  clearRefreshTimer()
+  if (
+    isUnmounted
+    || accountRequired.value
+    || wsConnected.value
+    || typeof document === 'undefined'
+    || document.visibilityState !== 'visible'
+    || !isOnline.value
+  ) {
+    return
+  }
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    if (
+      !isUnmounted
+      && !wsConnected.value
+      && document.visibilityState === 'visible'
+      && isOnline.value
+      && !accountRequired.value
+    ) {
+      void refreshSilently()
+    }
+  }, refreshBackoffMs)
+}
+
 async function load() {
   const sequence = ++historyRequestSequence
-  files.value = []
-  selectedFiles.value = new Set()
-  fileMetaMap.value = {}
-  loading.value = true
+  if (!historyStore.loaded) loading.value = true
   error.value = ''
+  const pinsPromise = loadPins()
   try {
     const nextFiles = await listFiles()
     if (sequence !== historyRequestSequence) return
-    files.value = reconcileHistoryFiles(nextFiles)
-    void loadPins()
-    const knownNames = new Set(files.value.map((file) => file.file_name))
-    selectedFiles.value = new Set([...selectedFiles.value].filter((name) => knownNames.has(name)))
-    fileMetaMap.value = Object.fromEntries(Object.entries(fileMetaMap.value).filter(([name]) => knownNames.has(name)))
+    reconcileAndApplyFiles(nextFiles as HistoryFileEntry[])
+    await pinsPromise
+    if (sequence !== historyRequestSequence) return
     await ensureVisibleMeta()
+    refreshBackoffMs = AUTO_REFRESH_MS
+    lastForegroundRefreshAt = Date.now()
   } catch (e: any) {
-    if (sequence === historyRequestSequence) error.value = e.message
+    if (sequence === historyRequestSequence) error.value = e.message ?? 'Could not load history'
   } finally {
-    if (sequence === historyRequestSequence) loading.value = false
+    if (sequence === historyRequestSequence) {
+      loading.value = false
+      scheduleNextRefresh()
+    }
   }
 }
 
@@ -255,20 +462,35 @@ async function refreshSilently() {
   try {
     const nextFiles = await listFiles()
     if (sequence !== historyRequestSequence) return
-    const reconciled = reconcileHistoryFiles(nextFiles)
-    if (sameHistoryList(files.value, reconciled)) return
-    files.value = reconciled
-    const knownNames = new Set(files.value.map((file) => file.file_name))
-    selectedFiles.value = new Set([...selectedFiles.value].filter((name) => knownNames.has(name)))
-    fileMetaMap.value = Object.fromEntries(Object.entries(fileMetaMap.value).filter(([name]) => knownNames.has(name)))
-    await ensureVisibleMeta()
+    if (error.value) error.value = ''
+    const changed = reconcileAndApplyFiles(nextFiles as HistoryFileEntry[])
+    refreshBackoffMs = AUTO_REFRESH_MS
+    lastForegroundRefreshAt = Date.now()
+    if (changed) await ensureVisibleMeta()
   } catch (e) {
+    refreshBackoffMs = Math.min(AUTO_REFRESH_MAX_MS, refreshBackoffMs * 2)
     console.error('History auto-refresh failed', e)
   } finally {
-    // A focus/refresh request can supersede the initial load. The active
-    // request still owns the loading indicator and must release it.
-    if (sequence === historyRequestSequence) loading.value = false
+    if (sequence === historyRequestSequence) {
+      loading.value = false
+      scheduleNextRefresh()
+    }
   }
+}
+
+function triggerForegroundRefresh() {
+  if (
+    accountRequired.value
+    || typeof document === 'undefined'
+    || document.visibilityState !== 'visible'
+    || !isOnline.value
+  ) {
+    return
+  }
+  const now = Date.now()
+  if (now - lastForegroundRefreshAt < FOCUS_REFRESH_COOLDOWN_MS) return
+  lastForegroundRefreshAt = now
+  void refreshSilently()
 }
 
 function normalizeShareXField(value: string | null | undefined): string {
@@ -281,80 +503,135 @@ function hasShareXBadge(fileName: string): boolean {
 }
 
 async function ensureVisibleMeta() {
-  const missing = paginatedFiles.value
-    .map((file) => file.file_name)
-    .filter((name) => !fileMetaMap.value[name])
-  if (!missing.length) return
-  const entries = await Promise.all(missing.map(async (fileName) => {
-    try {
-      const meta = await getPublicFileMeta(fileName, true)
-      return [fileName, meta] as const
-    } catch {
-      return null
+  const missing: string[] = []
+  for (const file of visibleRows.value) {
+    const name = file.file_name
+    if (fileMetaMap.value[name] || inflightMeta.has(name)) continue
+    const entry = file as HistoryFileEntry
+    if (hasInlineListMeta(entry)) {
+      mergeListMetadata([entry])
+      continue
     }
-  }))
-  const next = { ...fileMetaMap.value }
-  for (const entry of entries) {
-    if (!entry) continue
-    next[entry[0]] = entry[1]
+    missing.push(name)
   }
-  fileMetaMap.value = next
+  if (!missing.length) return
+  for (const name of missing) inflightMeta.add(name)
+  try {
+    const entries = await Promise.all(missing.map(async (fileName) => {
+      try {
+        const meta = await getPublicFileMeta(fileName, true)
+        return [fileName, meta] as const
+      } catch {
+        return null
+      } finally {
+        inflightMeta.delete(fileName)
+      }
+    }))
+    const merged: Record<string, PublicFileMeta> = {}
+    for (const entry of entries) {
+      if (entry) merged[entry[0]] = entry[1]
+    }
+    if (Object.keys(merged).length) historyStore.mergeFileMeta(merged)
+  } finally {
+    for (const name of missing) inflightMeta.delete(name)
+  }
 }
 
-function setSort(key: typeof sortKey.value) {
+function setSort(key: SortKey) {
   if (sortKey.value === key) sortDir.value = sortDir.value === 1 ? -1 : 1
-  else { sortKey.value = key; sortDir.value = 1 }
+  else {
+    sortKey.value = key
+    sortDir.value = 1
+  }
+}
+
+function ariaSortFor(key: SortKey): 'ascending' | 'descending' | 'none' {
+  if (sortKey.value !== key) return 'none'
+  return sortDir.value === 1 ? 'ascending' : 'descending'
+}
+
+function passwordSaltForFile(f: PasteFile): string {
+  const stored = getStoredEncryptedFile(f.file_name)
+  if (stored?.key.startsWith('pw:')) return stored.key.slice(3)
+  const inlineSalt = (f as HistoryFileEntry).password_salt
+  if (typeof inlineSalt === 'string' && inlineSalt.trim()) return inlineSalt.trim()
+  return passwordSaltMap.value[f.file_name] ?? ''
+}
+
+function isPasswordEncryptedFile(f: PasteFile): boolean {
+  return !!passwordSaltForFile(f)
+}
+
+function isEncryptedFile(f: PasteFile): boolean {
+  return f.file_name.toLowerCase().endsWith('.rpenc')
+    || !!getStoredEncryptedFile(f.file_name)
+    || !!passwordSaltForFile(f)
+}
+
+function canDownloadEncrypted(f: PasteFile): boolean {
+  const stored = getStoredEncryptedFile(f.file_name)
+  return !!stored && !stored.key.startsWith('pw:')
+}
+
+function canChangeDecryptionPassword(f: PasteFile): boolean {
+  return isPasswordEncryptedFile(f) && passwordChangesRemaining(f.file_name) > 0
+}
+
+function previewName(f: PasteFile): string {
+  const stored = getStoredEncryptedFile(f.file_name)
+  if (stored?.name) return stored.name
+  const metadataName = fileMetaMap.value[f.file_name]?.display_name?.trim()
+  if (metadataName) {
+    if (f.file_name.toLowerCase().endsWith('.rpenc') && metadataName.toLowerCase().endsWith('.rpenc')) {
+      return metadataName.slice(0, -6)
+    }
+    return metadataName
+  }
+  if (f.file_name.toLowerCase().endsWith('.rpenc')) return f.file_name.slice(0, -6)
+  return f.file_name
+}
+
+function matchesSearchQuery(f: PasteFile, q: string): boolean {
+  if (!q) return true
+  return f.file_name.toLowerCase().includes(q) || previewName(f).toLowerCase().includes(q)
 }
 
 const filtered = computed(() => {
-  const q = search.value.toLowerCase()
+  const q = debouncedSearch.value.trim().toLowerCase()
   return [...files.value]
-    .filter((f) => f.file_name.toLowerCase().includes(q))
+    .filter((f) => matchesSearchQuery(f, q))
     .filter((f) => !pinnedFiles.value.includes(f.file_name))
     .sort((a, b) => {
-      const av = a[sortKey.value] ?? ''
-      const bv = b[sortKey.value] ?? ''
-      if (sortKey.value === 'file_size') return (Number(av) - Number(bv)) * sortDir.value
+      if (sortKey.value === 'file_size') return (Number(a.file_size) - Number(b.file_size)) * sortDir.value
       if (sortKey.value === 'created_at') {
-        const at = av ? Date.parse(String(av)) : 0
-        const bt = bv ? Date.parse(String(bv)) : 0
-        return (at - bt) * sortDir.value
+        const at = a.created_at ? Date.parse(a.created_at) : 0
+        const bt = b.created_at ? Date.parse(b.created_at) : 0
+        const aVal = Number.isFinite(at) ? at : 0
+        const bVal = Number.isFinite(bt) ? bt : 0
+        return (aVal - bVal) * sortDir.value
       }
-      return String(av).localeCompare(String(bv)) * sortDir.value
+      if (sortKey.value === 'expires_at') {
+        const at = a.expires_at ? Date.parse(a.expires_at) : Infinity
+        const bt = b.expires_at ? Date.parse(b.expires_at) : Infinity
+        const aVal = Number.isFinite(at) ? at : Infinity
+        const bVal = Number.isFinite(bt) ? bt : Infinity
+        if (aVal === bVal) return 0
+        return (aVal < bVal ? -1 : 1) * sortDir.value
+      }
+      return previewName(a).localeCompare(previewName(b)) * sortDir.value
     })
 })
+
 const pinnedFiltered = computed(() => {
-  const q = search.value.toLowerCase()
+  const q = debouncedSearch.value.trim().toLowerCase()
   const byName = new Map(files.value.map((f) => [f.file_name, f]))
   return pinnedFiles.value
     .map((name) => byName.get(name))
-    .filter((f): f is PasteFile => !!f && f.file_name.toLowerCase().includes(q))
-})
-const totalBytes = computed(() => files.value.reduce((sum, file) => sum + file.file_size, 0))
-const encryptedCount = computed(() => files.value.filter(isEncryptedFile).length)
-const expiringCount = computed(() => files.value.filter((file) => !!file.expires_at).length)
-const latestFileDate = computed(() => {
-  const timestamps = files.value
-    .map((file) => file.created_at ? Date.parse(file.created_at) : 0)
-    .filter((time) => Number.isFinite(time) && time > 0)
-  if (!timestamps.length) return 'No uploads yet'
-  return new Date(Math.max(...timestamps)).toLocaleString()
-})
-const deleteConfirmFiles = computed(() => deleteConfirmMode.value === 'all' ? files.value : selectedFilesList.value)
-const deleteConfirmCount = computed(() => deleteConfirmFiles.value.length)
-const deleteConfirmTitle = computed(() => deleteConfirmMode.value === 'all' ? 'Delete all files?' : 'Delete selected files?')
-const deleteConfirmMessage = computed(() => {
-  const count = deleteConfirmCount.value
-  if (deleteConfirmMode.value === 'all') return `This will permanently delete ${count} file${count === 1 ? '' : 's'} from your history.`
-  return `This will permanently delete ${count} selected file${count === 1 ? '' : 's'}.`
-})
-// A mixed selection still offers Pin: that action makes every selected file
-// pinned. It switches to Unpin only once the whole selection is pinned.
-const selectedFilesAreAllPinned = computed(() => {
-  const selected = selectedFilesList.value
-  return selected.length > 0 && selected.every((file) => isPinned(file.file_name))
+    .filter((f): f is PasteFile => !!f && matchesSearchQuery(f, q))
 })
 
+const hasActiveSearch = computed(() => debouncedSearch.value.trim().length > 0)
+const matchingFiles = computed(() => [...pinnedFiltered.value, ...filtered.value])
 const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
 const paginatedFiles = computed(() => {
   const start = (currentPage.value - 1) * pageSize.value
@@ -363,6 +640,59 @@ const paginatedFiles = computed(() => {
 // Pinned files render first (always), followed by the current page of
 // unpinned history so they stay pinned to the top and blend in visually.
 const visibleRows = computed(() => [...pinnedFiltered.value, ...paginatedFiles.value])
+const summarySourceFiles = computed(() => (hasActiveSearch.value ? matchingFiles.value : files.value))
+const totalBytes = computed(() => summarySourceFiles.value.reduce((sum, file) => sum + file.file_size, 0))
+const encryptedCount = computed(() => summarySourceFiles.value.filter(isEncryptedFile).length)
+const expiringCount = computed(() => summarySourceFiles.value.filter((file) => !!file.expires_at).length)
+
+const latestFileDate = computed(() => {
+  const timestamps = files.value
+    .map((file) => (file.created_at ? Date.parse(file.created_at) : 0))
+    .filter((time) => Number.isFinite(time) && time > 0)
+  if (!timestamps.length) return 'No uploads yet'
+  return new Date(Math.max(...timestamps)).toLocaleString()
+})
+
+const selectedFilesList = computed(() => files.value.filter((file) => selectedFiles.value.has(file.file_name)))
+const selectedCount = computed(() => selectedFiles.value.size)
+const hasSelection = computed(() => selectedCount.value > 0)
+const allVisibleSelected = computed(
+  () => visibleRows.value.length > 0 && visibleRows.value.every((file) => selectedFiles.value.has(file.file_name)),
+)
+const someVisibleSelected = computed(
+  () => visibleRows.value.some((file) => selectedFiles.value.has(file.file_name)),
+)
+const allFilteredSelected = computed(
+  () => matchingFiles.value.length > 0 && matchingFiles.value.every((file) => selectedFiles.value.has(file.file_name)),
+)
+const deleteAllTargetFiles = computed(() => (hasActiveSearch.value ? matchingFiles.value : files.value))
+const deleteConfirmFiles = computed(() => (deleteConfirmMode.value === 'all' ? deleteAllTargetFiles.value : selectedFilesList.value))
+const deleteConfirmCount = computed(() => deleteConfirmFiles.value.length)
+const deleteConfirmTitle = computed(() => {
+  if (deleteConfirmMode.value === 'all') {
+    return hasActiveSearch.value ? 'Delete matching files?' : 'Delete all files?'
+  }
+  return 'Delete selected files?'
+})
+const deleteConfirmMessage = computed(() => {
+  const count = deleteConfirmCount.value
+  const noun = `${count} ${hasActiveSearch.value && deleteConfirmMode.value === 'all' ? 'matching ' : deleteConfirmMode.value === 'selected' ? 'selected ' : ''}file${count === 1 ? '' : 's'}`
+  if (deleteConfirmMode.value === 'all') return `This will permanently delete ${noun} from your history.`
+  return `This will permanently delete ${noun}.`
+})
+// A mixed selection still offers Pin: that action makes every selected file
+// pinned. It switches to Unpin only once the whole selection is pinned.
+const selectedFilesAreAllPinned = computed(() => {
+  const selected = selectedFilesList.value
+  return selected.length > 0 && selected.every((file) => isPinned(file.file_name))
+})
+
+const activeRowFile = computed(() => visibleRows.value.find((file) => file.file_name === activeRowName.value) ?? null)
+const activeRowMoreFile = computed(() => visibleRows.value.find((file) => file.file_name === rowMoreOpen.value) ?? null)
+
+function rowMoreMenuId(fileName: string): string {
+  return `history-row-menu-${encodeURIComponent(fileName).replace(/%/g, '_')}`
+}
 
 async function copy(f: PasteFile) {
   try {
@@ -383,16 +713,18 @@ async function copy(f: PasteFile) {
 
 async function del(f: PasteFile) {
   if (deleting.value.has(f.file_name)) return
-  if (rowMoreOpen.value === f.file_name) closeRowMoreMenu()
+  if (rowMoreOpen.value === f.file_name) closeRowMoreMenu(false)
   if (passwordModalOpen.value && passwordModalFile.value?.file_name === f.file_name) closePasswordModal()
   if (passwordPreviewOpen.value && passwordPreviewFile.value?.file_name === f.file_name) closePasswordPreviewModal()
+  if (keyPreviewOpen.value && keyPreviewFile.value?.file_name === f.file_name) closeKeyPreviewModal()
   if (hoverPreview.value?.file.file_name === f.file_name) hideHover()
   if (preview.value?.file.file_name === f.file_name) closePreview()
   deleting.value.add(f.file_name)
   try {
     await deleteFile(f.file_name)
     optimisticDeletedFiles.add(f.file_name)
-    files.value = files.value.filter((x) => x.file_name !== f.file_name)
+    historyStore.deleteCachedPreview(f.file_name)
+    historyStore.setFiles(files.value.filter((x) => x.file_name !== f.file_name))
     selectedFiles.value.delete(f.file_name)
     if (pinnedFiles.value.includes(f.file_name)) void unpinDeleted(f.file_name)
     showToast(`Deleted ${f.file_name}`)
@@ -409,7 +741,7 @@ function isPinned(fileName: string): boolean {
 
 async function loadPins() {
   try {
-    pinnedFiles.value = await getPins()
+    historyStore.setPinnedFiles(await getPins())
   } catch (e: any) {
     // Pins are best-effort; the history still renders without them.
     console.error('Could not load pinned files', e)
@@ -419,7 +751,7 @@ async function loadPins() {
 /** Persist the current (ordered) pin list; reverts on failure. */
 async function savePins(next: string[]) {
   try {
-    pinnedFiles.value = await updatePins(next)
+    historyStore.setPinnedFiles(await updatePins(next))
     return true
   } catch (e: any) {
     await loadPins()
@@ -433,7 +765,7 @@ async function togglePin(f: PasteFile) {
   const index = next.indexOf(f.file_name)
   if (index >= 0) next.splice(index, 1)
   else next.push(f.file_name)
-  if (rowMoreOpen.value === f.file_name) closeRowMoreMenu()
+  if (rowMoreOpen.value === f.file_name) closeRowMoreMenu(true)
   if (await savePins(next)) showToast(isPinned(f.file_name) ? 'Pinned to top' : 'Unpinned')
 }
 
@@ -445,7 +777,14 @@ async function movePin(fileName: string, delta: -1 | 1) {
   if (index < 0 || target < 0 || target >= next.length) return
   next.splice(index, 1)
   next.splice(target, 0, fileName)
-  await savePins(next)
+  if (await savePins(next) && rowMoreOpen.value === fileName) {
+    await nextTick()
+    positionRowMoreMenu()
+    const focusedDisabled = document.activeElement instanceof HTMLButtonElement && document.activeElement.disabled
+    if (focusedDisabled) {
+      rowMoreMenuRef.value?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus()
+    }
+  }
 }
 
 /** Toggle all selected files between the fully pinned and unpinned states. */
@@ -456,7 +795,6 @@ async function toggleSelectedPins() {
   const next = shouldUnpin
     ? pinnedFiles.value.filter((name) => !names.includes(name))
     : [...pinnedFiles.value, ...names.filter((name) => !pinnedFiles.value.includes(name))]
-  actionsOpen.value = false
   if (await savePins(next)) {
     const verb = shouldUnpin ? 'Unpinned' : 'Pinned'
     showToast(`${verb} ${names.length} file${names.length === 1 ? '' : 's'}`)
@@ -465,7 +803,7 @@ async function toggleSelectedPins() {
 }
 
 async function unpinDeleted(fileName: string) {
-  pinnedFiles.value = pinnedFiles.value.filter((name) => name !== fileName)
+  historyStore.setPinnedFiles(pinnedFiles.value.filter((name) => name !== fileName))
   try {
     await updatePins(pinnedFiles.value)
   } catch {
@@ -474,31 +812,18 @@ async function unpinDeleted(fileName: string) {
 }
 
 function requestDeleteAll() {
-  if (!files.value.length || bulkDeleting.value) return
+  if (!deleteAllTargetFiles.value.length || bulkDeleting.value) return
   deleteConfirmMode.value = 'all'
   deleteAcknowledged.value = false
   deleteConfirmOpen.value = true
-  actionsOpen.value = false
-  closeRowMoreMenu()
+  closeRowMoreMenu(false)
 }
 
 async function deleteAll() {
-  const result = await deleteNamesConcurrently(files.value.map((file) => file.file_name))
+  const targets = deleteAllTargetFiles.value.map((file) => file.file_name)
+  const result = await deleteNamesConcurrently(targets)
   if (result.deleted) showToast(`Deleted ${result.deleted} file(s)`)
   if (result.failed) showToast(`${result.failed} file(s) could not be deleted`, 'error')
-}
-
-function previewName(f: PasteFile) {
-  const stored = getStoredEncryptedFile(f.file_name)
-  if (stored?.name) return stored.name
-  const metadataName = fileMetaMap.value[f.file_name]?.display_name?.trim()
-  if (metadataName) return metadataName
-  if (f.file_name.toLowerCase().endsWith('.rpenc')) return f.file_name.slice(0, -6)
-  return f.file_name
-}
-
-function isEncryptedFile(f: PasteFile): boolean {
-  return f.file_name.toLowerCase().endsWith('.rpenc') || !!getStoredEncryptedFile(f.file_name)
 }
 
 function compactPreviewName(name: string, maxBase = 15): string {
@@ -534,6 +859,18 @@ function displayExtension(f: PasteFile): string {
 function isImage(name: string) { return /\.(jpe?g|png|gif|webp|avif|svg|bmp|tiff?|ico)$/i.test(name) }
 function isVideo(name: string) { return /\.(mp4|webm|mov|avi|mkv|ogv|m4v|3gp)$/i.test(name) }
 function isText(name: string) { return /\.(txt|md|markdown|csv|log|json|xml|ya?ml|toml|ini|conf|cfg|js|ts|tsx|jsx|py|rs|go|java|c|cc|cpp|h|hpp|css|html?)$/i.test(name) }
+
+function isTextMimeOrName(type: string, name: string): boolean {
+  const safe = sanitizeDecryptedMimeType(type, 'preview')
+  return safe.startsWith('text/') || isText(name)
+}
+
+function isPreviewMimeType(type: string, name: string): boolean {
+  const safe = sanitizeDecryptedMimeType(type, 'preview')
+  if (safe.startsWith('image/') || safe.startsWith('video/') || safe.startsWith('text/')) return true
+  return isImage(name) || isVideo(name) || isText(name)
+}
+
 function previewKind(f: PasteFile): 'image' | 'video' | 'text' | 'none' {
   const mime = (fileMetaMap.value[f.file_name]?.mime_type ?? '').toLowerCase()
   if (mime.startsWith('image/')) return 'image'
@@ -553,71 +890,148 @@ function isTooLargeToDecryptForPreview(f: PasteFile): boolean {
 function canInlinePreview(f: PasteFile): boolean {
   const stored = getStoredEncryptedFile(f.file_name)
   if (previewKind(f) === 'none' || isTooLargeToDecryptForPreview(f)) return false
-  if (f.file_name.toLowerCase().endsWith('.rpenc')) return !!stored && !stored.key.startsWith('pw:')
+  if (isEncryptedFile(f)) return !!stored && !stored.key.startsWith('pw:')
   return true
 }
 
-function clearPreviewObjectUrl(state: PreviewState | null) {
-  if (state?.url.startsWith('blob:')) URL.revokeObjectURL(state.url)
+function isFullDecryptedCache(cached: CachedHistoryPreview): boolean {
+  return cached.metadata.size > 0 ? cached.blob.size === cached.metadata.size : !cached.textTruncated
 }
 
-function previewCacheKey(file: PasteFile): string {
-  return file.file_name
-}
+function cacheDecryptedResult(
+  file: PasteFile,
+  result: DecryptionResult,
+  textInfo?: { text: string; truncated: boolean },
+): { blob: Blob; metadata: DecryptionResult['metadata']; textContent?: string; textTruncated: boolean } {
+  const safeMime = sanitizeDecryptedMimeType(result.metadata.type, 'preview')
+  const safeBlob = result.blob.type === safeMime ? result.blob : new Blob([result.blob], { type: safeMime })
+  const safeMeta = { ...result.metadata, type: safeMime }
+  const isBlobTruncated = safeMeta.size > 0 && safeBlob.size < safeMeta.size
+  const textTruncated = Boolean(textInfo?.truncated || isBlobTruncated)
 
-function cachedPreview(file: PasteFile): CachedPreview | null {
-  const key = previewCacheKey(file)
-  const entry = previewCache.get(key)
-  if (!entry) return null
-  // Refresh the entry's position to keep the cache least-recently-used.
-  previewCache.delete(key)
-  previewCache.set(key, entry)
-  return entry
-}
+  historyStore.setCachedPreview(file.file_name, {
+    blob: safeBlob,
+    metadata: safeMeta,
+    textContent: textInfo?.text,
+    textTruncated,
+  })
 
-function cachePreview(file: PasteFile, entry: CachedPreview) {
-  if (entry.blob.size > PREVIEW_CACHE_ENTRY_MAX_BYTES) return
-  const key = previewCacheKey(file)
-  const previous = previewCache.get(key)
-  if (previous) previewCacheBytes -= previous.blob.size
-  previewCache.set(key, entry)
-  previewCacheBytes += entry.blob.size
-  while (previewCacheBytes > PREVIEW_CACHE_MAX_BYTES) {
-    const oldest = previewCache.entries().next().value as [string, CachedPreview] | undefined
-    if (!oldest) break
-    previewCache.delete(oldest[0])
-    previewCacheBytes -= oldest[1].blob.size
+  return {
+    blob: safeBlob,
+    metadata: safeMeta,
+    textContent: textInfo?.text,
+    textTruncated,
   }
 }
 
-function previewStateFromCache(file: PasteFile, cached: CachedPreview, x: number, y: number): PreviewState {
+function previewStateFromCached(file: PasteFile, cached: CachedHistoryPreview, x = 0, y = 0): PreviewState {
   return {
     file,
     url: URL.createObjectURL(cached.blob),
-    name: cached.name,
-    type: cached.type,
+    ownsUrl: true,
+    name: cached.metadata.name || previewName(file),
+    type: sanitizeDecryptedMimeType(cached.metadata.type, 'preview'),
     textContent: cached.textContent,
+    textTruncated: cached.textTruncated,
     x,
     y,
     loading: false,
   }
 }
 
-function isPasswordEncryptedFile(f: PasteFile): boolean {
-  return getStoredEncryptedFile(f.file_name)?.key.startsWith('pw:') ?? false
+function openPreviewFromDecrypted(
+  file: PasteFile,
+  entry: { blob: Blob; metadata: DecryptionResult['metadata']; textContent?: string; textTruncated: boolean },
+) {
+  previewToken += 1
+  clearPreviewObjectUrl(preview.value)
+  preview.value = {
+    file,
+    url: URL.createObjectURL(entry.blob),
+    ownsUrl: true,
+    name: entry.metadata.name || previewName(file),
+    type: entry.metadata.type,
+    textContent: entry.textContent,
+    textTruncated: entry.textTruncated,
+    x: 0,
+    y: 0,
+    loading: false,
+  }
 }
 
-function canDownloadEncrypted(f: PasteFile): boolean {
-  const stored = getStoredEncryptedFile(f.file_name)
-  return !!stored && !stored.key.startsWith('pw:')
+function positionRowMoreMenu() {
+  const trigger = rowMoreTrigger.value
+  const menu = rowMoreMenuRef.value
+  if (!trigger || !menu) return
+  const gutter = 12
+  const gap = 6
+  const triggerBox = trigger.getBoundingClientRect()
+  const menuBox = menu.getBoundingClientRect()
+  const left = Math.max(
+    gutter,
+    Math.min(triggerBox.right - menuBox.width, window.innerWidth - gutter - menuBox.width),
+  )
+  const below = triggerBox.bottom + gap
+  const above = triggerBox.top - menuBox.height - gap
+  const top = below + menuBox.height <= window.innerHeight - gutter
+    ? below
+    : Math.max(gutter, Math.min(above, window.innerHeight - menuBox.height - gutter))
+  rowMoreMenuStyle.value = {
+    position: 'fixed',
+    left: `${left}px`,
+    top: `${top}px`,
+  }
 }
 
-function canChangeDecryptionPassword(f: PasteFile): boolean {
-  return isPasswordEncryptedFile(f) && passwordChangesRemaining(f.file_name) > 0
-}
-
-function closeRowMoreMenu() {
+function closeRowMoreMenu(restoreFocus = false) {
+  const trigger = rowMoreTrigger.value
   rowMoreOpen.value = null
+  rowMoreMenuStyle.value = {}
+  if (restoreFocus && trigger?.isConnected) {
+    void nextTick(() => trigger.focus())
+  }
+}
+
+async function toggleRowMore(name: string, event: MouseEvent) {
+  if (rowMoreOpen.value === name) {
+    closeRowMoreMenu(true)
+    return
+  }
+  rowMoreTrigger.value = event.currentTarget as HTMLButtonElement
+  rowMoreOpen.value = name
+  lastMenuOpen = performance.now()
+  await nextTick()
+  positionRowMoreMenu()
+  rowMoreMenuRef.value?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus()
+}
+
+function onRowMenuKeydown(event: KeyboardEvent) {
+  const menu = rowMoreMenuRef.value
+  if (!menu) return
+  const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeRowMoreMenu(true)
+    return
+  }
+  if (!items.length) return
+  const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement)
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    items[(currentIndex + 1 + items.length) % items.length].focus()
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    items[(currentIndex - 1 + items.length) % items.length].focus()
+  } else if (event.key === 'Home') {
+    event.preventDefault()
+    items[0].focus()
+  } else if (event.key === 'End') {
+    event.preventDefault()
+    items[items.length - 1].focus()
+  } else if (event.key === 'Tab') {
+    closeRowMoreMenu(false)
+  }
 }
 
 function openPasswordModal(file: PasteFile) {
@@ -629,13 +1043,14 @@ function openPasswordModal(file: PasteFile) {
     showToast('Password change limit reached for this file', 'error')
     return
   }
+  closeRowMoreMenu(false)
   passwordModalOpen.value = true
   passwordModalFile.value = file
   currentPassword.value = ''
   newPassword.value = ''
   confirmPassword.value = ''
+  showChangePasswords.value = false
   passwordChangeError.value = ''
-  closeRowMoreMenu()
 }
 
 function doClosePasswordModal(force: boolean) {
@@ -645,6 +1060,7 @@ function doClosePasswordModal(force: boolean) {
   currentPassword.value = ''
   newPassword.value = ''
   confirmPassword.value = ''
+  showChangePasswords.value = false
   passwordChangeError.value = ''
   passwordChangeStatus.value = ''
   passwordChangePercent.value = 0
@@ -659,6 +1075,7 @@ function doClosePasswordPreviewModal(force: boolean) {
   passwordPreviewOpen.value = false
   passwordPreviewFile.value = null
   passwordPreviewValue.value = ''
+  showPasswordPreviewValue.value = false
   passwordPreviewError.value = ''
   passwordPromptAction.value = 'preview'
 }
@@ -671,6 +1088,7 @@ function openPasswordPreviewModal(file: PasteFile, action: 'preview' | 'download
   passwordPreviewOpen.value = true
   passwordPreviewFile.value = file
   passwordPreviewValue.value = ''
+  showPasswordPreviewValue.value = false
   passwordPreviewError.value = ''
   passwordPromptAction.value = action
 }
@@ -680,6 +1098,7 @@ function doCloseKeyPreviewModal(force: boolean) {
   keyPreviewOpen.value = false
   keyPreviewFile.value = null
   keyPreviewValue.value = ''
+  showKeyPreviewValue.value = false
   keyPreviewError.value = ''
   keyPromptAction.value = 'preview'
 }
@@ -692,26 +1111,45 @@ function openKeyPreviewModal(file: PasteFile, action: 'preview' | 'download' = '
   keyPreviewOpen.value = true
   keyPreviewFile.value = file
   keyPreviewValue.value = ''
+  showKeyPreviewValue.value = false
   keyPreviewError.value = ''
   keyPromptAction.value = action
 }
+
+useDialogFocusTrap({
+  open: passwordModalOpen,
+  containerRef: passwordModalRef,
+  busy: changingPassword,
+  initialFocusRef: passwordModalCurrentInputRef,
+  onClose: closePasswordModal,
+})
+
+useDialogFocusTrap({
+  open: passwordPreviewOpen,
+  containerRef: passwordPreviewModalRef,
+  busy: passwordPreviewBusy,
+  initialFocusRef: passwordPreviewInputRef,
+  onClose: closePasswordPreviewModal,
+})
+
+useDialogFocusTrap({
+  open: keyPreviewOpen,
+  containerRef: keyPreviewModalRef,
+  busy: keyPreviewBusy,
+  initialFocusRef: keyPreviewInputRef,
+  onClose: closeKeyPreviewModal,
+})
 
 function setPasswordChangeProgress(status: string, percent: number) {
   passwordChangeStatus.value = status
   passwordChangePercent.value = Math.max(0, Math.min(100, Math.round(percent)))
 }
 
-function fetchEncryptedPayload(fileName: string, key: CryptoKey, onProgress?: (percent: number) => void): Promise<Blob> {
-  return fetchEncryptedPayloadBlob(fileUrl(fileName), key, {
-    headers: { Authorization: getAuthToken() },
-  }, onProgress)
-}
-
 async function submitPasswordChange() {
   const file = passwordModalFile.value
-  if (!file) return
-  const stored = getStoredEncryptedFile(file.file_name)
-  if (!stored || !stored.key.startsWith('pw:')) {
+  if (!file || changingPassword.value) return
+  const salt = passwordSaltForFile(file)
+  if (!salt) {
     passwordChangeError.value = 'Password key is not available for this file.'
     return
   }
@@ -740,13 +1178,17 @@ async function submitPasswordChange() {
   changingPassword.value = true
   setPasswordChangeProgress('Downloading encrypted file…', 0)
   try {
-    const cryptoKey = await resolveDecryptionKey({ password: currentPassword.value, salt: stored.key.slice(3) })
-    const payload = await fetchEncryptedPayload(file.file_name, cryptoKey, (percent) => {
-      setPasswordChangeProgress('Downloading encrypted file…', percent * 0.4)
+    const keyPromise = resolveDecryptionKey({ password: currentPassword.value, salt })
+    const decrypted = await fetchAndDecryptEncryptedFile(fileCandidateUrls(file.file_name), keyPromise, {
+      headers: authHeaders(),
+      onProgress: (percent) => {
+        setPasswordChangeProgress('Downloading encrypted file…', percent * 0.42)
+      },
     })
-    setPasswordChangeProgress('Decrypting with current password…', 40)
-    const decrypted = await decryptBlobWithCryptoKey(payload, cryptoKey)
-    const baseName = file.file_name.endsWith('.rpenc') ? file.file_name.slice(0, -6) : decrypted.metadata.name
+    setPasswordChangeProgress('Decrypting with current password…', 42)
+    const baseName = file.file_name.toLowerCase().endsWith('.rpenc')
+      ? file.file_name.slice(0, -6)
+      : decrypted.metadata.name
     const plainFile = new File([decrypted.blob], baseName, {
       type: decrypted.metadata.type || 'application/octet-stream',
     })
@@ -768,22 +1210,23 @@ async function submitPasswordChange() {
     })
     const nextFileName = upload.fileName
     setPasswordChangeProgress('Finalizing history…', 100)
+    historyStore.deleteCachedPreview(file.file_name)
     const nextCount = getPasswordChangeCount(file.file_name) + 1
     setPasswordChangeCount(file.file_name, nextCount)
     if (nextFileName && nextFileName !== file.file_name) setPasswordChangeCount(nextFileName, nextCount)
     showToast('Decryption password updated')
-    closeRowMoreMenu()
     doClosePasswordModal(true)
     void (async () => {
       try {
         if (nextFileName && nextFileName !== file.file_name) {
           await deleteFile(file.file_name)
-          files.value = files.value.filter((item) => item.file_name !== file.file_name)
+          optimisticDeletedFiles.add(file.file_name)
+          historyStore.setFiles(files.value.filter((item) => item.file_name !== file.file_name))
           selectedFiles.value.delete(file.file_name)
         }
         await refreshSilently()
-      } catch (error) {
-        console.error('Password change post-refresh failed', error)
+      } catch (err) {
+        console.error('Password change post-refresh failed', err)
       }
     })()
   } catch (e: any) {
@@ -795,16 +1238,11 @@ async function submitPasswordChange() {
   }
 }
 
-function isPreviewMimeType(type: string, name: string): boolean {
-  if (type.startsWith('image/') || type.startsWith('video/') || type.startsWith('text/')) return true
-  return isImage(name) || isVideo(name) || isText(name)
-}
-
 async function submitPasswordPreview() {
   const file = passwordPreviewFile.value
-  if (!file) return
-  const stored = getStoredEncryptedFile(file.file_name)
-  if (!stored || !stored.key.startsWith('pw:')) {
+  if (!file || passwordPreviewBusy.value) return
+  const salt = passwordSaltForFile(file)
+  if (!salt) {
     passwordPreviewError.value = 'Password key is not available for this file.'
     return
   }
@@ -812,31 +1250,30 @@ async function submitPasswordPreview() {
     passwordPreviewError.value = 'Decryption password is required.'
     return
   }
+  const action = passwordPromptAction.value
+  const wantTextPrefix = action === 'preview' && previewKind(file) === 'text'
   passwordPreviewError.value = ''
   passwordPreviewBusy.value = true
   try {
-    const cryptoKey = await resolveDecryptionKey({ password: passwordPreviewValue.value, salt: stored.key.slice(3) })
-    const decrypted = await decryptBlobWithCryptoKey(await fetchEncryptedPayload(file.file_name, cryptoKey), cryptoKey)
-    if (passwordPromptAction.value === 'download') {
-      triggerDownload(decrypted.blob, decrypted.metadata.name)
+    const keyPromise = resolveDecryptionKey({ password: passwordPreviewValue.value, salt })
+    const decrypted = await fetchAndDecryptEncryptedFile(fileCandidateUrls(file.file_name), keyPromise, {
+      headers: authHeaders(),
+      ...(wantTextPrefix ? { maxPlaintextBytes: TEXT_PREVIEW_BYTES } : {}),
+    })
+    const textInfo = isTextMimeOrName(decrypted.metadata.type, decrypted.metadata.name)
+      ? await readPreviewText(decrypted.blob)
+      : undefined
+    const cachedEntry = cacheDecryptedResult(file, decrypted, textInfo)
+
+    if (action === 'download') {
+      triggerDownload(cachedEntry.blob, cachedEntry.metadata.name)
       doClosePasswordPreviewModal(true)
       return
     }
-    if (!isPreviewMimeType(decrypted.metadata.type, decrypted.metadata.name)) {
+    if (!isPreviewMimeType(cachedEntry.metadata.type, cachedEntry.metadata.name)) {
       throw new Error('This password-encrypted file type has no inline preview')
     }
-    const textContent = isText(decrypted.metadata.name) ? await readPreviewText(decrypted.blob) : undefined
-    clearPreviewObjectUrl(preview.value)
-    preview.value = {
-      file,
-      url: URL.createObjectURL(decrypted.blob),
-      name: decrypted.metadata.name,
-      type: decrypted.metadata.type,
-      textContent,
-      x: 0,
-      y: 0,
-      loading: false,
-    }
+    openPreviewFromDecrypted(file, cachedEntry)
     doClosePasswordPreviewModal(true)
   } catch (e: any) {
     passwordPreviewError.value = e.message ?? 'Could not decrypt preview'
@@ -848,25 +1285,35 @@ async function submitPasswordPreview() {
 async function submitKeyPreview() {
   const file = keyPreviewFile.value
   const key = keyPreviewValue.value.trim()
-  if (!file) return
+  if (!file || keyPreviewBusy.value) return
   if (!key) {
     keyPreviewError.value = 'Decryption key is required.'
     return
   }
+  const action = keyPromptAction.value
+  const wantTextPrefix = action === 'preview' && previewKind(file) === 'text'
   keyPreviewError.value = ''
   keyPreviewBusy.value = true
   try {
-    const cryptoKey = await resolveDecryptionKey({ rawKey: key })
-    const decrypted = await decryptBlobWithCryptoKey(await fetchEncryptedPayload(file.file_name, cryptoKey), cryptoKey)
+    const keyPromise = resolveDecryptionKey({ rawKey: key })
+    const decrypted = await fetchAndDecryptEncryptedFile(fileCandidateUrls(file.file_name), keyPromise, {
+      headers: authHeaders(),
+      ...(wantTextPrefix ? { maxPlaintextBytes: TEXT_PREVIEW_BYTES } : {}),
+    })
     // Only retain keys that successfully decrypt the authenticated payload.
     rememberEncryptedFile(file.file_name, key, decrypted.metadata, window.location.origin)
-    if (keyPromptAction.value === 'download') {
-      triggerDownload(decrypted.blob, decrypted.metadata.name)
+    const textInfo = isTextMimeOrName(decrypted.metadata.type, decrypted.metadata.name)
+      ? await readPreviewText(decrypted.blob)
+      : undefined
+    const cachedEntry = cacheDecryptedResult(file, decrypted, textInfo)
+
+    if (action === 'download') {
+      triggerDownload(cachedEntry.blob, cachedEntry.metadata.name)
       doCloseKeyPreviewModal(true)
       return
     }
     doCloseKeyPreviewModal(true)
-    await openPreview(file)
+    openPreviewFromDecrypted(file, cachedEntry)
   } catch (e: any) {
     keyPreviewError.value = e.message ?? 'Could not decrypt preview'
   } finally {
@@ -884,22 +1331,6 @@ function triggerDownload(blob: Blob, fileName: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
 
-function getAuthToken(): string {
-  return localStorage.getItem('rp_token') ?? sessionStorage.getItem('rp_token') ?? ''
-}
-
-const accountRequired = computed(() => !getAuthToken())
-
-const selectedFilesList = computed(() => files.value.filter((file) => selectedFiles.value.has(file.file_name)))
-const selectedCount = computed(() => selectedFiles.value.size)
-const hasSelection = computed(() => selectedCount.value > 0)
-const allVisibleSelected = computed(
-  () => paginatedFiles.value.length > 0 && paginatedFiles.value.every((file) => selectedFiles.value.has(file.file_name)),
-)
-const allFilteredSelected = computed(
-  () => filtered.value.length > 0 && filtered.value.every((file) => selectedFiles.value.has(file.file_name)),
-)
-
 function toggleSelection(name: string, enabled: boolean) {
   const next = new Set(selectedFiles.value)
   if (enabled) next.add(name)
@@ -914,15 +1345,15 @@ function toggleSelectAll(enabled: boolean) {
   }
   const next = new Set(selectedFiles.value)
   if (enabled) {
-    for (const file of paginatedFiles.value) next.add(file.file_name)
+    for (const file of visibleRows.value) next.add(file.file_name)
   } else {
-    for (const file of paginatedFiles.value) next.delete(file.file_name)
+    for (const file of visibleRows.value) next.delete(file.file_name)
   }
   selectedFiles.value = next
 }
 
 function selectAllFiltered() {
-  selectedFiles.value = new Set(filtered.value.map((file) => file.file_name))
+  selectedFiles.value = new Set(matchingFiles.value.map((file) => file.file_name))
 }
 
 function clearSelection() {
@@ -961,11 +1392,19 @@ async function downloadIndividually(selected: PasteFile[], totalSize: number) {
   if (failed) showToast(`${failed} of ${selected.length} download(s) could not be started`, 'error')
 }
 
+function zipAsync(entries: Record<string, Uint8Array>): Promise<Uint8Array<ArrayBuffer>> {
+  return new Promise((resolve, reject) => {
+    zip(entries, { level: 0 }, (err, data) => {
+      if (err) reject(err)
+      else resolve(data)
+    })
+  })
+}
+
 async function downloadSelectedAsZip() {
   if (!hasSelection.value || bulkDownloading.value) return
   bulkDownloading.value = true
-  actionsOpen.value = false
-  const auth = getAuthToken()
+  const headers = authHeaders()
   const selected = [...selectedFilesList.value]
   const totalSize = selected.reduce((sum, file) => sum + file.file_size, 0)
   if (totalSize > ZIP_MAX_TOTAL_BYTES) {
@@ -976,26 +1415,36 @@ async function downloadSelectedAsZip() {
     }
     return
   }
+
   const entries: Record<string, Uint8Array> = {}
   const names = new Set<string>()
   const failed: string[] = []
+  let cursor = 0
+
   try {
-    for (const file of selected) {
-      try {
-        const response = await fetch(fileUrl(file.file_name), {
-          headers: { Authorization: auth },
-        })
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const bytes = new Uint8Array(await response.arrayBuffer())
-        entries[uniqueArchiveName(file.file_name, names)] = bytes
-      } catch (error) {
-        console.error('Bulk download entry failed', { fileName: file.file_name, error })
-        failed.push(file.file_name)
+    const worker = async () => {
+      while (cursor < selected.length) {
+        const file = selected[cursor]
+        cursor += 1
+        try {
+          const response = await fetch(fileUrl(file.file_name), { headers })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          const bytes = new Uint8Array(await response.arrayBuffer())
+          entries[uniqueArchiveName(file.file_name, names)] = bytes
+        } catch (err) {
+          console.error('Bulk download entry failed', { fileName: file.file_name, error: err })
+          failed.push(file.file_name)
+        }
       }
     }
+
+    await Promise.all(
+      Array.from({ length: Math.min(ZIP_DOWNLOAD_CONCURRENCY, selected.length) }, () => worker()),
+    )
+
     const archiveEntries = Object.keys(entries)
     if (!archiveEntries.length) throw new Error('Download failed for all selected files')
-    const archive = zipSync(entries, { level: 0 })
+    const archive = await zipAsync(entries)
     triggerDownload(
       new Blob([archive as BlobPart], { type: 'application/zip' }),
       `yaemipaste-history-${Date.now()}.zip`,
@@ -1014,8 +1463,7 @@ function requestDeleteSelected() {
   deleteConfirmMode.value = 'selected'
   deleteAcknowledged.value = false
   deleteConfirmOpen.value = true
-  actionsOpen.value = false
-  closeRowMoreMenu()
+  closeRowMoreMenu(false)
 }
 
 function closeDeleteConfirm() {
@@ -1044,7 +1492,6 @@ async function deleteSelected() {
   if (!hasSelection.value || bulkDeleting.value) return
   const selected = [...selectedFilesList.value]
   if (!selected.length) return
-  actionsOpen.value = false
   bulkDeleting.value = true
   try {
     const result = await deleteNamesConcurrently(selected.map((file) => file.file_name))
@@ -1066,20 +1513,23 @@ async function deleteNamesConcurrently(names: string[]): Promise<{ deleted: numb
       try {
         await deleteFile(name)
         deletedNames.add(name)
-      } catch (error) {
+      } catch (err) {
         failed += 1
-        console.error('Bulk delete failed', { fileName: name, error })
+        console.error('Bulk delete failed', { fileName: name, error: err })
       }
     }
   }
   await Promise.all(Array.from({ length: Math.min(DELETE_CONCURRENCY, names.length) }, () => worker()))
   if (deletedNames.size) {
-    for (const name of deletedNames) optimisticDeletedFiles.add(name)
-    files.value = files.value.filter((file) => !deletedNames.has(file.file_name))
+    for (const name of deletedNames) {
+      optimisticDeletedFiles.add(name)
+      historyStore.deleteCachedPreview(name)
+    }
+    historyStore.setFiles(files.value.filter((file) => !deletedNames.has(file.file_name)))
     selectedFiles.value = new Set([...selectedFiles.value].filter((name) => !deletedNames.has(name)))
     const removedPinned = pinnedFiles.value.filter((name) => deletedNames.has(name))
     if (removedPinned.length) {
-      pinnedFiles.value = pinnedFiles.value.filter((name) => !deletedNames.has(name))
+      historyStore.setPinnedFiles(pinnedFiles.value.filter((name) => !deletedNames.has(name)))
       void updatePins(pinnedFiles.value).catch(() => undefined)
     }
   }
@@ -1094,7 +1544,7 @@ async function deleteNamesConcurrently(names: string[]): Promise<{ deleted: numb
  */
 async function downloadStoredFile(f: PasteFile) {
   const url = fileUrl(f.file_name)
-  const headers = { Authorization: getAuthToken() }
+  const headers = authHeaders()
   if (f.file_size > BLOB_PREVIEW_MAX_BYTES) {
     // Token-scoped check, so a stale row reports here instead of failing
     // silently in the hidden frame or falling through to someone else's file.
@@ -1110,11 +1560,16 @@ async function downloadStoredFile(f: PasteFile) {
 
 async function downloadFile(f: PasteFile) {
   const stored = getStoredEncryptedFile(f.file_name)
-  if (stored?.key.startsWith('pw:')) {
+  const cached = isEncryptedFile(f) ? historyStore.getCachedPreview(f.file_name) : undefined
+  if (cached && isFullDecryptedCache(cached)) {
+    triggerDownload(cached.blob, cached.metadata.name || previewName(f))
+    return
+  }
+  if (isPasswordEncryptedFile(f)) {
     openPasswordPreviewModal(f, 'download')
     return
   }
-  if (f.file_name.endsWith('.rpenc') && !stored) {
+  if (f.file_name.toLowerCase().endsWith('.rpenc') && !stored) {
     openKeyPreviewModal(f, 'download')
     return
   }
@@ -1124,141 +1579,254 @@ async function downloadFile(f: PasteFile) {
       return
     }
     if (f.file_size > BLOB_PREVIEW_MAX_BYTES) showToast(`Downloading and decrypting ${previewName(f)}…`)
-    const cryptoKey = await resolveDecryptionKey({ rawKey: stored.key })
-    const decrypted = await decryptBlobWithCryptoKey(await fetchEncryptedPayload(f.file_name, cryptoKey), cryptoKey)
-    triggerDownload(decrypted.blob, decrypted.metadata.name)
+    const decrypted = await fetchAndDecryptEncryptedFile(
+      fileCandidateUrls(f.file_name),
+      resolveDecryptionKey({ rawKey: stored.key }),
+      { headers: authHeaders() },
+    )
+    const cachedEntry = cacheDecryptedResult(f, decrypted)
+    triggerDownload(cachedEntry.blob, cachedEntry.metadata.name)
   } catch (e: any) {
     showToast(e.message ?? 'Download failed', 'error')
   }
 }
 
 async function buildPreview(f: PasteFile, x = 0, y = 0, signal?: AbortSignal): Promise<PreviewState> {
-  const cached = cachedPreview(f)
-  if (cached) return previewStateFromCache(f, cached, x, y)
+  const cached = historyStore.getCachedPreview(f.file_name)
+  if (cached) {
+    if (cached.textContent === undefined && isTextMimeOrName(cached.metadata.type, cached.metadata.name)) {
+      const textInfo = await readPreviewText(cached.blob)
+      cached.textContent = textInfo.text
+      cached.textTruncated = textInfo.truncated || (cached.metadata.size > 0 && cached.blob.size < cached.metadata.size)
+    }
+    return previewStateFromCached(f, cached, x, y)
+  }
+
   const stored = getStoredEncryptedFile(f.file_name)
   const kind = previewKind(f)
   const apiUrl = fileUrl(f.file_name)
   const fallbackUrl = publicPathRawFileUrl(f.file_name)
+  const headers = authHeaders()
+
   const fetchPreviewPayload = async (): Promise<Response> => {
     try {
-      const response = await fetch(apiUrl, {
-        cache: 'no-store',
-        headers: { Authorization: getAuthToken() },
-        signal,
-      })
+      const response = await fetch(apiUrl, { cache: 'no-store', headers, signal })
       if (response.ok) return response
-    } catch (error) {
-      if ((error as DOMException | null)?.name === 'AbortError') throw error
+    } catch (err) {
+      if (isAbortError(err)) throw err
     }
     if (fallbackUrl === apiUrl) throw new Error('Preview download failed')
     const fallback = await fetch(fallbackUrl, { cache: 'no-store', signal })
     if (!fallback.ok) throw new Error('Preview download failed')
     return fallback
   }
+
   const fetchTextPrefix = async () => {
     // One byte past the limit shows whether the file continues beyond it.
     const prefixBytes = TEXT_PREVIEW_BYTES + 1
     try {
-      const prefix = await fetchPayloadPrefix(apiUrl, prefixBytes, { headers: { Authorization: getAuthToken() }, signal })
+      const prefix = await fetchPayloadPrefix(apiUrl, prefixBytes, { headers, signal })
       if (prefix.ok) return prefix
-    } catch (error) {
-      if ((error as DOMException | null)?.name === 'AbortError') throw error
+    } catch (err) {
+      if (isAbortError(err)) throw err
     }
     if (fallbackUrl === apiUrl) throw new Error('Preview download failed')
     const fallback = await fetchPayloadPrefix(fallbackUrl, prefixBytes, { signal })
     if (!fallback.ok) throw new Error('Preview download failed')
     return fallback
   }
+
   // Let FilePreview stream it: the browser reads images and video by itself
   // from the URL, and text previews fetch a bounded prefix.
   const streamedPreview = (): PreviewState => ({
     file: f,
     url: apiUrl,
+    ownsUrl: false,
     name: previewName(f),
     type: kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : 'text/plain',
     x,
     y,
     loading: false,
   })
+
   if (!stored || stored.key.startsWith('pw:')) {
     if (kind === 'text') {
       const prefix = await fetchTextPrefix()
       if (prefix.encrypted) return streamedPreview()
-      const payload = new Blob([prefix.bytes], { type: prefix.contentType || 'text/plain' })
-      const cachedPreviewResult: CachedPreview = {
-        blob: payload,
+      const textSlice = prefix.bytes.subarray(0, TEXT_PREVIEW_BYTES)
+      const safeType = sanitizeDecryptedMimeType(prefix.contentType || 'text/plain', 'preview')
+      const payload = new Blob([textSlice], { type: safeType })
+      const textInfo = await readPreviewText(payload)
+      const textTruncated = prefix.bytes.byteLength > TEXT_PREVIEW_BYTES || textInfo.truncated
+      const metadata = {
         name: previewName(f),
-        type: payload.type,
-        textContent: await readPreviewText(payload),
+        type: safeType,
+        size: prefix.totalSize ?? f.file_size,
+        createdAt: f.created_at ?? '',
+        uploader: '',
       }
-      cachePreview(f, cachedPreviewResult)
-      return previewStateFromCache(f, cachedPreviewResult, x, y)
+      historyStore.setCachedPreview(f.file_name, {
+        blob: payload,
+        metadata,
+        textContent: textInfo.text,
+        textTruncated,
+      })
+      return {
+        file: f,
+        url: URL.createObjectURL(payload),
+        ownsUrl: true,
+        name: metadata.name,
+        type: metadata.type,
+        textContent: textInfo.text,
+        textTruncated,
+        x,
+        y,
+        loading: false,
+      }
     }
     if (f.file_size > BLOB_PREVIEW_MAX_BYTES) return streamedPreview()
     const response = await fetchPreviewPayload()
-    const payload = await response.blob()
-    const cachedPreviewResult: CachedPreview = {
-      blob: payload,
+    const rawBlob = await response.blob()
+    const rawType = response.headers.get('content-type')
+      || (kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : 'application/octet-stream')
+    const safeType = sanitizeDecryptedMimeType(rawType, 'preview')
+    const payload = rawBlob.type === safeType ? rawBlob : new Blob([rawBlob], { type: safeType })
+    const metadata = {
       name: previewName(f),
-      type: response.headers.get('content-type')
-        || (kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : 'application/octet-stream'),
+      type: safeType,
+      size: payload.size,
+      createdAt: f.created_at ?? '',
+      uploader: '',
     }
-    cachePreview(f, cachedPreviewResult)
-    return previewStateFromCache(f, cachedPreviewResult, x, y)
+    historyStore.setCachedPreview(f.file_name, { blob: payload, metadata })
+    return {
+      file: f,
+      url: URL.createObjectURL(payload),
+      ownsUrl: true,
+      name: metadata.name,
+      type: metadata.type,
+      x,
+      y,
+      loading: false,
+    }
   }
 
-  const response = await fetchPreviewPayload()
-  const decrypted = await decryptEncryptedBlob(await readResponseToBlob(response), stored.key)
-  const textContent = kind === 'text' ? await readPreviewText(decrypted.blob) : undefined
-  const cachedPreviewResult: CachedPreview = {
-    blob: decrypted.blob,
-    name: decrypted.metadata.name,
-    type: decrypted.metadata.type,
-    textContent,
+  const decrypted = await fetchAndDecryptEncryptedFile(
+    fileCandidateUrls(f.file_name),
+    resolveDecryptionKey({ rawKey: stored.key }),
+    {
+      headers,
+      signal,
+      ...(kind === 'text' ? { maxPlaintextBytes: TEXT_PREVIEW_BYTES } : {}),
+    },
+  )
+  const textInfo = kind === 'text' || isTextMimeOrName(decrypted.metadata.type, decrypted.metadata.name)
+    ? await readPreviewText(decrypted.blob)
+    : undefined
+  const cachedEntry = cacheDecryptedResult(f, decrypted, textInfo)
+  return {
+    file: f,
+    url: URL.createObjectURL(cachedEntry.blob),
+    ownsUrl: true,
+    name: cachedEntry.metadata.name || previewName(f),
+    type: cachedEntry.metadata.type,
+    textContent: cachedEntry.textContent,
+    textTruncated: cachedEntry.textTruncated,
+    x,
+    y,
+    loading: false,
   }
-  cachePreview(f, cachedPreviewResult)
-  return previewStateFromCache(f, cachedPreviewResult, x, y)
+}
+
+function clampHoverCoords(clientX: number, clientY: number): { x: number; y: number } {
+  if (typeof window === 'undefined') return { x: clientX, y: clientY }
+  return {
+    x: Math.max(12, Math.min(window.innerWidth - 280, clientX + 18)),
+    y: Math.max(12, Math.min(window.innerHeight - 240, clientY + 18)),
+  }
 }
 
 function moveHover(e: MouseEvent) {
+  hoverClientX = e.clientX
+  hoverClientY = e.clientY
   if (!hoverPreview.value) return
-  hoverPreview.value.x = e.clientX + 18
-  hoverPreview.value.y = e.clientY + 18
+  const clamped = clampHoverCoords(e.clientX, e.clientY)
+  hoverPreview.value.x = clamped.x
+  hoverPreview.value.y = clamped.y
 }
 
-async function showHover(f: PasteFile, e: MouseEvent) {
+function showHover(f: PasteFile, e: MouseEvent) {
   if (!hoverEnabled) return
+  if (hoverTimer) {
+    clearTimeout(hoverTimer)
+    hoverTimer = null
+  }
+  hoverAbortController?.abort()
+  hoverAbortController = null
+  hoverToken += 1
+  clearPreviewObjectUrl(hoverPreview.value)
+  hoverPreview.value = null
+
   if (previewKind(f) === 'text') return
   if (f.file_size > HOVER_PREVIEW_MAX_BYTES) return
   if (!canInlinePreview(f)) return
-  hoverAbortController?.abort()
-  const controller = new AbortController()
-  hoverAbortController = controller
+
+  hoverClientX = e.clientX
+  hoverClientY = e.clientY
   const token = ++hoverToken
-  clearPreviewObjectUrl(hoverPreview.value)
-  hoverPreview.value = {
-    file: f,
-    url: '',
-    name: previewName(f),
-    type: isImage(previewName(f)) ? 'image/*' : 'video/*',
-    x: e.clientX + 18,
-    y: e.clientY + 18,
-    loading: true,
-  }
-  try {
-    const next = await buildPreview(f, e.clientX + 18, e.clientY + 18, controller.signal)
-    if (token === hoverToken) hoverPreview.value = next
-    else clearPreviewObjectUrl(next)
-  } catch (error) {
-    if ((error as DOMException | null)?.name === 'AbortError') return
-    if (token === hoverToken) hoverPreview.value = null
-  } finally {
-    if (hoverAbortController === controller) hoverAbortController = null
-  }
+
+  hoverTimer = setTimeout(async () => {
+    hoverTimer = null
+    if (token !== hoverToken || isUnmounted) return
+
+    const coords = clampHoverCoords(hoverClientX, hoverClientY)
+    const cached = historyStore.getCachedPreview(f.file_name)
+    if (cached) {
+      hoverPreview.value = previewStateFromCached(f, cached, coords.x, coords.y)
+      return
+    }
+
+    const controller = new AbortController()
+    hoverAbortController = controller
+    hoverPreview.value = {
+      file: f,
+      url: '',
+      ownsUrl: false,
+      name: previewName(f),
+      type: isImage(previewName(f)) ? 'image/*' : 'video/*',
+      x: coords.x,
+      y: coords.y,
+      loading: true,
+    }
+    try {
+      const next = await buildPreview(f, coords.x, coords.y, controller.signal)
+      const latest = clampHoverCoords(hoverClientX, hoverClientY)
+      next.x = latest.x
+      next.y = latest.y
+      if (token === hoverToken) {
+        clearPreviewObjectUrl(hoverPreview.value)
+        hoverPreview.value = next
+      } else {
+        clearPreviewObjectUrl(next)
+      }
+    } catch (err) {
+      if (isAbortError(err)) return
+      if (token === hoverToken) {
+        clearPreviewObjectUrl(hoverPreview.value)
+        hoverPreview.value = null
+      }
+    } finally {
+      if (hoverAbortController === controller) hoverAbortController = null
+    }
+  }, HOVER_DEBOUNCE_MS)
 }
 
 function hideHover() {
   if (!hoverEnabled) return
+  if (hoverTimer) {
+    clearTimeout(hoverTimer)
+    hoverTimer = null
+  }
   hoverAbortController?.abort()
   hoverAbortController = null
   hoverToken += 1
@@ -1267,12 +1835,14 @@ function hideHover() {
 }
 
 async function openPreview(f: PasteFile) {
+  hideHover()
+  closeRowMoreMenu(false)
   const stored = getStoredEncryptedFile(f.file_name)
-  if (stored?.key.startsWith('pw:')) {
+  if (isPasswordEncryptedFile(f)) {
     openPasswordPreviewModal(f, isTooLargeToDecryptForPreview(f) ? 'download' : 'preview')
     return
   }
-  if (f.file_name.endsWith('.rpenc') && !stored) {
+  if (f.file_name.toLowerCase().endsWith('.rpenc') && !stored) {
     openKeyPreviewModal(f, isTooLargeToDecryptForPreview(f) ? 'download' : 'preview')
     return
   }
@@ -1281,6 +1851,7 @@ async function openPreview(f: PasteFile) {
   preview.value = {
     file: f,
     url: '',
+    ownsUrl: false,
     name: previewName(f),
     type: isImage(previewName(f)) ? 'image/*' : 'application/octet-stream',
     x: 0,
@@ -1327,70 +1898,172 @@ function goToPage(nextPage: number) {
   currentPage.value = Math.min(totalPages.value, Math.max(1, nextPage))
 }
 
+function clearSearch() {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
+  search.value = ''
+  debouncedSearch.value = ''
+  searching.value = false
+  void nextTick(() => searchInputRef.value?.focus())
+}
+
+function stepActiveRow(delta: 1 | -1) {
+  const rows = visibleRows.value
+  if (!rows.length) return
+  const currentIndex = activeRowName.value
+    ? rows.findIndex((file) => file.file_name === activeRowName.value)
+    : -1
+  const nextIndex = currentIndex === -1
+    ? (delta === 1 ? 0 : rows.length - 1)
+    : Math.max(0, Math.min(rows.length - 1, currentIndex + delta))
+  activeRowName.value = rows[nextIndex].file_name
+  void nextTick(() => {
+    document.querySelector<HTMLElement>('[data-active-row="true"]')?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+useShortcuts(() => [
+  {
+    keys: '/',
+    description: 'Focus search input',
+    when: () => !accountRequired.value && !!searchInputRef.value,
+    handler: () => {
+      searchInputRef.value?.focus()
+      searchInputRef.value?.select()
+    },
+  },
+  {
+    keys: 'ArrowLeft',
+    description: 'Previous page',
+    when: () => !accountRequired.value && !loading.value && currentPage.value > 1,
+    handler: () => goToPage(currentPage.value - 1),
+  },
+  {
+    keys: 'ArrowRight',
+    description: 'Next page',
+    when: () => !accountRequired.value && !loading.value && currentPage.value < totalPages.value,
+    handler: () => goToPage(currentPage.value + 1),
+  },
+  {
+    keys: 'j',
+    description: 'Next row',
+    when: () => !accountRequired.value && !loading.value && visibleRows.value.length > 0,
+    handler: () => stepActiveRow(1),
+  },
+  {
+    keys: 'k',
+    description: 'Previous row',
+    when: () => !accountRequired.value && !loading.value && visibleRows.value.length > 0,
+    handler: () => stepActiveRow(-1),
+  },
+  {
+    keys: 'Enter',
+    description: 'Open highlighted row preview',
+    when: () => {
+      if (accountRequired.value || !activeRowFile.value) return false
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+      return !(
+        activeEl instanceof HTMLButtonElement
+        || activeEl instanceof HTMLAnchorElement
+        || activeEl instanceof HTMLInputElement
+      )
+    },
+    handler: () => {
+      if (activeRowFile.value) void openPreview(activeRowFile.value)
+    },
+  },
+  {
+    keys: 'c',
+    description: 'Copy highlighted row link',
+    when: () => {
+      if (accountRequired.value || !activeRowFile.value) return false
+      const selectedText = typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '') : ''
+      return selectedText.length === 0
+    },
+    handler: () => {
+      if (activeRowFile.value) void copy(activeRowFile.value)
+    },
+  },
+])
+
 watch(filtered, (nextFiles) => {
   if (!hoverPreview.value) return
   const stillVisible = nextFiles.some((item) => item.file_name === hoverPreview.value?.file.file_name)
+    || pinnedFiltered.value.some((item) => item.file_name === hoverPreview.value?.file.file_name)
   if (!stillVisible) hideHover()
 })
 
-watch(paginatedFiles, () => {
+watch(visibleRows, (rows) => {
+  if (activeRowName.value && !rows.some((file) => file.file_name === activeRowName.value)) {
+    activeRowName.value = null
+  }
+  if (rowMoreOpen.value && !rows.some((file) => file.file_name === rowMoreOpen.value)) {
+    closeRowMoreMenu(false)
+  }
   void ensureVisibleMeta()
 }, { immediate: true })
 
-watch([search, sortKey, sortDir], () => {
+watch([debouncedSearch, sortKey, sortDir], () => {
   currentPage.value = 1
 })
 
-watch(search, () => {
-  searching.value = true
-  if (searchIndicatorTimer) clearTimeout(searchIndicatorTimer)
-  searchIndicatorTimer = setTimeout(() => {
+watch(search, (nextValue) => {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
+  if (!nextValue) {
+    debouncedSearch.value = ''
     searching.value = false
-    searchIndicatorTimer = null
-  }, 240)
+    return
+  }
+  searching.value = true
+  searchDebounceTimer = setTimeout(() => {
+    debouncedSearch.value = nextValue
+    searching.value = false
+    searchDebounceTimer = null
+  }, SEARCH_DEBOUNCE_MS)
 })
 
 watch(filtered, () => {
   currentPage.value = Math.min(currentPage.value, totalPages.value)
-  if (!paginatedFiles.value.length) {
-    actionsOpen.value = false
-    closeRowMoreMenu()
+  if (!visibleRows.value.length) {
+    closeRowMoreMenu(false)
+  }
+})
+
+watch(isOnline, (online) => {
+  if (online) {
+    triggerForegroundRefresh()
+    scheduleNextRefresh()
+  } else {
+    clearRefreshTimer()
   }
 })
 
 function onDocumentPointerDown(event: PointerEvent) {
   const target = event.target as Node | null
-  if (actionsOpen.value && actionsMenuRef.value && target && !actionsMenuRef.value.contains(target)) {
-    actionsOpen.value = false
-  }
-  const element = target instanceof Element ? target : null
-  if (rowMoreOpen.value && (!element || !element.closest('.row-more-wrap'))) {
-    closeRowMoreMenu()
+  if (
+    rowMoreOpen.value
+    && !rowMoreTrigger.value?.contains(target)
+    && !rowMoreMenuRef.value?.contains(target)
+  ) {
+    closeRowMoreMenu(false)
   }
 }
 
 function closeMenusOnUserScroll(event: Event) {
   if (performance.now() - lastMenuOpen < 300) return
   const target = event.target as Element | null
-  if (target && target.closest('.actions-menu, .row-item-menu')) return
-  actionsOpen.value = false
-  closeRowMoreMenu()
+  if (target && target.closest('.row-item-menu')) return
+  if (rowMoreOpen.value) closeRowMoreMenu(false)
 }
 
-function toggleBulkActions() {
-  actionsOpen.value = !actionsOpen.value
-  if (actionsOpen.value) lastMenuOpen = performance.now()
+function onWindowResize() {
+  if (rowMoreOpen.value) positionRowMoreMenu()
 }
-
-function toggleRowMore(name: string) {
-  rowMoreOpen.value = rowMoreOpen.value === name ? null : name
-  if (rowMoreOpen.value === name) lastMenuOpen = performance.now()
-}
-
-let refreshTimer: ReturnType<typeof setInterval> | null = null
-let historySocket: WebSocket | null = null
-let historySocketReconnectTimer: ReturnType<typeof setTimeout> | null = null
-let historySocketReconnectDelay = 1_000
 
 function clearHistorySocketReconnect() {
   if (!historySocketReconnectTimer) return
@@ -1412,7 +2085,7 @@ function closeHistorySocket() {
 }
 
 function scheduleHistorySocketReconnect() {
-  if (historySocketReconnectTimer) return
+  if (historySocketReconnectTimer || !HISTORY_WS_ENV || isUnmounted) return
   const delay = historySocketReconnectDelay
   historySocketReconnectDelay = Math.min(30_000, Math.round(historySocketReconnectDelay * 1.8))
   historySocketReconnectTimer = setTimeout(() => {
@@ -1451,6 +2124,7 @@ function connectHistorySocket() {
   historySocket.onopen = () => {
     wsConnected.value = true
     historySocketReconnectDelay = 1_000
+    clearRefreshTimer()
     const token = getAuthToken()
     if (token && historySocket) {
       try {
@@ -1479,6 +2153,7 @@ function connectHistorySocket() {
   historySocket.onclose = () => {
     wsConnected.value = false
     historySocket = null
+    scheduleNextRefresh()
     scheduleHistorySocketReconnect()
   }
 }
@@ -1489,21 +2164,20 @@ function onHistoryRefreshEvent() {
 }
 
 function onWindowFocus() {
-  actionsOpen.value = false
-  closeRowMoreMenu()
+  closeRowMoreMenu(false)
   hideHover()
-  if (accountRequired.value) return
-  void refreshSilently()
+  triggerForegroundRefresh()
 }
 
 function onVisibilityChange() {
   if (document.visibilityState === 'hidden') {
-    actionsOpen.value = false
-    closeRowMoreMenu()
+    closeRowMoreMenu(false)
     hideHover()
+    clearRefreshTimer()
     return
   }
-  if (!accountRequired.value) void refreshSilently()
+  triggerForegroundRefresh()
+  scheduleNextRefresh()
 }
 
 function onCompactNamesMediaChange(event: MediaQueryListEvent) {
@@ -1511,14 +2185,25 @@ function onCompactNamesMediaChange(event: MediaQueryListEvent) {
 }
 
 onMounted(async () => {
+  isUnmounted = false
   await refreshPublicSettings()
-  if (accountRequired.value) loading.value = false
-  else void load()
+  if (accountRequired.value) {
+    loading.value = false
+  } else if (historyStore.loaded) {
+    loading.value = false
+    void loadPins()
+    void ensureVisibleMeta()
+    void refreshSilently()
+  } else {
+    void load()
+  }
+
   compactFileNamesMediaQuery = window.matchMedia('(max-width: 820px)')
   compactFileNames.value = compactFileNamesMediaQuery.matches
   compactFileNamesMediaQuery.addEventListener('change', onCompactNamesMediaChange)
   window.addEventListener('blur', hideHover)
   window.addEventListener('scroll', hideHover, true)
+  window.addEventListener('resize', onWindowResize)
   window.addEventListener('wheel', closeMenusOnUserScroll, { passive: true, capture: true })
   window.addEventListener('touchmove', closeMenusOnUserScroll, { passive: true, capture: true })
   window.addEventListener('focus', onWindowFocus)
@@ -1527,17 +2212,22 @@ onMounted(async () => {
   document.addEventListener('pointerdown', onDocumentPointerDown)
   if (!accountRequired.value) {
     connectHistorySocket()
-    refreshTimer = setInterval(() => {
-      if (!wsConnected.value) void refreshSilently()
-    }, AUTO_REFRESH_MS)
+    scheduleNextRefresh()
   }
 })
+
 onBeforeUnmount(() => {
+  isUnmounted = true
+  if (hoverTimer) {
+    clearTimeout(hoverTimer)
+    hoverTimer = null
+  }
   hoverAbortController?.abort()
   compactFileNamesMediaQuery?.removeEventListener('change', onCompactNamesMediaChange)
   compactFileNamesMediaQuery = null
   window.removeEventListener('blur', hideHover)
   window.removeEventListener('scroll', hideHover, true)
+  window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('wheel', closeMenusOnUserScroll, { capture: true })
   window.removeEventListener('touchmove', closeMenusOnUserScroll, { capture: true })
   window.removeEventListener('focus', onWindowFocus)
@@ -1545,107 +2235,101 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   closeHistorySocket()
-  if (refreshTimer) {
-    clearInterval(refreshTimer)
-    refreshTimer = null
-  }
+  clearRefreshTimer()
   clearPreviewObjectUrl(preview.value)
   clearPreviewObjectUrl(hoverPreview.value)
   if (copiedFileTimer) clearTimeout(copiedFileTimer)
-  if (searchIndicatorTimer) clearTimeout(searchIndicatorTimer)
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
 })
-
 </script>
 
 <template>
   <div class="history-tab">
-    <section class="history-hero" aria-labelledby="history-title">
-      <div class="history-hero-copy">
-        <h2 id="history-title">History</h2>
-        <p>Find, copy, or delete anything you've uploaded.</p>
+    <header class="history-header" aria-labelledby="history-title">
+      <div class="history-header-copy">
+        <h1 id="history-title">History</h1>
+        <!-- Zeroed totals read as "you have no files" rather than "sign in", so
+             the summary is withheld until there is an account behind it. -->
+        <p v-if="!accountRequired" class="history-summary" aria-label="History summary">
+          <span><strong>{{ matchingFiles.length }}</strong> {{ matchingFiles.length === 1 ? 'file' : 'files' }}</span>
+          <span class="summary-sep" aria-hidden="true">·</span>
+          <span><strong>{{ formatBytes(totalBytes) }}</strong></span>
+          <span class="summary-sep" aria-hidden="true">·</span>
+          <span><strong>{{ encryptedCount }}</strong> encrypted</span>
+          <span class="summary-sep" aria-hidden="true">·</span>
+          <span><strong>{{ expiringCount }}</strong> expiring</span>
+        </p>
       </div>
-      <!-- Zeroed totals read as "you have no files" rather than "sign in", so
-           the summary is withheld until there is an account behind it. -->
-      <div v-if="!accountRequired" class="history-summary" aria-label="History summary">
-        <div class="summary-card">
-          <span class="summary-label">Active files</span>
-          <strong>{{ files.length }}</strong>
-        </div>
-        <div class="summary-card">
-          <span class="summary-label">Storage</span>
-          <strong>{{ formatBytes(totalBytes) }}</strong>
-        </div>
-        <div class="summary-card">
-          <span class="summary-label">Encrypted</span>
-          <strong>{{ encryptedCount }}</strong>
-        </div>
-        <div class="summary-card">
-          <span class="summary-label">Expiring</span>
-          <strong>{{ expiringCount }}</strong>
-        </div>
-      </div>
-    </section>
+      <button
+        v-if="!accountRequired"
+        type="button"
+        class="btn-danger btn-sm toolbar-delete-all"
+        :disabled="!deleteAllTargetFiles.length || bulkDeleting"
+        @click="requestDeleteAll"
+      >
+        {{ hasActiveSearch ? 'Delete matching' : 'Delete all' }}
+      </button>
+    </header>
 
     <section class="history-panel" aria-label="History controls and files">
       <div v-if="!accountRequired" class="toolbar">
-          <div class="toolbar-main">
-            <div class="search-wrap toolbar-control">
-            <input v-model="search" type="text" placeholder="" :aria-label="`Search ${files.length} uploads`" />
-            <span v-if="!search" class="search-placeholder" aria-hidden="true">Search <strong>{{ files.length }}</strong> uploads</span>
-            <svg v-if="searching" class="search-icon search-spinner" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <circle cx="12" cy="12" r="8" stroke-opacity=".28"/><path d="M20 12a8 8 0 0 0-8-8"/>
-            </svg>
-            <button v-else-if="search" class="search-clear" type="button" aria-label="Clear search" title="Clear search" @click="search = ''">×</button>
-            <svg v-else class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
-            </svg>
-          </div>
-        </div>
-        <button class="btn-red toolbar-control toolbar-delete-all" :disabled="!files.length || bulkDeleting" @click="requestDeleteAll">
-          Delete all
-        </button>
-      </div>
-
-      <div v-if="!accountRequired" class="bulk-actions">
-        <label class="select-all">
+        <div class="search-wrap toolbar-control">
           <input
-            type="checkbox"
-            :checked="allVisibleSelected"
-            :disabled="!paginatedFiles.length || bulkDeleting || bulkDownloading"
-            aria-label="Select all files"
-            @change="toggleSelectAll(($event.target as HTMLInputElement).checked)"
+            ref="searchInputRef"
+            v-model="search"
+            type="text"
+            placeholder="Search uploads…"
+            aria-label="Search uploads"
           />
-          <span>Select page</span>
-        </label>
-        <span class="selection-count">{{ selectedCount }} selected</span>
-        <button
-          v-if="hasSelection"
-          class="clear-selection"
-          type="button"
-          :disabled="bulkDeleting || bulkDownloading"
-          @click="clearSelection"
-        >
-          Clear
-        </button>
-        <button
-          v-if="totalPages > 1 && allVisibleSelected && !allFilteredSelected"
-          class="select-all-pages"
-          type="button"
-          :disabled="bulkDeleting || bulkDownloading"
-          @click="selectAllFiltered"
-        >
-          Select all {{ filtered.length }} files
-        </button>
-        <span v-else-if="totalPages > 1 && allFilteredSelected" class="all-pages-selected">
-          All {{ filtered.length }} pages selected
-        </span>
+          <svg
+            v-if="searching"
+            class="search-icon search-spinner"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="8" stroke-opacity=".28" />
+            <path d="M20 12a8 8 0 0 0-8-8" />
+          </svg>
+          <button
+            v-else-if="search"
+            class="search-clear"
+            type="button"
+            aria-label="Clear search"
+            title="Clear search"
+            @click="clearSearch"
+          >
+            ×
+          </button>
+          <svg
+            v-else
+            class="search-icon"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            aria-hidden="true"
+          >
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+        </div>
+
         <span class="history-meta">Latest: {{ latestFileDate }}</span>
+
         <div class="page-size-wrap">
-          <span class="page-size-label">Per page</span>
-          <div class="page-size-segment" role="group" aria-label="Per page">
+          <span class="page-size-label">Uploads per page</span>
+          <div class="page-size-segment" role="group" aria-label="Uploads per page">
             <button
               v-for="size in PAGE_SIZES"
               :key="size"
+              type="button"
               class="page-size-btn"
               :class="{ active: pageSize === size }"
               :aria-pressed="pageSize === size ? 'true' : 'false'"
@@ -1655,48 +2339,57 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <div ref="actionsMenuRef" class="actions-menu-wrap">
+      </div>
+
+      <div v-if="!accountRequired && hasSelection" class="selection-bar" role="region" aria-label="Selected files actions">
+        <div class="selection-bar-info">
+          <span class="selection-count">{{ selectedCount }} selected</span>
           <button
-            class="btn-ghost bulk-action-trigger"
-            :disabled="!hasSelection || bulkDeleting || bulkDownloading"
-            aria-haspopup="menu"
-            :aria-expanded="actionsOpen ? 'true' : 'false'"
-            @click="toggleBulkActions"
+            v-if="matchingFiles.length > selectedCount"
+            type="button"
+            class="select-all-pages"
+            :disabled="bulkDeleting || bulkDownloading"
+            @click="selectAllFiltered"
           >
-            Actions
+            Select all {{ matchingFiles.length }} files
           </button>
-          <Transition name="dropdown-fade">
-            <div v-if="actionsOpen" class="actions-menu" role="menu">
-              <button
-                class="menu-action"
-                :disabled="bulkDeleting || bulkDownloading"
-                @click="downloadSelectedAsZip"
-              >
-                {{ bulkDownloading ? 'Downloading…' : 'Download selected' }}
-              </button>
-              <button
-                class="menu-action"
-                :disabled="bulkDeleting || bulkDownloading"
-                @click="toggleSelectedPins"
-              >
-                {{ selectedFilesAreAllPinned ? 'Unpin selected' : 'Pin selected' }}
-              </button>
-              <button
-                class="menu-action danger"
-                :disabled="bulkDeleting || bulkDownloading"
-                @click="requestDeleteSelected"
-              >
-                {{ bulkDeleting ? 'Deleting…' : 'Delete selected' }}
-              </button>
-              <button
-                class="menu-action"
-                :disabled="bulkDeleting || bulkDownloading"
-                @click="clearSelection(); actionsOpen = false"
-              >
-                Clear selection
-              </button>
-            </div>
-          </Transition>
+          <span v-else-if="allFilteredSelected && matchingFiles.length > 1" class="all-pages-selected">
+            All {{ matchingFiles.length }} files selected
+          </span>
+        </div>
+        <div class="selection-bar-actions">
+          <button
+            type="button"
+            class="btn-secondary btn-sm"
+            :disabled="bulkDeleting || bulkDownloading"
+            @click="downloadSelectedAsZip"
+          >
+            {{ bulkDownloading ? 'Zipping…' : 'Download ZIP' }}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary btn-sm"
+            :disabled="bulkDeleting || bulkDownloading"
+            @click="toggleSelectedPins"
+          >
+            {{ selectedFilesAreAllPinned ? 'Unpin selected' : 'Pin selected' }}
+          </button>
+          <button
+            type="button"
+            class="btn-danger btn-sm"
+            :disabled="bulkDeleting || bulkDownloading"
+            @click="requestDeleteSelected"
+          >
+            {{ bulkDeleting ? 'Deleting…' : 'Delete selected' }}
+          </button>
+          <button
+            type="button"
+            class="btn-ghost btn-sm"
+            :disabled="bulkDeleting || bulkDownloading"
+            @click="clearSelection"
+          >
+            Clear
+          </button>
         </div>
       </div>
 
@@ -1725,12 +2418,14 @@ onBeforeUnmount(() => {
       <div v-else-if="error" class="state-card error-state" role="alert">
         <strong>History unavailable</strong>
         <p>{{ error }}</p>
+        <button type="button" class="btn-secondary btn-sm empty-action" @click="load">Retry</button>
       </div>
 
       <div v-else-if="!filtered.length && !pinnedFiltered.length" class="state-card">
-        <template v-if="search">
+        <template v-if="search || debouncedSearch">
           <strong>No matching files</strong>
           <p>Try a different filename or clear the search field.</p>
+          <button type="button" class="btn-secondary btn-sm empty-action" @click="clearSearch">Clear search</button>
         </template>
         <template v-else>
           <strong>You haven’t uploaded any files yet.</strong>
@@ -1745,168 +2440,188 @@ onBeforeUnmount(() => {
         <table class="file-table">
           <thead>
             <tr>
-              <th class="select-col">
+              <th scope="col" class="select-col">
                 <input
                   type="checkbox"
                   :checked="allVisibleSelected"
-                  :disabled="!paginatedFiles.length || bulkDeleting || bulkDownloading"
-                  aria-label="Select all rows"
+                  :indeterminate="someVisibleSelected && !allVisibleSelected"
+                  :disabled="!visibleRows.length || bulkDeleting || bulkDownloading"
+                  aria-label="Select all files"
                   @change="toggleSelectAll(($event.target as HTMLInputElement).checked)"
                 />
               </th>
-              <th class="sortable" @click="setSort('file_name')">
-                Name <SortArrow :active="sortKey === 'file_name'" :dir="sortDir" />
+              <th scope="col" class="sortable" :aria-sort="ariaSortFor('file_name')">
+                <button type="button" class="sort-header-btn" @click="setSort('file_name')">
+                  <span>Name</span>
+                  <SortArrow :active="sortKey === 'file_name'" :dir="sortDir" />
+                </button>
               </th>
-              <th class="sortable col-size" @click="setSort('file_size')">
-                Size <SortArrow :active="sortKey === 'file_size'" :dir="sortDir" />
+              <th scope="col" class="sortable col-size" :aria-sort="ariaSortFor('file_size')">
+                <button type="button" class="sort-header-btn" @click="setSort('file_size')">
+                  <span>Size</span>
+                  <SortArrow :active="sortKey === 'file_size'" :dir="sortDir" />
+                </button>
               </th>
-              <th class="sortable col-expiry" @click="setSort('expires_at')">
-                Expires <SortArrow :active="sortKey === 'expires_at'" :dir="sortDir" />
+              <th scope="col" class="sortable col-expiry" :aria-sort="ariaSortFor('expires_at')">
+                <button type="button" class="sort-header-btn" @click="setSort('expires_at')">
+                  <span>Expires</span>
+                  <SortArrow :active="sortKey === 'expires_at'" :dir="sortDir" />
+                </button>
               </th>
-              <th></th>
+              <th scope="col" class="col-actions"><span class="visually-hidden">Actions</span></th>
             </tr>
           </thead>
           <tbody>
             <template v-for="f in visibleRows" :key="f.file_name">
-              <tr v-if="f.file_name === pinnedFiltered[0]?.file_name && pinnedFiltered.length" class="pinned-section-row" data-testid="pinned-section">
+              <tr
+                v-if="f.file_name === pinnedFiltered[0]?.file_name && pinnedFiltered.length"
+                class="pinned-section-row"
+                data-testid="pinned-section"
+              >
                 <td colspan="5"><span class="pinned-section-label">Pinned</span></td>
               </tr>
               <tr
-                :class="isPinned(f.file_name) ? 'file-row pinned-row' : 'file-row'"
+                class="file-row"
+                :class="{
+                  'pinned-row': isPinned(f.file_name),
+                  'active-row': activeRowName === f.file_name,
+                }"
+                :data-active-row="activeRowName === f.file_name ? 'true' : undefined"
                 @mouseenter="showHover(f, $event)"
                 @mousemove="moveHover"
                 @mouseleave="hideHover"
               >
-              <td class="select-col">
-                <input
-                  type="checkbox"
-                  :checked="selectedFiles.has(f.file_name)"
-                  :aria-label="`Select ${f.file_name}`"
-                  :disabled="bulkDeleting || bulkDownloading"
-                  @change="toggleSelection(f.file_name, ($event.target as HTMLInputElement).checked)"
-                />
-              </td>
-              <td class="name">
-                <span
-                  class="filename"
-                  :title="shareUrl(f.file_name)"
-                  @click.stop="openPreview(f)"
-                >
-                  <span class="file-icon" aria-hidden="true">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/>
-                      <polyline points="13 2 13 9 20 9"/>
-                    </svg>
-                  </span>
-                  <svg v-if="isEncryptedFile(f)" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="lock-icon" :title="isPasswordEncryptedFile(f) ? 'Password-encrypted' : 'Encrypted'">
-                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
-                    <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-                  </svg>
-                  <img
-                    v-if="hasShareXBadge(f.file_name)"
-                    class="sharex-icon"
-                    :src="sharexLogoUrl"
-                    title="Captured and uploaded with ShareX"
-                    aria-label="Uploaded with ShareX"
-                    alt="Uploaded with ShareX"
+                <td class="select-col">
+                  <input
+                    type="checkbox"
+                    :checked="selectedFiles.has(f.file_name)"
+                    :aria-label="`Select ${f.file_name}`"
+                    :disabled="bulkDeleting || bulkDownloading"
+                    @change="toggleSelection(f.file_name, ($event.target as HTMLInputElement).checked)"
                   />
-                  <span class="filename-text">
-                    <span class="filename-base">{{ displayBaseName(f) }}</span>
-                    <span v-if="displayExtension(f)" class="filename-ext">{{ displayExtension(f) }}</span>
-                  </span>
-                </span>
-              </td>
-              <td class="size">{{ formatBytes(f.file_size) }}</td>
-              <td class="expiry">{{ f.expires_at ? formatTimestamp(f.expires_at) : 'Never' }}</td>
-              <td class="actions">
-                <div class="action-row">
-                  <button
-                    class="btn-ghost action-btn"
-                    :title="canDownloadEncrypted(f) ? 'Download decrypted file' : 'Download file'"
-                    aria-label="Download"
-                    @click.stop="downloadFile(f)"
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                      <polyline points="7 10 12 15 17 10"/>
-                      <line x1="12" y1="15" x2="12" y2="3"/>
-                    </svg>
-                    <span class="action-label">Download</span>
-                  </button>
-                  <button class="btn-orange action-btn" :aria-label="copiedFileName === f.file_name ? 'Copied' : 'Copy'" @click.stop="copy(f)">
-                    <Transition name="copy-feedback" mode="out-in">
-                      <svg v-if="copiedFileName === f.file_name" key="copied" class="copy-feedback-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>
-                      <svg v-else key="copy" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-                      </svg>
-                    </Transition>
-                    <span class="action-label">{{ copiedFileName === f.file_name ? 'Copied' : 'Copy' }}</span>
-                  </button>
-                  <div class="row-more-wrap">
+                </td>
+                <td class="name">
+                  <div class="name-cell-inner">
                     <button
-                      class="btn-ghost row-more-btn action-btn"
-                      aria-label="More"
-                      aria-haspopup="menu"
-                      :aria-expanded="rowMoreOpen === f.file_name ? 'true' : 'false'"
-                      @click.stop="toggleRowMore(f.file_name)"
+                      type="button"
+                      class="filename"
+                      :title="previewName(f)"
+                      @click="activeRowName = f.file_name; openPreview(f)"
                     >
-                      ⋯
+                      <span class="file-icon" aria-hidden="true">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+                          <polyline points="13 2 13 9 20 9" />
+                        </svg>
+                      </span>
+                      <span v-if="isPinned(f.file_name)" class="pin-indicator" title="Pinned" aria-hidden="true">
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M12 17v5" />
+                          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                        </svg>
+                      </span>
+                      <span
+                        v-if="isEncryptedFile(f)"
+                        class="enc-badge"
+                        :class="{ 'is-password': isPasswordEncryptedFile(f) }"
+                        :title="isPasswordEncryptedFile(f) ? 'Password-encrypted (password required)' : 'Link-encrypted'"
+                      >
+                        <svg
+                          width="11"
+                          height="11"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          class="lock-icon"
+                          aria-hidden="true"
+                        >
+                          <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                          <path v-if="isPasswordEncryptedFile(f)" d="M7 11V7a5 5 0 0 1 10 0v4" />
+                          <path v-else d="M7 11V7a5 5 0 0 1 9.9-1" />
+                        </svg>
+                        <span class="enc-badge-label">{{ isPasswordEncryptedFile(f) ? 'Password' : 'Encrypted' }}</span>
+                      </span>
+                      <ShareXBadge v-if="hasShareXBadge(f.file_name)" compact />
+                      <span class="filename-text">
+                        <span class="filename-base">{{ displayBaseName(f) }}</span>
+                        <span v-if="displayExtension(f)" class="filename-ext">{{ displayExtension(f) }}</span>
+                      </span>
                     </button>
-                    <Transition name="dropdown-fade">
-                      <div v-if="rowMoreOpen === f.file_name" class="row-item-menu" role="menu">
-                        <button
-                          v-if="isPasswordEncryptedFile(f)"
-                          class="menu-action"
-                          :disabled="!canChangeDecryptionPassword(f) || changingPassword"
-                          @click.stop="openPasswordModal(f)"
-                        >
-                          Change decryption password
-                        </button>
-                        <div v-if="isPasswordEncryptedFile(f)" class="row-item-note">
-                          {{ passwordChangesRemaining(f.file_name) }} / {{ PASSWORD_CHANGE_LIMIT }} changes remaining
-                        </div>
-                        <button
-                          class="menu-action"
-                          @click.stop="togglePin(f)"
-                        >
-                          {{ isPinned(f.file_name) ? 'Unpin' : 'Pin' }}
-                        </button>
-                        <button
-                          v-if="isPinned(f.file_name)"
-                          class="menu-action"
-                          :disabled="pinnedFiltered[0]?.file_name === f.file_name"
-                          @click.stop="movePin(f.file_name, -1)"
-                        >
-                          Move up
-                        </button>
-                        <button
-                          v-if="isPinned(f.file_name)"
-                          class="menu-action"
-                          :disabled="pinnedFiltered[pinnedFiltered.length - 1]?.file_name === f.file_name"
-                          @click.stop="movePin(f.file_name, 1)"
-                        >
-                          Move down
-                        </button>
-                        <button
-                          class="menu-action danger"
-                          :disabled="deleting.has(f.file_name)"
-                          @click.stop="del(f)"
-                        >
-                          {{ deleting.has(f.file_name) ? 'Deleting…' : 'Delete' }}
-                        </button>
-                      </div>
-                    </Transition>
                   </div>
-                </div>
-              </td>
-            </tr>
+                </td>
+                <td class="size">{{ formatBytes(f.file_size) }}</td>
+                <td class="expiry">{{ f.expires_at ? formatTimestamp(f.expires_at) : 'Never' }}</td>
+                <td class="actions">
+                  <div class="action-row">
+                    <button
+                      type="button"
+                      class="btn-ghost btn-sm action-btn"
+                      :title="canDownloadEncrypted(f) ? 'Download decrypted file' : 'Download file'"
+                      :aria-label="`Download ${displayName(f)}`"
+                      @click.stop="downloadFile(f)"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                        <polyline points="7 10 12 15 17 10" />
+                        <line x1="12" y1="15" x2="12" y2="3" />
+                      </svg>
+                      <span class="action-label">Download</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-ghost btn-sm action-btn"
+                      :title="copiedFileName === f.file_name ? 'Copied' : 'Copy share link'"
+                      :aria-label="copiedFileName === f.file_name ? `Copied link for ${displayName(f)}` : `Copy link for ${displayName(f)}`"
+                      @click.stop="copy(f)"
+                    >
+                      <Transition name="copy-feedback" mode="out-in">
+                        <svg
+                          v-if="copiedFileName === f.file_name"
+                          key="copied"
+                          class="copy-feedback-icon"
+                          width="13"
+                          height="13"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2.4"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="m5 12 4 4L19 6" />
+                        </svg>
+                        <svg v-else key="copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                        </svg>
+                      </Transition>
+                      <span class="action-label">{{ copiedFileName === f.file_name ? 'Copied' : 'Copy' }}</span>
+                    </button>
+                    <div class="row-more-wrap">
+                      <button
+                        type="button"
+                        class="btn-ghost btn-sm row-more-btn action-btn"
+                        :aria-label="`More actions for ${displayName(f)}`"
+                        aria-haspopup="menu"
+                        :aria-controls="rowMoreMenuId(f.file_name)"
+                        :aria-expanded="rowMoreOpen === f.file_name ? 'true' : 'false'"
+                        @click.stop="toggleRowMore(f.file_name, $event)"
+                      >
+                        ⋯
+                      </button>
+                    </div>
+                  </div>
+                </td>
+              </tr>
             </template>
           </tbody>
         </table>
         <div class="pagination">
           <button
-            class="btn-ghost pagination-btn"
+            type="button"
+            class="btn-ghost btn-sm pagination-btn"
             :disabled="currentPage <= 1"
             @click="goToPage(currentPage - 1)"
           >
@@ -1914,7 +2629,8 @@ onBeforeUnmount(() => {
           </button>
           <span>Page {{ currentPage }} of {{ totalPages }}</span>
           <button
-            class="btn-ghost pagination-btn"
+            type="button"
+            class="btn-ghost btn-sm pagination-btn"
             :disabled="currentPage >= totalPages"
             @click="goToPage(currentPage + 1)"
           >
@@ -1924,6 +2640,72 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <Teleport to="body">
+      <Transition name="dropdown-fade" @after-leave="rowMoreMenuStyle = {}">
+        <div
+          v-if="activeRowMoreFile"
+          :id="rowMoreMenuId(activeRowMoreFile.file_name)"
+          ref="rowMoreMenuRef"
+          class="row-item-menu"
+          :style="rowMoreMenuStyle"
+          role="menu"
+          :aria-label="`Actions for ${displayName(activeRowMoreFile)}`"
+          @keydown="onRowMenuKeydown"
+        >
+          <button
+            v-if="isPasswordEncryptedFile(activeRowMoreFile)"
+            type="button"
+            role="menuitem"
+            class="menu-action"
+            :disabled="!canChangeDecryptionPassword(activeRowMoreFile) || changingPassword"
+            @click.stop="openPasswordModal(activeRowMoreFile)"
+          >
+            Change decryption password
+          </button>
+          <div v-if="isPasswordEncryptedFile(activeRowMoreFile)" class="row-item-note" role="presentation">
+            {{ passwordChangesRemaining(activeRowMoreFile.file_name) }} / {{ PASSWORD_CHANGE_LIMIT }} changes remaining
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            class="menu-action"
+            @click.stop="togglePin(activeRowMoreFile)"
+          >
+            {{ isPinned(activeRowMoreFile.file_name) ? 'Unpin' : 'Pin' }}
+          </button>
+          <button
+            v-if="isPinned(activeRowMoreFile.file_name)"
+            type="button"
+            role="menuitem"
+            class="menu-action"
+            :disabled="pinnedFiltered[0]?.file_name === activeRowMoreFile.file_name"
+            @click.stop="movePin(activeRowMoreFile.file_name, -1)"
+          >
+            Move up
+          </button>
+          <button
+            v-if="isPinned(activeRowMoreFile.file_name)"
+            type="button"
+            role="menuitem"
+            class="menu-action"
+            :disabled="pinnedFiltered[pinnedFiltered.length - 1]?.file_name === activeRowMoreFile.file_name"
+            @click.stop="movePin(activeRowMoreFile.file_name, 1)"
+          >
+            Move down
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="menu-action danger"
+            :disabled="deleting.has(activeRowMoreFile.file_name)"
+            @click.stop="del(activeRowMoreFile)"
+          >
+            {{ deleting.has(activeRowMoreFile.file_name) ? 'Deleting…' : 'Delete' }}
+          </button>
+        </div>
+      </Transition>
+    </Teleport>
+
     <div
       v-if="hoverPreview"
       class="hover-preview"
@@ -1931,7 +2713,7 @@ onBeforeUnmount(() => {
     >
       <div v-if="hoverPreview.loading" class="hover-loading">
         <span class="loading-spinner" aria-hidden="true"></span>
-        <span>Decrypting…</span>
+        <span>{{ isEncryptedFile(hoverPreview.file) ? 'Decrypting…' : 'Loading preview…' }}</span>
       </div>
       <img v-else-if="hoverPreview.type.startsWith('image/')" :src="hoverPreview.url" :alt="hoverPreview.name" />
       <video v-else :src="hoverPreview.url" muted playsinline />
@@ -1941,11 +2723,13 @@ onBeforeUnmount(() => {
     <FilePreview
       v-if="preview"
       :file="preview.file"
-      :source-url="preview.url"
+      :source-url="preview.url || undefined"
       :display-name="preview.name"
       :mime-type="preview.type"
       :text-content="preview.textContent"
+      :text-truncated="preview.textTruncated"
       :loading="preview.loading"
+      :password-salt="passwordSaltForFile(preview.file) || undefined"
       :too-large="preview.tooLarge"
       @download="downloadFile"
       @close="closePreview"
@@ -1965,125 +2749,237 @@ onBeforeUnmount(() => {
       @confirm="confirmDelete"
     />
 
-    <div v-if="passwordModalOpen" class="modal-backdrop" @click.self="closePasswordModal">
-      <div class="password-modal" role="dialog" aria-modal="true" aria-labelledby="password-change-title">
-        <div class="password-modal-header">
-          <strong id="password-change-title">Change decryption password</strong>
-          <button class="modal-close btn-ghost icon-close" :disabled="changingPassword" aria-label="Close password dialog" @click="closePasswordModal">✕</button>
-        </div>
-        <div class="password-modal-copy">
-          Updating this re-encrypts the file and refreshes your owner link.
-        </div>
-        <div class="password-modal-copy">
-          {{ passwordModalFile ? `${passwordChangesRemaining(passwordModalFile.file_name)} / ${PASSWORD_CHANGE_LIMIT} changes remaining` : '' }}
-        </div>
-        <div class="password-form">
-          <label>
-            Current password
-            <input v-model="currentPassword" type="password" autocomplete="current-password" :disabled="changingPassword" />
-          </label>
-          <label>
-            New password
-            <input v-model="newPassword" type="password" autocomplete="new-password" :disabled="changingPassword" />
-          </label>
-          <label>
-            Confirm new password
-            <input v-model="confirmPassword" type="password" autocomplete="new-password" :disabled="changingPassword" />
-          </label>
-        </div>
-        <div v-if="passwordChangeError" class="password-modal-error">{{ passwordChangeError }}</div>
-        <div v-if="changingPassword" class="password-modal-status" aria-live="polite">
-          <span class="loading-spinner" aria-hidden="true"></span>
-          <span>{{ `${passwordChangeStatus || 'Updating…'} (${passwordChangePercent}%)` }}</span>
-        </div>
-        <div class="password-modal-actions">
-          <button class="btn-ghost" :disabled="changingPassword" @click="closePasswordModal">Cancel</button>
-          <button class="btn-primary" :disabled="changingPassword" @click="submitPasswordChange">
-            <span v-if="changingPassword" class="busy-inline">
-              <span class="loading-spinner" aria-hidden="true"></span>
-              <span>Updating…</span>
+    <Teleport to="body">
+      <div v-if="passwordModalOpen" class="modal-backdrop" @click.self="closePasswordModal">
+        <div
+          ref="passwordModalRef"
+          class="password-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="password-change-title"
+          aria-describedby="password-change-desc"
+        >
+          <div class="password-modal-header">
+            <strong id="password-change-title">Change decryption password</strong>
+            <button
+              type="button"
+              class="modal-close btn-ghost icon-close"
+              :disabled="changingPassword"
+              aria-label="Close password dialog"
+              @click="closePasswordModal"
+            >
+              ✕
+            </button>
+          </div>
+          <div id="password-change-desc" class="password-modal-copy">
+            Updating this re-encrypts the file and refreshes your owner link.
+            <span v-if="passwordModalFile" class="password-modal-remaining">
+              {{ passwordChangesRemaining(passwordModalFile.file_name) }} / {{ PASSWORD_CHANGE_LIMIT }} changes remaining.
             </span>
-            <span v-else>Save password</span>
-          </button>
+          </div>
+          <form class="password-form" @submit.prevent="submitPasswordChange">
+            <div class="password-field">
+              <label for="history-pw-current">Current password</label>
+              <div class="input-with-toggle">
+                <input
+                  id="history-pw-current"
+                  ref="passwordModalCurrentInputRef"
+                  v-model="currentPassword"
+                  :type="showChangePasswords ? 'text' : 'password'"
+                  autocomplete="off"
+                  :disabled="changingPassword"
+                />
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs password-toggle-btn"
+                  :aria-label="showChangePasswords ? 'Hide passwords' : 'Show passwords'"
+                  :aria-pressed="showChangePasswords"
+                  :disabled="changingPassword"
+                  @click="showChangePasswords = !showChangePasswords"
+                >
+                  {{ showChangePasswords ? 'Hide' : 'Show' }}
+                </button>
+              </div>
+            </div>
+            <div class="password-field">
+              <label for="history-pw-new">New password</label>
+              <input
+                id="history-pw-new"
+                v-model="newPassword"
+                :type="showChangePasswords ? 'text' : 'password'"
+                autocomplete="new-password"
+                :disabled="changingPassword"
+              />
+            </div>
+            <div class="password-field">
+              <label for="history-pw-confirm">Confirm new password</label>
+              <input
+                id="history-pw-confirm"
+                v-model="confirmPassword"
+                :type="showChangePasswords ? 'text' : 'password'"
+                autocomplete="new-password"
+                :disabled="changingPassword"
+              />
+            </div>
+            <div v-if="passwordChangeError" class="password-modal-error" role="alert">{{ passwordChangeError }}</div>
+            <div v-if="changingPassword" class="password-modal-status" aria-live="polite">
+              <span class="loading-spinner" aria-hidden="true"></span>
+              <span>{{ `${passwordChangeStatus || 'Updating…'} (${passwordChangePercent}%)` }}</span>
+            </div>
+            <div class="password-modal-actions">
+              <button type="button" class="btn-ghost" :disabled="changingPassword" @click="closePasswordModal">Cancel</button>
+              <button type="submit" class="btn-primary" :disabled="changingPassword">
+                <span v-if="changingPassword" class="busy-inline">
+                  <span class="loading-spinner" aria-hidden="true"></span>
+                  <span>Updating…</span>
+                </span>
+                <span v-else>Save password</span>
+              </button>
+            </div>
+          </form>
         </div>
       </div>
-    </div>
+    </Teleport>
 
-    <div v-if="passwordPreviewOpen" class="modal-backdrop" @click.self="closePasswordPreviewModal">
-      <div class="password-modal" role="dialog" aria-modal="true" aria-labelledby="password-preview-title">
-        <div class="password-modal-header">
-          <strong id="password-preview-title">{{ passwordPromptAction === 'download' ? 'Download password-encrypted file' : 'Preview password-encrypted file' }}</strong>
-          <button class="modal-close btn-ghost icon-close" :disabled="passwordPreviewBusy" aria-label="Close password prompt" @click="closePasswordPreviewModal">✕</button>
-        </div>
-        <div class="password-modal-copy">
-          {{ passwordPromptAction === 'download'
-            ? 'Enter the decryption password to download this file.'
-            : 'Enter the decryption password to preview this file in-app.' }}
-        </div>
-        <div class="password-form">
-          <label>
-            Decryption password
-            <input
-              v-model="passwordPreviewValue"
-              type="password"
-              autocomplete="current-password"
+    <Teleport to="body">
+      <div v-if="passwordPreviewOpen" class="modal-backdrop" @click.self="closePasswordPreviewModal">
+        <div
+          ref="passwordPreviewModalRef"
+          class="password-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="password-preview-title"
+          aria-describedby="password-preview-desc"
+        >
+          <div class="password-modal-header">
+            <strong id="password-preview-title">
+              {{ passwordPromptAction === 'download' ? 'Download password-encrypted file' : 'Preview password-encrypted file' }}
+            </strong>
+            <button
+              type="button"
+              class="modal-close btn-ghost icon-close"
               :disabled="passwordPreviewBusy"
-              @keydown.enter.prevent="submitPasswordPreview"
-            />
-          </label>
-        </div>
-        <div v-if="passwordPreviewError" class="password-modal-error">{{ passwordPreviewError }}</div>
-        <div class="password-modal-actions">
-          <button class="btn-ghost" :disabled="passwordPreviewBusy" @click="closePasswordPreviewModal">Cancel</button>
-          <button class="btn-primary" :disabled="passwordPreviewBusy || !passwordPreviewValue.trim()" @click="submitPasswordPreview">
-            <span v-if="passwordPreviewBusy" class="busy-inline">
-              <span class="loading-spinner" aria-hidden="true"></span>
-              <span>Decrypting…</span>
-            </span>
-            <span v-else>{{ passwordPromptAction === 'download' ? 'Download file' : 'Preview file' }}</span>
-          </button>
+              aria-label="Close password prompt"
+              @click="closePasswordPreviewModal"
+            >
+              ✕
+            </button>
+          </div>
+          <div id="password-preview-desc" class="password-modal-copy">
+            {{ passwordPromptAction === 'download'
+              ? 'Enter the decryption password to download this file.'
+              : 'Enter the decryption password to preview this file in-app.' }}
+          </div>
+          <form class="password-form" @submit.prevent="submitPasswordPreview">
+            <div class="password-field">
+              <label for="history-preview-pw-input">Decryption password</label>
+              <div class="input-with-toggle">
+                <input
+                  id="history-preview-pw-input"
+                  ref="passwordPreviewInputRef"
+                  v-model="passwordPreviewValue"
+                  :type="showPasswordPreviewValue ? 'text' : 'password'"
+                  autocomplete="off"
+                  :disabled="passwordPreviewBusy"
+                />
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs password-toggle-btn"
+                  :aria-label="showPasswordPreviewValue ? 'Hide password' : 'Show password'"
+                  :aria-pressed="showPasswordPreviewValue"
+                  :disabled="passwordPreviewBusy"
+                  @click="showPasswordPreviewValue = !showPasswordPreviewValue"
+                >
+                  {{ showPasswordPreviewValue ? 'Hide' : 'Show' }}
+                </button>
+              </div>
+            </div>
+            <div v-if="passwordPreviewError" class="password-modal-error" role="alert">{{ passwordPreviewError }}</div>
+            <div class="password-modal-actions">
+              <button type="button" class="btn-ghost" :disabled="passwordPreviewBusy" @click="closePasswordPreviewModal">Cancel</button>
+              <button type="submit" class="btn-primary" :disabled="passwordPreviewBusy || !passwordPreviewValue.trim()">
+                <span v-if="passwordPreviewBusy" class="busy-inline">
+                  <span class="loading-spinner" aria-hidden="true"></span>
+                  <span>Decrypting…</span>
+                </span>
+                <span v-else>{{ passwordPromptAction === 'download' ? 'Download file' : 'Preview file' }}</span>
+              </button>
+            </div>
+          </form>
         </div>
       </div>
-    </div>
+    </Teleport>
 
-    <div v-if="keyPreviewOpen" class="modal-backdrop" @click.self="closeKeyPreviewModal">
-      <div class="password-modal" role="dialog" aria-modal="true" aria-labelledby="key-preview-title">
-        <div class="password-modal-header">
-          <strong id="key-preview-title">{{ keyPromptAction === 'download' ? 'Download encrypted file' : 'Preview encrypted file' }}</strong>
-          <button class="modal-close btn-ghost icon-close" :disabled="keyPreviewBusy" aria-label="Close key prompt" @click="closeKeyPreviewModal">✕</button>
-        </div>
-        <div class="password-modal-copy">
-          {{ keyPromptAction === 'download'
-            ? 'Enter the decryption key to download this file.'
-            : 'Enter the decryption key to preview this file in-app.' }}
-        </div>
-        <div class="password-form">
-          <label>
-            Decryption key
-            <input
-              v-model="keyPreviewValue"
-              type="text"
-              autocomplete="off"
-              autocapitalize="off"
-              spellcheck="false"
+    <Teleport to="body">
+      <div v-if="keyPreviewOpen" class="modal-backdrop" @click.self="closeKeyPreviewModal">
+        <div
+          ref="keyPreviewModalRef"
+          class="password-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="key-preview-title"
+          aria-describedby="key-preview-desc"
+        >
+          <div class="password-modal-header">
+            <strong id="key-preview-title">
+              {{ keyPromptAction === 'download' ? 'Download encrypted file' : 'Preview encrypted file' }}
+            </strong>
+            <button
+              type="button"
+              class="modal-close btn-ghost icon-close"
               :disabled="keyPreviewBusy"
-              @keydown.enter.prevent="submitKeyPreview"
-            />
-          </label>
-        </div>
-        <div v-if="keyPreviewError" class="password-modal-error">{{ keyPreviewError }}</div>
-        <div class="password-modal-actions">
-          <button class="btn-ghost" :disabled="keyPreviewBusy" @click="closeKeyPreviewModal">Cancel</button>
-          <button class="btn-primary" :disabled="keyPreviewBusy || !keyPreviewValue.trim()" @click="submitKeyPreview">
-            <span v-if="keyPreviewBusy" class="busy-inline">
-              <span class="loading-spinner" aria-hidden="true"></span>
-              <span>Decrypting…</span>
-            </span>
-            <span v-else>{{ keyPromptAction === 'download' ? 'Download file' : 'Preview file' }}</span>
-          </button>
+              aria-label="Close key prompt"
+              @click="closeKeyPreviewModal"
+            >
+              ✕
+            </button>
+          </div>
+          <div id="key-preview-desc" class="password-modal-copy">
+            {{ keyPromptAction === 'download'
+              ? 'Enter the decryption key to download this file.'
+              : 'Enter the decryption key to preview this file in-app.' }}
+          </div>
+          <form class="password-form" @submit.prevent="submitKeyPreview">
+            <div class="password-field">
+              <label for="history-preview-key-input">Decryption key</label>
+              <div class="input-with-toggle">
+                <input
+                  id="history-preview-key-input"
+                  ref="keyPreviewInputRef"
+                  v-model="keyPreviewValue"
+                  :type="showKeyPreviewValue ? 'text' : 'password'"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                  :disabled="keyPreviewBusy"
+                />
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs password-toggle-btn"
+                  :aria-label="showKeyPreviewValue ? 'Hide key' : 'Show key'"
+                  :aria-pressed="showKeyPreviewValue"
+                  :disabled="keyPreviewBusy"
+                  @click="showKeyPreviewValue = !showKeyPreviewValue"
+                >
+                  {{ showKeyPreviewValue ? 'Hide' : 'Show' }}
+                </button>
+              </div>
+            </div>
+            <div v-if="keyPreviewError" class="password-modal-error" role="alert">{{ keyPreviewError }}</div>
+            <div class="password-modal-actions">
+              <button type="button" class="btn-ghost" :disabled="keyPreviewBusy" @click="closeKeyPreviewModal">Cancel</button>
+              <button type="submit" class="btn-primary" :disabled="keyPreviewBusy || !keyPreviewValue.trim()">
+                <span v-if="keyPreviewBusy" class="busy-inline">
+                  <span class="loading-spinner" aria-hidden="true"></span>
+                  <span>Decrypting…</span>
+                </span>
+                <span v-else>{{ keyPromptAction === 'download' ? 'Download file' : 'Preview file' }}</span>
+              </button>
+            </div>
+          </form>
         </div>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>
 
@@ -2094,32 +2990,23 @@ onBeforeUnmount(() => {
   gap: var(--space-4);
   padding-bottom: 24px;
 }
-.history-hero,
-.history-panel {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  box-shadow: none;
-}
 
-.history-hero {
+.history-header {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: var(--space-4);
-  padding: clamp(18px, 3vw, 24px);
-  overflow: hidden;
+  gap: var(--space-3);
+  flex-wrap: wrap;
 }
 
-.history-hero-copy {
-  flex: 1 1 auto;
-  min-width: 0;
+.history-header-copy {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
+  min-width: 0;
 }
 
-.history-hero h2 {
+.history-header h1 {
   color: var(--text);
   font-size: var(--fs-display);
   line-height: var(--lh-tight);
@@ -2128,65 +3015,36 @@ onBeforeUnmount(() => {
   margin: 0;
 }
 
-.history-hero p {
-  max-width: 58ch;
+.history-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   color: var(--text2);
-  font-size: var(--fs-sm);
-  line-height: var(--lh-body);
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
   margin: 0;
 }
 
-.history-summary {
-  flex: 0 1 auto;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(96px, 1fr));
-  gap: var(--space-2);
-}
-
-.summary-card {
-  min-width: 0;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg2);
-}
-
-.summary-label {
-  display: block;
-  margin-bottom: 2px;
-  color: var(--text3);
-  font-size: 11px;
+.history-summary strong {
+  color: var(--text);
   font-weight: 600;
 }
 
-.summary-card strong {
-  display: block;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text);
-  font-size: clamp(18px, 2vw, 24px);
-  line-height: var(--lh-tight);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.summary-sep {
+  color: var(--text3);
 }
 
 .history-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
   padding: var(--space-4);
   background: var(--surface);
   overflow: hidden;
-}
-
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 210;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 14px;
-  background: color-mix(in srgb, var(--bg) 76%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  flex-direction: column;
+  gap: var(--space-3);
 }
 
 .toolbar {
@@ -2195,34 +3053,18 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: var(--space-3);
   flex-wrap: wrap;
-  padding-bottom: var(--space-3);
-  border-bottom: 1px solid var(--border);
-}
-
-.toolbar-main {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex: 1 1 360px;
-  min-width: 0;
 }
 
 .toolbar-control {
-  min-height: 38px;
+  min-height: 36px;
   border-radius: var(--radius-sm);
   font-size: var(--fs-sm);
 }
 
-.toolbar-delete-all {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 var(--space-3);
-}
-
 .search-wrap {
   position: relative;
-  width: min(100%, 360px);
+  flex: 1 1 240px;
+  max-width: 360px;
   display: inline-flex;
   align-items: center;
 }
@@ -2236,25 +3078,6 @@ onBeforeUnmount(() => {
   border-color: var(--border);
 }
 
-.search-placeholder {
-  position: absolute;
-  left: 11px;
-  right: 34px;
-  overflow: hidden;
-  color: var(--text3);
-  pointer-events: none;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: opacity var(--duration-fast) var(--ease-out);
-}
-.search-placeholder strong {
-  color: var(--text2);
-  font-weight: 700;
-}
-.search-wrap input:focus + .search-placeholder {
-  opacity: 0;
-}
-
 .search-icon {
   position: absolute;
   right: 11px;
@@ -2264,75 +3087,12 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
-.bulk-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-  padding: var(--space-3) 0;
-}
-
-.select-all {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--text2);
-  font-size: var(--fs-sm);
-}
-
-.selection-count,
 .history-meta {
-  color: var(--text2);
-  font-size: var(--fs-xs);
-}
-
-.select-all-pages,
-.all-pages-selected {
-  color: var(--accent-h);
-  font-size: var(--fs-xs);
-}
-.select-all-pages {
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
-  border-radius: var(--radius-full);
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
-}
-.select-all-pages:hover:not(:disabled) {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-}
-.clear-selection {
-  padding: var(--space-1) var(--space-2);
-  border: 0;
-  background: transparent;
   color: var(--text3);
   font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.clear-selection:hover:not(:disabled) {
-  color: var(--text);
-}
-
-.history-meta {
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-full);
-  color: var(--text3);
-}
-
-.actions-menu-wrap { position: relative; }
-
-.bulk-action-trigger,
-.pagination-btn,
-.action-btn {
-  padding: var(--space-1) var(--space-3);
-  font-size: var(--fs-sm);
-}
-.action-btn {
-  width: 34px;
-  min-width: 34px;
-  padding: 6px !important;
-}
-.action-label { display: none; }
 
 .page-size-wrap {
   display: inline-flex;
@@ -2344,6 +3104,7 @@ onBeforeUnmount(() => {
 .page-size-label {
   color: var(--text2);
   font-size: var(--fs-xs);
+  white-space: nowrap;
 }
 
 .page-size-segment {
@@ -2355,14 +3116,15 @@ onBeforeUnmount(() => {
 }
 
 .page-size-btn {
-  min-width: 36px;
-  padding: var(--space-1) var(--space-2);
+  min-width: 34px;
+  min-height: 28px;
+  padding: 2px 10px;
   border: 0;
   border-radius: var(--radius-full);
   background: transparent;
   color: var(--text2);
-  font-size: var(--fs-sm);
-  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .page-size-btn.active {
@@ -2375,33 +3137,82 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 
-.page-size-btn:active { transform: none; }
+.selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg1));
+}
 
-.actions-menu,
+.selection-bar-info {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.selection-count {
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.select-all-pages,
+.all-pages-selected {
+  color: var(--accent-h);
+  font-size: var(--fs-xs);
+}
+
+.select-all-pages {
+  min-height: 26px;
+  padding: 2px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.select-all-pages:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.selection-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 360;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: var(--modal-bg);
+}
+
 .row-item-menu {
-  position: absolute;
-  min-width: 190px;
+  position: fixed;
+  min-width: 224px;
+  max-width: calc(100vw - 24px);
   padding: var(--space-2);
   border: 1px solid var(--border2);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--bg1) 96%, var(--bg));
-  box-shadow: 0 16px 40px color-mix(in srgb, var(--shadow) 86%, transparent);
+  background: var(--bg1);
+  box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
-}
-
-.actions-menu {
-  top: calc(100% + 8px);
-  right: 0;
-  z-index: 20;
-}
-
-.row-item-menu {
-  right: 0;
-  top: calc(100% + 8px);
-  min-width: 232px;
-  z-index: 25;
+  z-index: 350;
 }
 
 .menu-action {
@@ -2416,7 +3227,8 @@ onBeforeUnmount(() => {
   text-align: left;
 }
 
-.menu-action:hover:not(:disabled) {
+.menu-action:hover:not(:disabled),
+.menu-action:focus-visible:not(:disabled) {
   border-color: var(--border);
   background: var(--bg2);
   color: var(--text);
@@ -2426,17 +3238,23 @@ onBeforeUnmount(() => {
   color: var(--red-h);
 }
 
-.menu-action.danger:hover:not(:disabled) {
+.menu-action.danger:hover:not(:disabled),
+.menu-action.danger:focus-visible:not(:disabled) {
   border-color: color-mix(in srgb, var(--red) 55%, var(--border));
   background: var(--danger-bg);
   color: var(--red-h);
+}
+
+.row-item-note {
+  color: var(--text3);
+  font-size: var(--fs-xs);
+  padding: 2px var(--space-3) var(--space-1);
 }
 
 .skeleton-table {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  padding: var(--space-2) 0 0;
 }
 
 .skeleton-toolbar,
@@ -2478,7 +3296,6 @@ onBeforeUnmount(() => {
 .skeleton-actions { width: 118px; justify-self: end; }
 
 .state-card {
-  margin-top: var(--space-2);
   padding: var(--space-6) var(--space-4);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -2500,18 +3317,13 @@ onBeforeUnmount(() => {
   font-size: var(--fs-sm);
   line-height: var(--lh-body);
 }
+
 .empty-action {
   margin-top: var(--space-4);
-  min-height: 38px;
+  min-height: 36px;
   padding-inline: var(--space-4);
-  border-color: var(--border2);
-  color: var(--text2);
 }
-.empty-action:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--border2));
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
-  color: var(--text);
-}
+
 .account-state {
   border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
 }
@@ -2534,15 +3346,13 @@ onBeforeUnmount(() => {
   height: 19px;
 }
 
-/* The sole action on an otherwise empty page, so it carries the same accent
-   fill as the sidebar's guest login rather than the muted .btn-primary base. */
 .account-action {
   margin-top: var(--space-4);
   min-height: 40px;
   padding-inline: var(--space-5);
   border-color: transparent;
   background: var(--accent);
-  color: var(--bg);
+  color: var(--on-accent);
 }
 
 .account-action:hover:not(:disabled) {
@@ -2573,6 +3383,24 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, var(--bg1) 70%, var(--bg));
 }
 
+.sort-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.sort-header-btn:hover {
+  color: var(--text);
+}
+
 .file-table th:first-child,
 .file-table td:first-child { padding-left: var(--space-3); }
 
@@ -2580,12 +3408,18 @@ onBeforeUnmount(() => {
 .file-table td:last-child { padding-right: var(--space-3); }
 
 .file-table th.col-size,
-.file-table td.size { width: 112px; }
+.file-table td.size {
+  width: 112px;
+  font-variant-numeric: tabular-nums;
+}
 
 .file-table th.col-expiry,
-.file-table td.expiry { width: 168px; }
+.file-table td.expiry {
+  width: 168px;
+  font-variant-numeric: tabular-nums;
+}
 
-.file-table th:last-child,
+.file-table th.col-actions,
 .file-table td.actions { width: 124px; }
 
 .file-table td {
@@ -2593,26 +3427,33 @@ onBeforeUnmount(() => {
   transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
 }
 
-.file-table tr:hover td {
+.file-table tr.file-row:hover td {
   background: color-mix(in srgb, var(--bg2) 42%, transparent);
 }
-.pinned-section-row td {
-  height: 30px;
+
+.file-table tr.file-row.active-row td {
   background: color-mix(in srgb, var(--accent) 8%, var(--bg1));
-  color: var(--accent);
-  font-size: var(--fs-xs);
+}
+
+.pinned-section-row td {
+  height: 28px;
+  background: var(--bg1);
+  color: var(--text2);
+  font-size: var(--fs-2xs);
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   padding: 0 var(--space-3);
 }
+
 .pinned-section-label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-.pinned-row td {
-  background: color-mix(in srgb, var(--accent) 4%, transparent);
+
+.pinned-row td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .file-table th.select-col,
@@ -2630,16 +3471,30 @@ onBeforeUnmount(() => {
   margin: 0 auto;
 }
 
-.filename {
+.name-cell-inner {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
   min-width: 0;
-  cursor: pointer;
-  transition: color var(--duration-fast) var(--ease-out), opacity var(--duration-fast) var(--ease-out);
 }
 
-.filename:active { opacity: 0.7; }
+.filename {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--duration-fast) var(--ease-out);
+}
 
 .file-icon {
   display: inline-flex;
@@ -2652,6 +3507,39 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-sm);
   background: var(--bg1);
   color: var(--text2);
+}
+
+.pin-indicator {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.enc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-full);
+  background: var(--bg2);
+  color: var(--text2);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.enc-badge.is-password {
+  border-color: var(--amber-border);
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
+.lock-icon {
+  flex-shrink: 0;
 }
 
 .filename-text {
@@ -2674,18 +3562,6 @@ onBeforeUnmount(() => {
   color: var(--text2);
 }
 
-.lock-icon {
-  color: var(--text2);
-  flex-shrink: 0;
-}
-
-.sharex-icon {
-  width: 12px;
-  height: 12px;
-  flex-shrink: 0;
-  object-fit: contain;
-}
-
 @media (hover: hover) and (pointer: fine) {
   .filename:hover { color: var(--accent); }
 }
@@ -2698,7 +3574,7 @@ onBeforeUnmount(() => {
 
 .action-row {
   display: flex;
-  gap: var(--space-2);
+  gap: var(--space-1);
   justify-content: flex-end;
   flex-wrap: nowrap;
 }
@@ -2707,20 +3583,16 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  white-space: nowrap;
+  width: 32px;
+  min-width: 32px;
   min-height: 30px;
+  padding: 5px !important;
+  white-space: nowrap;
 }
 
 .action-btn svg { flex: 0 0 auto; }
 .action-label { display: none; }
 .row-more-wrap { position: relative; }
-
-.row-item-note {
-  color: var(--text2);
-  font-size: var(--fs-xs);
-  padding: var(--space-1) var(--space-3) var(--space-2);
-}
 
 .pagination {
   padding: var(--space-3);
@@ -2731,41 +3603,17 @@ onBeforeUnmount(() => {
   gap: var(--space-2);
   color: var(--text2);
   font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
   border-top: 1px solid var(--border);
 }
 
-.password-modal,
-.confirm-modal {
+.password-modal {
   width: min(440px, calc(100vw - 24px));
   border: 1px solid var(--border2);
   border-radius: var(--radius-lg);
   background: var(--bg1);
-  padding: var(--space-4);
-  box-shadow: 0 24px 64px color-mix(in srgb, var(--shadow) 90%, transparent);
-}
-
-.confirm-modal {
-  width: min(460px, calc(100vw - 24px));
-}
-
-.modal-icon {
-  width: 34px;
-  height: 34px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-full);
-  color: var(--text);
-  background: var(--bg);
-  font-weight: 700;
-}
-
-.modal-icon.danger {
-  border-color: color-mix(in srgb, var(--red) 55%, var(--border));
-  color: var(--red-h);
-  background: var(--danger-bg);
+  padding: var(--space-5);
+  box-shadow: var(--shadow-lg), var(--card-inset);
 }
 
 .password-modal-header {
@@ -2785,47 +3633,60 @@ onBeforeUnmount(() => {
   color: var(--text2);
   font-size: var(--fs-sm);
   line-height: var(--lh-body);
-  margin-bottom: var(--space-2);
 }
 
-.confirm-detail {
-  display: flex;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-  margin-top: var(--space-3);
-}
-
-.confirm-detail span {
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-full);
-  color: var(--text2);
+.password-modal-remaining {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--text3);
   font-size: var(--fs-xs);
-  background: var(--bg);
 }
 
 .password-form {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: var(--space-3);
   margin-top: var(--space-3);
 }
 
-.password-form label {
+.password-field {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
-  color: var(--text2);
-  font-size: var(--fs-xs);
 }
 
-.password-form input {
+.password-field label {
+  color: var(--text2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+}
+
+.password-field input {
+  width: 100%;
   background: var(--bg);
-  border-color: var(--border);
+  border-color: var(--input-border);
+}
+
+.input-with-toggle {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.input-with-toggle input {
+  padding-right: 60px;
+}
+
+.password-toggle-btn {
+  position: absolute;
+  right: 6px;
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: var(--fs-xs);
+  color: var(--text2);
 }
 
 .password-modal-error {
-  margin-top: var(--space-2);
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--error-border);
   border-radius: var(--radius-sm);
@@ -2835,7 +3696,6 @@ onBeforeUnmount(() => {
 }
 
 .password-modal-status {
-  margin-top: var(--space-2);
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
@@ -2844,21 +3704,10 @@ onBeforeUnmount(() => {
 }
 
 .password-modal-actions {
-  margin-top: var(--space-4);
+  margin-top: var(--space-1);
   display: flex;
   justify-content: flex-end;
   gap: var(--space-2);
-}
-
-.confirm-danger {
-  border-color: color-mix(in srgb, var(--red) 55%, var(--border));
-  color: var(--red-h);
-}
-
-.confirm-danger:hover:not(:disabled) {
-  background: var(--red);
-  border-color: var(--red);
-  color: #fff;
 }
 
 .busy-inline {
@@ -2871,13 +3720,13 @@ onBeforeUnmount(() => {
   position: fixed;
   z-index: 300;
   width: 232px;
-  max-width: calc(100vw - 32px);
+  max-width: calc(100vw - 24px);
   border: 1px solid var(--border2);
   border-radius: var(--radius-md);
   background: var(--bg1);
   padding: var(--space-2);
   pointer-events: none;
-  box-shadow: 0 16px 40px color-mix(in srgb, var(--shadow) 86%, transparent);
+  box-shadow: var(--shadow-lg);
 }
 
 .hover-preview img,
@@ -2919,31 +3768,9 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.history-tab .btn-ghost,
-.history-tab .btn-primary,
-.history-tab .btn-red,
-.history-tab .btn-orange,
-.history-tab .menu-action {
-  transition: background var(--duration-fast) var(--ease-out), opacity var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out);
-}
-
-.history-tab .btn-ghost:not(:disabled):active,
-.history-tab .btn-primary:not(:disabled):active,
-.history-tab .btn-red:not(:disabled):active,
-.history-tab .btn-orange:not(:disabled):active,
-.history-tab .menu-action:not(:disabled):active {
-  transform: scale(0.96);
-}
-
 @media (max-width: 820px) {
-  .history-hero {
-    flex-direction: column;
-    align-items: stretch;
-    gap: var(--space-3);
-  }
-
-  .history-summary {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+  .history-meta {
+    display: none;
   }
 
   .page-size-wrap {
@@ -2952,13 +3779,11 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 600px) {
-  .history-panel,
-  .history-hero {
+  .history-panel {
     border-radius: var(--radius-md);
     padding: var(--space-3);
   }
 
-  .history-summary,
   .skeleton-row {
     grid-template-columns: 1fr 1fr;
   }
@@ -2975,24 +3800,43 @@ onBeforeUnmount(() => {
     align-items: stretch;
   }
 
-  .toolbar-main,
-  .toolbar-control,
-  .search-wrap,
-  .toolbar-delete-all {
+  .search-wrap {
+    max-width: none;
     width: 100%;
+  }
+
+  .selection-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .selection-bar-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .enc-badge-label {
+    display: none;
+  }
+
+  .enc-badge {
+    padding: 2px 4px;
   }
 
   .file-table {
     display: block;
     width: 100%;
   }
+
   .file-table thead,
   .file-table tbody {
     display: block;
   }
+
   .file-table thead {
     position: relative;
   }
+
   .file-table thead tr {
     display: grid;
     grid-template-columns: 40px minmax(0, 1fr) 116px;
@@ -3001,6 +3845,7 @@ onBeforeUnmount(() => {
     background: color-mix(in srgb, var(--bg1) 70%, var(--bg));
     border-bottom: 0;
   }
+
   .file-table thead::after {
     position: absolute;
     z-index: 1;
@@ -3012,31 +3857,37 @@ onBeforeUnmount(() => {
     content: '';
     pointer-events: none;
   }
+
   .file-table thead th {
     display: block;
     min-width: 0;
     background: transparent;
     border-bottom: 0 !important;
   }
+
   .file-table thead th:first-child {
     grid-column: 1;
     padding-left: 0;
     text-align: center;
   }
+
   .file-table thead th:nth-child(2) {
     grid-column: 2;
   }
+
   .file-table thead th:last-child {
     display: block;
     grid-column: 3;
     padding-right: 0;
   }
+
   .file-table th.col-size,
   .file-table td.size,
   .file-table th.col-expiry,
   .file-table td.expiry {
     display: none;
   }
+
   .file-table tr.file-row {
     display: grid;
     grid-template-columns: 40px minmax(0, 1fr) 116px;
@@ -3048,9 +3899,11 @@ onBeforeUnmount(() => {
     background: var(--bg);
     transition: background var(--duration-fast) var(--ease-out);
   }
+
   .file-table tr.file-row:last-child {
     border-bottom: 0;
   }
+
   .file-table tr.file-row td {
     display: block;
     height: auto;
@@ -3059,63 +3912,81 @@ onBeforeUnmount(() => {
     border: 0;
     background: transparent;
   }
+
   .file-table tr.file-row.pinned-row {
-    background: color-mix(in srgb, var(--accent) 4%, var(--bg));
+    box-shadow: inset 3px 0 0 var(--accent);
   }
+
+  .file-table tr.file-row.pinned-row td:first-child {
+    box-shadow: none;
+  }
+
   .file-table tr.file-row:hover {
     background: color-mix(in srgb, var(--bg2) 42%, var(--bg));
   }
+
+  .file-table tr.file-row.active-row {
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg1));
+  }
+
   .file-table tr.file-row td.select-col {
     grid-column: 1;
     grid-row: 1;
     width: 40px;
     align-self: center;
   }
+
   .file-table tr.file-row td.name {
     grid-column: 2;
     grid-row: 1;
     width: auto;
     max-width: none;
   }
+
   .filename {
     width: 100%;
     min-width: 0;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
+
   .filename .filename-base {
     overflow: hidden;
     text-overflow: ellipsis;
   }
+
   .file-table tr.file-row td.actions {
     grid-column: 3;
     grid-row: 1;
     width: auto;
   }
-  .action-label { display: none; }
+
   .action-btn {
     width: 100%;
     min-width: 0;
     min-height: 36px;
     padding: var(--space-1) !important;
   }
+
   .action-row {
     display: grid;
     grid-template-columns: repeat(3, 36px);
     justify-content: end;
     gap: var(--space-1);
   }
+
   .row-more-wrap,
   .row-more-btn { width: 36px; }
+
   .file-table tr.pinned-section-row {
     display: grid;
     grid-template-columns: 40px minmax(0, 1fr) 116px;
     column-gap: var(--space-2);
     align-items: center;
-    min-height: 30px;
+    min-height: 28px;
     padding: 0 var(--space-2);
-    background: color-mix(in srgb, var(--accent) 8%, var(--bg1));
+    background: var(--bg1);
   }
+
   .file-table tr.pinned-section-row td {
     display: block;
     grid-column: 2 / -1;
@@ -3124,19 +3995,12 @@ onBeforeUnmount(() => {
     border: 0 !important;
     background: transparent;
   }
+
   .file-table tr.file-row td.size,
   .file-table tr.file-row td.expiry {
     display: none !important;
   }
-  .row-item-menu {
-    right: 0;
-    left: auto;
-    max-width: calc(100vw - 20px);
-  }
-  .actions-menu {
-    max-width: calc(100vw - 24px);
-    white-space: nowrap;
-  }
+
   .pagination {
     justify-content: space-between;
     gap: var(--space-2);
@@ -3150,23 +4014,13 @@ onBeforeUnmount(() => {
   .file-table td.size { width: 84px; }
   .file-table th.col-expiry,
   .file-table td.expiry { width: 110px; }
-  .file-table th:last-child,
+  .file-table th.col-actions,
   .file-table td.actions { width: 110px; }
   .filename { width: 100%; min-width: 0; }
-  .action-label { display: none; }
   .action-btn {
     min-width: 30px;
     width: 30px;
     padding: 3px !important;
-  }
-  .row-item-menu {
-    right: 0;
-    left: auto;
-    max-width: calc(100vw - 20px);
-  }
-  .actions-menu {
-    max-width: calc(100vw - 24px);
-    white-space: nowrap;
   }
 }
 

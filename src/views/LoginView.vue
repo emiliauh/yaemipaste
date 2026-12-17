@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   authLogin,
@@ -11,11 +11,13 @@ import {
 import { credentialToJson, isPasskeySupported, passkeyErrorMessage, toRequestOptions } from '../lib/passkeys'
 import { isAuthEnabled } from '../lib/features'
 import { usePublicSettings } from '../lib/publicSettings'
+import { useTheme } from '../lib/theme'
 import { useTurnstile } from '../lib/turnstile'
 import { effectiveLogo, presetInnerSvg, useLogoOverride } from '../lib/branding'
 
 const router = useRouter()
 const { publicSettings, appName, refreshPublicSettings } = usePublicSettings()
+const { appliedTheme, setThemeMode } = useTheme()
 const { logoOverride } = useLogoOverride()
 const brandLogo = computed(() => effectiveLogo(publicSettings.value, logoOverride.value))
 // The backend is the sole source of truth at runtime (see
@@ -45,6 +47,11 @@ const passkeySupported = computed(() => isPasskeySupported())
 const passkeysEnabled = computed(() => publicSettings.value.passkeys_enabled)
 const turnstileContainer = ref<HTMLElement | null>(null)
 const turnstile = useTurnstile()
+const nextThemeLabel = computed(() => `Switch to ${appliedTheme.value === 'dark' ? 'light' : 'dark'} theme`)
+
+function toggleTheme() {
+  setThemeMode(appliedTheme.value === 'dark' ? 'light' : 'dark')
+}
 
 watch(rememberMe, (value) => setRememberPreference(value))
 function setError(message: string) {
@@ -70,10 +77,14 @@ function mountTurnstileWhenReady(): Promise<void> {
 
 onMounted(() => {
   if (!isAuthEnabled()) {
-    router.replace('/files')
+    void router.replace('/files')
     return
   }
   void mountTurnstileWhenReady()
+})
+
+onBeforeUnmount(() => {
+  turnstile.destroy()
 })
 
 async function submit() {
@@ -95,7 +106,7 @@ async function submit() {
       turnstileToken: captchaToken,
     })
     turnstile.reset()
-    router.push('/files')
+    void router.push('/files')
   } catch (e: any) {
     setError(e.message ?? 'Login failed')
     turnstile.reset()
@@ -120,7 +131,7 @@ async function loginWithPasskey() {
     const credential = await navigator.credentials.get({ publicKey: toRequestOptions(options) })
     if (!(credential instanceof PublicKeyCredential)) throw new Error('Could not read passkey credential')
     await authPasskeyLoginFinish(username.value.trim(), credentialToJson(credential), rememberMe.value)
-    router.push('/files')
+    void router.push('/files')
   } catch (e: any) {
     setError(passkeyErrorMessage(e))
   } finally {
@@ -131,6 +142,23 @@ async function loginWithPasskey() {
 
 <template>
   <div class="page">
+    <button
+      type="button"
+      class="btn-secondary btn-sm auth-theme-toggle"
+      :aria-label="nextThemeLabel"
+      :title="nextThemeLabel"
+      @click="toggleTheme"
+    >
+      <svg v-if="appliedTheme === 'dark'" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="4" />
+        <path d="M12 2v2M12 20v2m-7.1-15.1 1.4 1.4m11.4 11.4 1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4" />
+      </svg>
+      <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M20.5 14.5A7.5 7.5 0 0 1 9.5 3.5 9 9 0 1 0 20.5 14.5Z" />
+      </svg>
+      <span>{{ appliedTheme === 'dark' ? 'Light' : 'Dark' }}</span>
+    </button>
+
     <main class="login-layout" data-testid="login-center">
       <section class="login-intro" aria-label="Welcome">
         <div class="login-brand">
@@ -146,82 +174,99 @@ async function loginWithPasskey() {
 
       <section class="login-surface">
         <div class="card login-card">
-        <form @submit.prevent="submit">
-          <div class="field">
-            <label for="login-username">Username</label>
-            <input id="login-username" v-model="username" type="text" autocomplete="username" autofocus placeholder="username" required />
-          </div>
-          <div class="field">
-            <label for="login-password">Password</label>
-            <div class="password-wrap">
+          <form @submit.prevent="submit">
+            <div class="field">
+              <label for="login-username">Username</label>
               <input
-                id="login-password"
-                v-model="password"
-                :type="showPassword ? 'text' : 'password'"
-                autocomplete="current-password"
-                placeholder="••••••••"
+                id="login-username"
+                v-model="username"
+                type="text"
+                autocomplete="username"
+                autofocus
+                placeholder="username"
+                :aria-invalid="error ? 'true' : undefined"
+                :aria-describedby="error ? 'login-error' : undefined"
                 required
               />
+            </div>
+            <div class="field">
+              <label for="login-password">Password</label>
+              <div class="password-wrap">
+                <input
+                  id="login-password"
+                  v-model="password"
+                  :type="showPassword ? 'text' : 'password'"
+                  autocomplete="current-password"
+                  placeholder="••••••••"
+                  :aria-invalid="error ? 'true' : undefined"
+                  :aria-describedby="error ? 'login-error' : undefined"
+                  required
+                />
+                <button
+                  type="button"
+                  class="password-toggle"
+                  :aria-label="showPassword ? 'Hide password' : 'Show password'"
+                  :title="showPassword ? 'Hide password' : 'Show password'"
+                  @click="showPassword = !showPassword"
+                >
+                  <svg v-if="showPassword" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M3 3l18 18"/>
+                    <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/>
+                    <path d="M9.9 4.2A10.8 10.8 0 0 1 12 4c5.3 0 9.5 4.2 10.5 8-.4 1.6-1.5 3.3-3 4.8"/>
+                    <path d="M6.2 6.2C4.3 7.7 2.9 9.8 2 12c1 3.8 5.2 8 10 8 1 0 2-.2 2.9-.5"/>
+                  </svg>
+                  <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M2 12s3.8-8 10-8 10 8 10 8-3.8 8-10 8-10-8-10-8z"/>
+                    <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="login-options">
+              <label class="remember-toggle">
+                <input v-model="rememberMe" type="checkbox" />
+                <span>Remember me</span>
+              </label>
               <button
+                v-if="passkeysEnabled"
                 type="button"
-                class="password-toggle"
-                :aria-label="showPassword ? 'Hide password' : 'Show password'"
-                :title="showPassword ? 'Hide password' : 'Show password'"
-                @click="showPassword = !showPassword"
+                class="passkey-link"
+                data-testid="passkey-login-btn"
+                :disabled="loading || passkeyLoading || !username.trim() || !passkeySupported"
+                :title="!passkeySupported ? 'Passkeys are not supported in this browser' : !username.trim() ? 'Enter your username to use a passkey' : 'Use a passkey instead'"
+                @click="loginWithPasskey"
               >
-                <svg v-if="showPassword" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path d="M3 3l18 18"/>
-                  <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/>
-                  <path d="M9.9 4.2A10.8 10.8 0 0 1 12 4c5.3 0 9.5 4.2 10.5 8-.4 1.6-1.5 3.3-3 4.8"/>
-                  <path d="M6.2 6.2C4.3 7.7 2.9 9.8 2 12c1 3.8 5.2 8 10 8 1 0 2-.2 2.9-.5"/>
-                </svg>
-                <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path d="M2 12s3.8-8 10-8 10 8 10 8-3.8 8-10 8-10-8-10-8z"/>
-                  <circle cx="12" cy="12" r="3"/>
-                </svg>
+                {{ passkeyLoading ? 'Waiting…' : 'Use passkey' }}
               </button>
             </div>
-          </div>
 
-          <div class="login-options">
-            <label class="remember-toggle">
-              <input v-model="rememberMe" type="checkbox" />
-              <span>remember me</span>
-            </label>
-            <button
-              v-if="passkeysEnabled"
-              type="button"
-              class="passkey-link"
-              data-testid="passkey-login-btn"
-              :disabled="loading || passkeyLoading || !username.trim() || !passkeySupported"
-              :title="!passkeySupported ? 'Passkeys are not supported in this browser' : !username.trim() ? 'Enter your username to use a passkey' : 'Use a passkey instead'"
-              @click="loginWithPasskey"
-            >
-              {{ passkeyLoading ? 'Waiting…' : 'Use passkey' }}
-            </button>
-          </div>
+            <div v-if="TURNSTILE_SITE_KEY" ref="turnstileContainer" class="turnstile-container"></div>
 
-          <div v-if="TURNSTILE_SITE_KEY" ref="turnstileContainer" class="turnstile-container"></div>
+            <div v-if="error" id="login-error" class="error-msg" role="alert">
+              <span>{{ error }}</span>
+            </div>
 
-          <div v-if="error" class="error-msg" role="alert">
-            <span>{{ error }}</span>
-          </div>
+            <div class="form-footer single-action">
+              <button type="submit" class="btn-primary" :disabled="loading">
+                {{ loading ? 'Logging in…' : 'Login' }}
+              </button>
+            </div>
+          </form>
 
-          <div class="form-footer" :class="{ 'single-action': !publicSettings.registration_enabled }">
-            <button type="submit" class="btn-primary" :disabled="loading">
-              {{ loading ? 'Logging in…' : 'Login' }}
-            </button>
-            <router-link v-if="publicSettings.registration_enabled" to="/register" class="link">Register</router-link>
-          </div>
-        </form>
-        <p v-if="!publicSettings.registration_enabled" class="registration-notice">
-          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-            <circle cx="12" cy="12" r="9"/>
-            <path d="M12 10v5M12 7h.01"/>
-          </svg>
-          Registration is disabled.
-        </p>
-      </div>
+          <p v-if="publicSettings.registration_enabled" class="auth-switch">
+            Don't have an account?
+            <router-link to="/register" class="auth-switch-link">Create account</router-link>
+          </p>
+
+          <p v-else class="registration-notice">
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M12 10v5M12 7h.01"/>
+            </svg>
+            Registration is disabled.
+          </p>
+        </div>
       </section>
     </main>
   </div>
@@ -236,6 +281,23 @@ async function loginWithPasskey() {
   position: relative;
   padding: clamp(var(--space-4), 5vw, var(--space-8));
   overflow-y: auto;
+}
+.auth-theme-toggle {
+  position: absolute;
+  top: var(--space-4);
+  right: var(--space-4);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.auth-theme-toggle svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .login-layout {
   width: min(920px, 100%);
@@ -265,7 +327,15 @@ async function loginWithPasskey() {
   color: var(--accent-h);
   background: color-mix(in srgb, var(--accent) 10%, var(--surface));
 }
-.login-brand-mark svg { width: 19px; height: 19px; }
+.login-brand-mark svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 .login-brand-mark img {
   width: 23px;
   height: 23px;
@@ -287,14 +357,11 @@ async function loginWithPasskey() {
   line-height: 1.6;
 }
 .login-surface { width: 100%; }
-.login-info .registration-notice {
-  display: none;
-}
 .registration-notice svg {
   width: 14px;
   height: 14px;
   flex: 0 0 14px;
-  color: var(--orange-h);
+  color: var(--amber);
 }
 .login-card {
   position: relative;
@@ -302,8 +369,8 @@ async function loginWithPasskey() {
   border-radius: var(--radius-lg);
   padding: var(--space-6);
   border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
-  background: color-mix(in srgb, var(--surface) 96%, transparent);
-  box-shadow: 0 18px 42px color-mix(in srgb, var(--shadow) 30%, transparent);
+  background: var(--bg1);
+  box-shadow: var(--shadow-lg), var(--card-inset);
 }
 .registration-notice {
   display: inline-flex;
@@ -311,21 +378,20 @@ async function loginWithPasskey() {
   gap: var(--space-2);
   margin-top: var(--space-4);
   padding: var(--space-2) var(--space-3);
-  border: 1px solid color-mix(in srgb, var(--orange) 38%, var(--border));
+  border: 1px solid var(--amber-border);
   border-radius: var(--radius);
-  background: color-mix(in srgb, var(--orange) 10%, transparent);
-  color: var(--orange-h);
+  background: var(--amber-bg);
+  color: var(--amber);
   font-size: var(--fs-xs);
   line-height: 1.3;
 }
 .field { display: flex; flex-direction: column; gap: var(--space-2); margin-bottom: var(--space-3); }
-.field label { color: var(--text); font-size: var(--fs-sm); line-height: var(--lh-tight); }
-.field-hint { color: var(--text2); font-size: var(--fs-xs); line-height: var(--lh-body); margin-top: calc(var(--space-1) / -2); }
+.field label { color: var(--text); font-size: var(--fs-sm); line-height: var(--lh-tight); font-weight: 500; }
 .field input {
   width: 100%;
   border-radius: var(--radius-sm);
 }
-.field input::placeholder { color: var(--text2); }
+.field input::placeholder { color: var(--text3); }
 .password-wrap {
   position: relative;
 }
@@ -339,6 +405,7 @@ async function loginWithPasskey() {
   transform: translateY(-50%);
   width: var(--space-6);
   height: var(--space-6);
+  min-height: var(--space-6);
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -375,6 +442,7 @@ async function loginWithPasskey() {
 }
 .passkey-link {
   padding: 0;
+  min-height: 0;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -391,61 +459,40 @@ async function loginWithPasskey() {
 }
 .form-footer {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: 1fr;
   align-items: stretch;
   gap: var(--space-2);
-  flex-wrap: wrap;
   margin-top: var(--space-1);
 }
-.form-footer.single-action { grid-template-columns: 1fr; }
 .form-footer button {
+  width: 100%;
   border-radius: var(--radius-sm);
-  transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
 }
-.form-footer .link {
-  min-height: 34px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-sm);
-  background: transparent;
+.auth-switch {
+  margin-top: var(--space-4);
   color: var(--text2);
-  padding: 5px 10px;
+  font-size: var(--fs-sm);
+  text-align: center;
 }
-.form-footer .link:hover { border-color: var(--text3); background: var(--surface2); color: var(--text); }
+.auth-switch-link {
+  color: var(--accent);
+  font-weight: 500;
+  text-decoration: none;
+  margin-left: 4px;
+}
+.auth-switch-link:hover {
+  text-decoration: underline;
+}
 .error-msg {
-  color: var(--red-h);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  color: var(--red);
   font-size: var(--fs-sm);
   line-height: var(--lh-body);
   margin-bottom: var(--space-3);
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-2);
 }
-.inline-link {
-  background: transparent;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--text2);
-  padding: var(--space-1) var(--space-2);
-  font-size: var(--fs-xs);
-  transition: border-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
-}
-.inline-link:hover {
-  border-color: var(--text3);
-  color: var(--text);
-}
-.inline-link:active { transform: scale(0.98); }
-.link {
-  color: var(--text2);
-  font-size: var(--fs-sm);
-  text-decoration: none;
-  display: inline-block;
-  transition: color var(--duration-fast) var(--ease-out);
-}
-.link:hover { color: var(--text); }
 
 @media (max-width: 900px) {
   .page { align-items: center; }
@@ -455,20 +502,14 @@ async function loginWithPasskey() {
 }
 
 @media (max-width: 600px) {
-  .page { padding: var(--space-5) var(--space-3); }
+  .page { padding: var(--space-7) var(--space-3) var(--space-5); }
   .login-intro h1 { font-size: 29px; }
   .login-card { padding: var(--space-4); }
   .field input,
-  .login-tabs button,
-   .form-footer button,
-   .form-footer .link,
-   .inline-link {
+  .form-footer button {
     min-height: calc(var(--space-6) + var(--space-2));
   }
   .password-toggle { width: calc(var(--space-6) + var(--space-2)); height: calc(var(--space-6) + var(--space-2)); }
   .password-wrap input { padding-right: var(--space-7); }
-  .form-footer { flex-direction: column; align-items: stretch; }
-  .form-footer { grid-template-columns: 1fr; }
-  .form-footer > * { width: 100%; text-align: center; justify-content: center; }
 }
 </style>

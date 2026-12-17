@@ -22,24 +22,24 @@
     "api:test": "npm --prefix backend/nestjs test",
     "test:installer-smoke": "bash ./tests/installer-smoke.sh",
     "test:e2e:preview": "PLAYWRIGHT_BASE_URL=http://127.0.0.1:4173 PLAYWRIGHT_SERVER_COMMAND='npm run preview -- --host 127.0.0.1 --port 4173' playwright test",
-    "audit:deps": "npm audit --audit-level=moderate",
+    "audit:deps": "npm audit --audit-level=moderate && npm --prefix backend/nestjs audit --audit-level=moderate",
     "validate:release": "npm run build && npm run api:build && npm run api:test && npm run test:installer-smoke && npm run test:e2e:preview",
     "promote:production": "bash ./scripts/promote-production.sh"
   },
   "dependencies": {
-    "fflate": "^0.8.2",
+    "fflate": "^0.8.4",
     "pinia": "^3.0.4",
-    "vue": "^3.5.32",
-    "vue-router": "^4.6.4"
+    "vue": "^3.5.47",
+    "vue-router": "^4.6.5"
   },
   "devDependencies": {
     "@playwright/test": "^1.59.1",
     "@types/node": "^24.12.2",
-    "@vitejs/plugin-vue": "^6.0.5",
+    "@vitejs/plugin-vue": "^6.1.1",
     "@vue/tsconfig": "^0.9.1",
     "typescript": "~6.0.2",
-    "vite": "^8.0.4",
+    "vite": "^8.4.4",
     "vite-plugin-css-injected-by-js": "^5.0.0",
-    "vue-tsc": "^3.2.6"
+    "vue-tsc": "^3.4.2"
   }
 }

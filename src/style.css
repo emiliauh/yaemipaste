@@ -1,114 +1,115 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
-/*
- * Design system
- * -------------
- * The palette, radii, type, and elevation below follow the shadcn/ui visual
- * language (neutral canvas, white surfaces, hairline borders, semantic
- * tokens, ring-based focus) while keeping this app's established
- * light/dark toggle through [data-theme]. shadcn-style semantic aliases
- * (--background, --card, --primary, --muted, --ring, ...) are mapped at the
- * bottom of the token block so a future Tailwind/shadcn-vue migration is a
- * 1:1 token swap.
- *
- * Elevation comes from shadows, not borders: surfaces carry a hairline
- * border plus one of --shadow-sm/-md/-lg. Never double-border a surface.
- */
 :root {
-  /* Dark theme (default) - warm stone neutrals with amber accent.
-     Primary CTAs use amber with dark text (Vercel-style inverted CTA). */
-  --bg:        #0c0a09;
-  --bg1:       #141210;
-  --bg2:       #1c1917;
-  --bg3:       #292524;
-  --surface:   #131110;
-  --surface2:  #1a1715;
-  --surface3:  #272320;
-  --border:    #292524;
-  --border2:   #3d3834;
-  --text:      #f5f5f4;
-  --text2:     #a8a29e;
-  --text3:     #78716c;
-  --accent:    #fbbf24;
-  --accent-h:  #fcd34d;
-  --accent-d:  #f59e0b;
-  --primary-action: #fbbf24;
-  --primary-action-h: #fcd34d;
-  --orange:    #f59e0b;
-  --orange-h:  #fbbf24;
-  --warn:      #f59e0b;
-  --warn-h:    #fbbf24;
-  --red:       #f87171;
-  --red-h:     #fca5a5;
-  --green:     #4ade80;
-  --on-accent: #451a03;
-  --shadow:    #000000;
-  --modal-bg:  #000000b0;
-  --accent-soft: color-mix(in srgb, var(--accent) 12%, var(--bg2));
-  --checked-bg: #2d2410;
-  --danger-bg: #2a1212;
-  --success-border: #1d4d36;
-  --error-border: #5a2320;
-  --subtle-grad-end: #101112;
+  /* ── Dark Theme (Default) — Warm Stone Charcoal + Honey Amber ── */
+  --bg:               #0e0c0b;
+  --surface:          #13110f;
+  --bg1:              #171412;
+  --bg2:              #201c19;
+  --bg3:              #2b2622;
+  --surface2:         #221e1a;
+  --surface3:         #2e2924;
 
-  /* Radius scale - shadcn-style: 6px controls, 10px cards, 12px overlays.
-     Pills only for tags/status. */
+  /* Borders: structural hairlines vs >=3:1 interactive input strokes */
+  --border:           #2c2723;
+  --border2:          #433d37;
+  --input-border:     #6f675e;
+
+  /* Text hierarchy (all >= 4.5:1 across bg, surface, bg1, bg2, surface2) */
+  --text:             #f5f2ed;
+  --text2:            #bab3aa;
+  --text3:            #9b9389;
+
+  /* Accent & Primary CTA */
+  --accent:           #f5b32e;
+  --accent-h:         #fbca58;
+  --accent-d:         #d99316;
+  --primary-action:   #f5b32e;
+  --primary-action-h: #fbca58;
+  --on-accent:        #19130a;
+  --accent-soft:      color-mix(in srgb, var(--accent) 13%, var(--bg2));
+  --checked-bg:       #2a200e;
+
+  /* Semantic Status Tokens */
+  --green:            #4ade80;
+  --green-bg:         #12261b;
+  --green-border:     #1f5c3a;
+  --success-border:   var(--green-border);
+  --red:              #f87171;
+  --red-h:            #fca5a5;
+  --red-solid:        #dc2626;
+  --red-solid-h:      #b91c1c;
+  --danger-bg:        #2b1414;
+  --error-border:     #692926;
+  --amber:            #fbbf24;
+  --amber-bg:         #2a200e;
+  --amber-border:     #6b4c14;
+
+  /* Legacy aliases */
+  --orange:           var(--accent-d);
+  --orange-h:         var(--accent);
+  --warn:             var(--amber);
+  --warn-h:           var(--accent-h);
+  --subtle-grad-end:  #101112;
+
+  /* Radius scale */
   --radius:     6px;
+  --radius-xs:  4px;
   --radius-sm:  6px;
   --radius-md:  10px;
-  --radius-lg:  12px;
+  --radius-lg:  14px;
   --radius-full: 999px;
 
-  /* Type scale - hierarchy via size, weight (500/600), and negative
-     letter-spacing on headings; body is 14px. */
+  /* Type scale */
   --font:       Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono:  'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
-  --fs-display: clamp(26px, 3vw, 34px);
-  --fs-h1:      clamp(19px, 2.1vw, 23px);
+  --fs-display: clamp(22px, 2.2vw, 26px);
+  --fs-h1:      18px;
   --fs-h2:      15px;
   --fs-body:    14px;
   --fs-sm:      13px;
   --fs-xs:      12px;
+  --fs-2xs:     11px;
   --lh-tight:   1.2;
   --lh-body:    1.55;
 
-  /* Spacing scale */
+  /* Spacing scale (4px grid) */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
-  --space-5: 24px;
-  --space-6: 32px;
-  --space-7: 48px;
-  --space-8: 64px;
-  --mobile-bar-space: calc(122px + env(safe-area-inset-bottom, 0px));
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --space-8: 48px;
+
+  --mobile-bar-space: calc(74px + env(safe-area-inset-bottom, 0px));
   --mobile-chrome-left: 16px;
   --mobile-chrome-right: 16px;
   --mobile-nav-inset: 4px;
-  --sidebar-w: 232px;
-  --sidebar-w-tablet: 210px;
-  --sidebar-w-collapsed: 72px;
-  --sidebar-w-collapsed-tablet: 70px;
+  --sidebar-w: 240px;
+  --sidebar-w-tablet: 212px;
+  --sidebar-w-collapsed: 64px;
+  --sidebar-w-collapsed-tablet: 64px;
 
   /* Motion tokens */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --duration-fast: 0.15s;
   --duration-base: 0.22s;
-  --duration-slow: 0.4s;
+  --duration-slow: 0.36s;
 
-  /* Elevation - layered, tight (Stripe-style). Shadows only for floating
-     or hero surfaces; everything else uses hairlines. */
-  --shadow-sm: 0 1px 2px color-mix(in srgb, var(--shadow) 45%, transparent);
-  --shadow-md: 0 1px 2px color-mix(in srgb, var(--shadow) 35%, transparent),
-               0 10px 26px -8px color-mix(in srgb, var(--shadow) 50%, transparent);
-  --shadow-lg: 0 2px 6px color-mix(in srgb, var(--shadow) 40%, transparent),
-               0 24px 56px -12px color-mix(in srgb, var(--shadow) 65%, transparent);
+  /* Elevation */
+  --shadow:    #000000;
+  --modal-bg:  rgba(8, 7, 6, 0.72);
+  --card-inset: inset 0 1px 0 rgba(255, 250, 240, 0.04);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.36);
+  --shadow-md: 0 4px 16px -4px rgba(0, 0, 0, 0.52), 0 1px 2px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 18px 48px -12px rgba(0, 0, 0, 0.68), 0 2px 6px rgba(0, 0, 0, 0.42);
 
-  --focus-ring: 0 0 0 1px var(--bg1), 0 0 0 3px color-mix(in srgb, var(--ring) 60%, transparent);
+  --ring: var(--accent);
+  --focus-ring: 0 0 0 2px var(--bg1), 0 0 0 4px var(--ring);
 
-  /* shadcn/ui semantic aliases (mapped 1:1 for a future migration).
-     shadcn's --accent is our accent-tinted hover surface; use
-     --accent-soft / --checked-bg for that role today. */
+  /* Semantic aliases */
   --background: var(--bg);
   --foreground: var(--text);
   --card: var(--bg1);
@@ -119,45 +120,61 @@
   --secondary-foreground: var(--text);
   --muted: var(--bg2);
   --muted-foreground: var(--text2);
-  --ring: var(--accent);
 }
 
 :root[data-theme="light"] {
-  --bg:        #f6f4f0;
-  --bg1:       #ffffff;
-  --bg2:       #f1ede7;
-  --bg3:       #e5dfd6;
-  --surface:   #ffffff;
-  --surface2:  #f4f1ec;
-  --surface3:  #e9e3d9;
-  --border:    #e6e0d6;
-  --border2:   #d2c9bb;
-  --text:      #1c1917;
-  --text2:     #57534e;
-  --text3:     #a8a29e;
-  --accent:    #b45309;
-  --accent-h:  #92400e;
-  --accent-d:  #78350f;
-  --primary-action: #1c1917;
-  --primary-action-h: #292524;
-  --orange:    #d97706;
-  --orange-h:  #b45309;
-  --warn:      #d97706;
-  --warn-h:    #b45309;
-  --red:       #b91c1c;
-  --red-h:     #d92d20;
-  --green:     #15803d;
-  --on-accent: #ffffff;
-  /* Translucent so hardcoded full-opacity shadows (dropdowns, modals)
-     read as soft on light surfaces instead of heavy. */
-  --shadow:    rgba(28, 25, 23, 0.18);
-  --modal-bg:  #1c191759;
-  --accent-soft: color-mix(in srgb, var(--accent) 8%, var(--bg2));
-  --checked-bg: #fef3c7;
-  --danger-bg: #fdecec;
-  --success-border: #b7e4c0;
-  --error-border: #f5c1bc;
-  --subtle-grad-end: #f1f4f8;
+  --bg:               #f4f1eb;
+  --surface:          #faf8f4;
+  --bg1:              #ffffff;
+  --bg2:              #f0ece4;
+  --bg3:              #e4ddd2;
+  --surface2:         #ede8df;
+  --surface3:         #e3dcd0;
+
+  --border:           #e2dbd0;
+  --border2:          #cbc2b4;
+  --input-border:     #867e73;
+
+  --text:             #1c1917;
+  --text2:            #55504a;
+  --text3:            #69625a;
+
+  --accent:           #a34707;
+  --accent-h:         #853805;
+  --accent-d:         #6e2e04;
+  --primary-action:   #1c1917;
+  --primary-action-h: #2f2a26;
+  --on-accent:        #ffffff;
+  --accent-soft:      color-mix(in srgb, var(--accent) 9%, var(--bg2));
+  --checked-bg:       #fef3dc;
+
+  --green:            #146c35;
+  --green-bg:         #e7f6ec;
+  --green-border:     #9bd4ae;
+  --success-border:   var(--green-border);
+  --red:              #b91c1c;
+  --red-h:            #991b1b;
+  --red-solid:        #dc2626;
+  --red-solid-h:      #b91c1c;
+  --danger-bg:        #fdecec;
+  --error-border:     #f0b8b5;
+  --amber:            #a34707;
+  --amber-bg:         #fef3dc;
+  --amber-border:     #e6c07b;
+
+  --orange:           var(--accent-d);
+  --orange-h:         var(--accent);
+  --warn:             var(--amber);
+  --warn-h:           var(--accent-h);
+  --subtle-grad-end:  #f1f4f8;
+
+  --shadow:           rgba(28, 25, 23, 0.14);
+  --modal-bg:         rgba(28, 25, 23, 0.42);
+  --card-inset:       none;
+  --shadow-sm:        0 1px 2px rgba(28, 25, 23, 0.06);
+  --shadow-md:        0 6px 20px -6px rgba(28, 25, 23, 0.12), 0 1px 2px rgba(28, 25, 23, 0.06);
+  --shadow-lg:        0 20px 48px -12px rgba(28, 25, 23, 0.18), 0 2px 6px rgba(28, 25, 23, 0.08);
+  --focus-ring:       0 0 0 2px var(--bg1), 0 0 0 4px var(--ring);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -169,8 +186,41 @@
   }
 }
 
-/* Shared motion for menus and the small inline panels that replace them.
-   Opening animates in; closing is instantaneous so dismissals never lag. */
+/* ── Accessibility Utilities ───────────────────────────────────────────── */
+.visually-hidden {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+.skip-link {
+  position: fixed;
+  top: -64px;
+  left: 16px;
+  z-index: 2000;
+  padding: 8px 14px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--bg1);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: var(--shadow-lg);
+  transition: top var(--duration-fast) var(--ease-out);
+}
+.skip-link:focus,
+.skip-link:focus-visible {
+  top: 12px;
+}
+
+/* ── Shared Motion ─────────────────────────────────────────────────────── */
 .dropdown-fade-enter-active,
 .panel-fade-enter-active {
   transition: opacity var(--duration-base) var(--ease-out), transform var(--duration-base) var(--ease-out);
@@ -197,8 +247,6 @@
   transform: scale(.72);
 }
 .copy-feedback-icon {
-  /* Inherit the button's text color so the check reads correctly on both
-     dark ghost buttons and solid-accent (dark-on-amber) buttons. */
   color: inherit;
 }
 .search-spinner {
@@ -208,18 +256,20 @@
 .search-clear {
   position: absolute;
   top: 50%;
-  right: 11px;
+  right: 10px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0;
   border: 0;
   border-radius: 50%;
   background: transparent;
   color: var(--text3);
-  font-size: 20px;
+  font-size: 18px;
   font-weight: 400;
   line-height: 1;
   transform: translateY(-50%);
@@ -237,7 +287,8 @@
 }
 
 :focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
   box-shadow: var(--focus-ring);
   border-radius: var(--radius-sm);
 }
@@ -267,7 +318,7 @@ body {
 /* ── Dashboard shell ───────────────────────────────────────────────────── */
 .layout,
 .workspace {
-  background: var(--surface);
+  background: var(--bg);
 }
 
 /* ── Scrollbar ─────────────────────────────────────────────────────────── */
@@ -284,23 +335,28 @@ body {
 .workspace { scrollbar-color: var(--bg3) transparent; }
 
 /* ── Inputs ────────────────────────────────────────────────────────────── */
-input, textarea {
-  background: var(--bg1);
-  border: 1px solid var(--border2);
-  border-radius: var(--radius);
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+textarea {
+  background: var(--bg);
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-sm);
   color: var(--text);
   font-family: var(--font);
   font-size: var(--fs-body);
-  padding: 8px 12px;
-  outline: none;
+  min-height: 36px;
+  padding: 7px 12px;
+  outline: 2px solid transparent;
+  outline-offset: 1px;
   transition: border-color var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out);
 }
-input:focus, textarea:focus { border-color: var(--ring); box-shadow: var(--focus-ring); }
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):focus,
+textarea:focus {
+  border-color: var(--ring);
+  box-shadow: var(--focus-ring);
+}
 input::placeholder, textarea::placeholder { color: var(--text3); }
 
-/* Shared site-native checkbox. Keep the browser's accessible input semantics,
-   but replace platform paint so selection and settings controls belong to the
-   same design system everywhere. */
+/* Shared site-native checkbox */
 input[type="checkbox"] {
   appearance: none;
   -webkit-appearance: none;
@@ -309,9 +365,9 @@ input[type="checkbox"] {
   flex: 0 0 17px;
   margin: 0;
   padding: 0;
-  border: 1px solid var(--border2);
+  border: 1px solid var(--input-border);
   border-radius: 5px;
-  background: var(--bg1);
+  background: var(--bg);
   color: var(--on-accent);
   cursor: pointer;
   position: relative;
@@ -357,7 +413,7 @@ input[type="checkbox"]:indeterminate::after {
 
 input[type="checkbox"]:hover:not(:disabled) {
   border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, var(--bg1));
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
 }
 
 input[type="checkbox"]:checked:hover:not(:disabled),
@@ -366,8 +422,9 @@ input[type="checkbox"]:indeterminate:hover:not(:disabled) {
 }
 
 input[type="checkbox"]:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 1px var(--bg1), 0 0 0 3px color-mix(in srgb, var(--accent) 60%, transparent);
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: var(--focus-ring);
 }
 
 input[type="checkbox"]:disabled {
@@ -378,8 +435,6 @@ input[type="checkbox"]:disabled {
   cursor: not-allowed;
 }
 
-/* Empty tables still show their selection affordance, but make it clear that
-   there is nothing to select rather than leaving it visually actionable. */
 .select-all:has(input[type="checkbox"]:disabled) {
   color: var(--text3);
 }
@@ -389,48 +444,92 @@ button {
   font-family: var(--font);
   font-size: var(--fs-sm);
   font-weight: 500;
-  border: none;
-  border-radius: var(--radius);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   padding: 7px 14px;
-  min-height: 34px;
+  min-height: 36px;
   transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), opacity var(--duration-fast) var(--ease-out);
   white-space: nowrap;
 }
-button:disabled { opacity: 0.45; cursor: not-allowed; }
+button:disabled { opacity: 0.42; cursor: not-allowed; }
 
-/* Secondary: white surface, hairline border. */
-.btn-primary {
+/* Primary CTA: solid high-contrast accent/ink fill (max 1 per surface). */
+.btn-primary,
+.btn-orange {
+  background: var(--primary-action);
+  border: 1px solid transparent;
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.btn-primary:hover:not(:disabled),
+.btn-orange:hover:not(:disabled) {
+  background: var(--primary-action-h);
+}
+
+/* Secondary: crisp bordered card surface. */
+.btn-secondary {
   background: var(--bg1);
   border: 1px solid var(--border2);
   color: var(--text);
+  font-weight: 500;
 }
-.btn-primary:hover:not(:disabled) { background: var(--bg2); border-color: var(--text3); }
-
-/* Primary CTA: solid accent. */
-.btn-orange {
-  background: var(--primary-action);
-  color: var(--on-accent);
+.btn-secondary:hover:not(:disabled) {
+  background: var(--surface2);
+  border-color: var(--input-border);
 }
-.btn-orange:hover:not(:disabled) { background: var(--primary-action-h); }
 
-/* Destructive: outline that fills red on hover. */
-.btn-red {
-  background: transparent;
-  border: 1px solid var(--border);
-  color: var(--text2);
-}
-.btn-red:hover:not(:disabled) { border-color: var(--red); color: var(--red-h); background: color-mix(in srgb, var(--red) 8%, transparent); }
-
-/* Ghost: quiet secondary, hairline only. */
+/* Ghost: quiet low-emphasis action (ideal for table rows & toolbars). */
 .btn-ghost {
-  background: var(--bg1);
-  border: 1px solid var(--border);
+  background: transparent;
+  border: 1px solid transparent;
   color: var(--text2);
+  font-weight: 500;
 }
-.btn-ghost:hover:not(:disabled) { border-color: var(--border2); color: var(--text); background: var(--bg2); }
+.btn-ghost:hover:not(:disabled) {
+  border-color: var(--border);
+  color: var(--text);
+  background: var(--surface2);
+}
 
-/* Dialog close buttons are square squircles with continuous curvature. */
+/* Destructive outline */
+.btn-red,
+.btn-danger {
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--red) 34%, var(--border));
+  color: var(--red);
+  font-weight: 500;
+}
+.btn-red:hover:not(:disabled),
+.btn-danger:hover:not(:disabled) {
+  border-color: var(--red);
+  color: var(--red-h);
+  background: var(--danger-bg);
+}
+
+/* Solid destructive confirm button (confirmation modals only) */
+.btn-danger-solid {
+  background: var(--red-solid);
+  border: 1px solid transparent;
+  color: #ffffff;
+  font-weight: 600;
+}
+.btn-danger-solid:hover:not(:disabled) {
+  background: var(--red-solid-h);
+}
+
+.btn-sm {
+  min-height: 30px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+}
+.btn-xs {
+  min-height: 26px;
+  padding: 3px 8px;
+  font-size: var(--fs-xs);
+}
+
+/* Dialog close buttons */
 .icon-close {
   display: inline-flex;
   flex: none;
@@ -444,32 +543,28 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   border: 1px solid var(--border2);
   border-radius: 8px;
   background: var(--bg1);
-  color: var(--text3);
+  color: var(--text2);
   font-size: 15px;
   line-height: 1;
 }
 .icon-close:hover:not(:disabled) {
   border-color: var(--accent);
-  background: var(--bg2);
+  background: var(--surface2);
   color: var(--text);
-}
-.icon-close:active:not(:disabled) {
-  transform: scale(0.96);
 }
 
 /* ── Card ──────────────────────────────────────────────────────────────── */
 .card {
   background: var(--bg1);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   padding: var(--space-5);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-sm), var(--card-inset);
 }
 
-/* Quiet utility overrides shared by legacy view markup. */
 .upload-panel,
 .expiry-panel {
-  background: var(--surface);
+  background: var(--bg1);
 }
 
 .file-table td,
@@ -486,6 +581,32 @@ kbd,
   font-family: var(--font-mono);
 }
 
+kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-xs);
+  background: var(--bg2);
+  color: var(--text2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* Light-mode safety for ShareX monochrome PNG */
+.sharex-icon,
+.upload-sharex-badge img {
+  opacity: 0.92;
+}
+:root[data-theme="light"] .sharex-icon,
+:root[data-theme="light"] .upload-sharex-badge img {
+  filter: brightness(0) saturate(100%) opacity(0.76);
+}
+
 button:active:not(:disabled),
 .nav-stack button:active,
 .brand-block:active,
@@ -497,13 +618,14 @@ button:active:not(:disabled),
 /* ── Info box ──────────────────────────────────────────────────────────── */
 .info-box {
   border: 1px solid var(--border2);
-  border-radius: var(--radius);
+  border-radius: var(--radius-md);
   padding: var(--space-3) var(--space-4);
   color: var(--text2);
   font-size: var(--fs-sm);
   display: flex;
   gap: var(--space-2);
   align-items: flex-start;
+  background: var(--bg1);
 }
 .info-box .icon { flex-shrink: 0; margin-top: 1px; }
 
@@ -511,15 +633,15 @@ button:active:not(:disabled),
 .tabs {
   display: inline-flex;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   overflow: hidden;
   width: fit-content;
-  background: var(--bg);
+  background: var(--bg2);
   padding: 3px;
   gap: 2px;
 }
 .tabs button {
-  border-radius: calc(var(--radius) - 2px);
+  border-radius: calc(var(--radius-sm) - 2px);
   border: none;
   background: transparent;
   color: var(--text2);
@@ -533,7 +655,7 @@ button:active:not(:disabled),
   color: var(--text);
   box-shadow: var(--shadow-sm);
 }
-.tabs button:hover:not(.active) { background: var(--bg2); color: var(--text); }
+.tabs button:hover:not(.active) { background: var(--surface2); color: var(--text); }
 
 /* ── Table ─────────────────────────────────────────────────────────────── */
 .file-table {
@@ -548,6 +670,7 @@ button:active:not(:disabled),
   font-size: var(--fs-xs);
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
+  background: var(--bg2);
   white-space: nowrap;
   user-select: none;
 }
@@ -559,27 +682,11 @@ button:active:not(:disabled),
   color: var(--text2);
 }
 .file-table tr:last-child td { border-bottom: none; }
-.file-table tr:hover td { background: var(--bg2); }
+.file-table tr:hover td { background: var(--surface2); }
 .file-table td.name { color: var(--text); max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ── Misc ──────────────────────────────────────────────────────────────── */
 .flex { display: flex; }
-
-/* ── Notifications ─────────────────────────────────────────────────────── */
-.toast {
-  position: fixed;
-  bottom: 20px;
-  right: 20px;
-  background: var(--bg2);
-  border: 1px solid var(--border2);
-  border-radius: var(--radius);
-  padding: var(--space-2) var(--space-4);
-  font-size: var(--fs-sm);
-  z-index: 1000;
-  animation: fadeIn 0.15s ease;
-}
-.toast.success { border-left: 3px solid var(--green); }
-.toast.error   { border-left: 3px solid var(--red); }
 
 @keyframes fadeIn {
   from { opacity: 0; transform: translateY(6px); }
@@ -588,21 +695,22 @@ button:active:not(:disabled),
 
 /* ── Upload zone ───────────────────────────────────────────────────────── */
 .upload-zone {
-  border: 1px dashed var(--border2);
+  border: 1.5px dashed var(--input-border);
   border-radius: var(--radius-md);
-  padding: 40px 20px;
+  padding: 28px 20px;
   text-align: center;
   cursor: pointer;
+  background: var(--bg2);
   transition: border-color 0.15s, background 0.15s;
   color: var(--text2);
 }
 .upload-zone:hover, .upload-zone.drag-over {
-  border-color: var(--ring);
-  background: var(--bg1);
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
-.upload-zone svg { margin-bottom: 10px; color: var(--text3); }
+.upload-zone svg { color: var(--text2); }
 
-/* ── Settings panel ─────────────────────────────────────────────────────── */
+/* ── Settings panel ────────────────────────────────────────────────────── */
 .settings-panel {
   position: fixed;
   top: var(--settings-panel-top, auto);
@@ -611,16 +719,16 @@ button:active:not(:disabled),
   left: var(--settings-panel-left, auto);
   width: var(--settings-panel-width, auto);
   max-height: var(--settings-panel-max-height, none);
-  background: color-mix(in srgb, var(--surface, var(--bg1)) 94%, transparent);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-lg);
+  background: var(--bg1);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg), var(--card-inset);
   padding: var(--space-4);
   z-index: 100;
   font-size: var(--fs-sm);
 }
 
-/* ── Responsive ─────────────────────────────────────────────────────────── */
+/* ── Responsive ────────────────────────────────────────────────────────── */
 @media (max-width: 600px) {
   .file-table td.size,
   .file-table th.col-size,
@@ -628,8 +736,6 @@ button:active:not(:disabled),
   .file-table th.col-expiry { display: none; }
 
   .settings-panel {
-    /* Mobile bottom-sheet style: larger top radius reads as a sheet
-       sliding up, matching iOS/Android conventions. */
-    border-radius: 16px;
+    border-radius: 16px 16px 0 0;
   }
 }

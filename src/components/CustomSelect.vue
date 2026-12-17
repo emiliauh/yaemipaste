@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, useId, watch } from 'vue'
 
 export interface SelectOption {
   value: string
@@ -17,6 +17,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 
+const uid = useId()
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
 const menuRef = ref<HTMLElement | null>(null)
@@ -29,14 +30,32 @@ let openedAt = 0
 
 const selected = computed(() => props.options.find((option) => option.value === props.modelValue) ?? props.options[0])
 const enabledIndexes = computed(() => props.options.map((option, index) => option.disabled ? -1 : index).filter((index) => index >= 0))
-const listboxId = computed(() => `custom-select-${props.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`)
+const listboxId = `custom-select-${uid}`
+const labelId = `custom-select-label-${uid}`
+const valueId = `custom-select-value-${uid}`
+const activeDescendantId = computed(() => (open.value ? `${listboxId}-opt-${activeIndex.value}` : undefined))
 
-function firstEnabled() { return enabledIndexes.value[0] ?? 0 }
+function optionId(index: number) {
+  return `${listboxId}-opt-${index}`
+}
+
+function firstEnabled() {
+  return enabledIndexes.value[0] ?? 0
+}
+
 function nextEnabled(index: number, direction: 1 | -1) {
   const indexes = enabledIndexes.value
   if (!indexes.length) return index
   const current = indexes.indexOf(index)
+  if (current < 0) return indexes[0]
   return indexes[(current + direction + indexes.length) % indexes.length]
+}
+
+function scrollActiveOptionIntoView() {
+  void nextTick(() => {
+    const el = document.getElementById(optionId(activeIndex.value))
+    el?.scrollIntoView({ block: 'nearest' })
+  })
 }
 
 function syncActive() {
@@ -68,6 +87,7 @@ async function openMenu() {
   openedAt = performance.now()
   await nextTick()
   positionMenu()
+  scrollActiveOptionIntoView()
 }
 
 function close(returnFocus = false) {
@@ -90,12 +110,40 @@ function onKeydown(event: KeyboardEvent) {
     }
     return
   }
-  if (event.key === 'Escape') { event.preventDefault(); close(true); return }
-  if (event.key === 'Tab') { close(); return }
-  if (event.key === 'ArrowDown') { event.preventDefault(); activeIndex.value = nextEnabled(activeIndex.value, 1); return }
-  if (event.key === 'ArrowUp') { event.preventDefault(); activeIndex.value = nextEnabled(activeIndex.value, -1); return }
-  if (event.key === 'Home') { event.preventDefault(); activeIndex.value = firstEnabled(); return }
-  if (event.key === 'End') { event.preventDefault(); activeIndex.value = enabledIndexes.value.at(-1) ?? activeIndex.value; return }
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    close(true)
+    return
+  }
+  if (event.key === 'Tab') {
+    close()
+    return
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    activeIndex.value = nextEnabled(activeIndex.value, 1)
+    scrollActiveOptionIntoView()
+    return
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    activeIndex.value = nextEnabled(activeIndex.value, -1)
+    scrollActiveOptionIntoView()
+    return
+  }
+  if (event.key === 'Home') {
+    event.preventDefault()
+    activeIndex.value = firstEnabled()
+    scrollActiveOptionIntoView()
+    return
+  }
+  if (event.key === 'End') {
+    event.preventDefault()
+    activeIndex.value = enabledIndexes.value.at(-1) ?? activeIndex.value
+    scrollActiveOptionIntoView()
+    return
+  }
   if (event.key === 'Enter' || event.key === ' ') {
     event.preventDefault()
     const option = props.options[activeIndex.value]
@@ -107,7 +155,10 @@ function onKeydown(event: KeyboardEvent) {
     window.clearTimeout(typeaheadTimer)
     typeaheadTimer = window.setTimeout(() => { typeahead.value = '' }, 500)
     const match = props.options.findIndex((option) => !option.disabled && option.label.toLowerCase().startsWith(typeahead.value))
-    if (match >= 0) activeIndex.value = match
+    if (match >= 0) {
+      activeIndex.value = match
+      scrollActiveOptionIntoView()
+    }
   }
 }
 
@@ -150,24 +201,41 @@ onUnmounted(() => {
       class="custom-select-trigger"
       type="button"
       :disabled="disabled"
-      :aria-label="label"
+      :aria-labelledby="`${labelId} ${valueId}`"
       aria-haspopup="listbox"
       :aria-expanded="open"
       :aria-controls="listboxId"
+      :aria-activedescendant="activeDescendantId"
       @click="open ? close() : void openMenu()"
       @keydown="onKeydown"
     >
-      <span class="select-copy"><span class="select-label">{{ label }}</span><span class="select-value">{{ selected?.label ?? 'Select' }}</span></span>
+      <span class="select-copy">
+        <span :id="labelId" class="select-label">{{ label }}</span>
+        <span :id="valueId" class="select-value">{{ selected?.label ?? 'Select' }}</span>
+      </span>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
     </button>
     <Teleport to="body">
       <Transition name="dropdown-fade">
-        <div v-if="open" ref="menuRef" :id="listboxId" class="custom-select-menu" role="listbox" :aria-label="label" :style="menuStyle">
+        <div
+          v-if="open"
+          ref="menuRef"
+          :id="listboxId"
+          class="custom-select-menu"
+          role="listbox"
+          tabindex="-1"
+          :aria-label="label"
+          :aria-activedescendant="activeDescendantId"
+          :style="menuStyle"
+          @keydown="onKeydown"
+        >
           <button
             v-for="(option, index) in options"
+            :id="optionId(index)"
             :key="option.value"
             type="button"
             role="option"
+            tabindex="-1"
             :disabled="option.disabled"
             :aria-selected="option.value === modelValue"
             :class="{ active: option.value === modelValue, focused: index === activeIndex }"
@@ -185,21 +253,67 @@ onUnmounted(() => {
 
 <style scoped>
 .custom-select { position: relative; min-width: 190px; }
-.custom-select-trigger { width: 100%; min-height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 1px solid var(--border2); border-radius: var(--radius); background: var(--surface2); color: var(--text); text-align: left; }
-.custom-select-trigger:hover, .custom-select.open .custom-select-trigger { border-color: var(--accent); background: var(--surface3); }
+.custom-select-trigger {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg1);
+  color: var(--text);
+  text-align: left;
+}
+.custom-select-trigger:hover, .custom-select.open .custom-select-trigger {
+  border-color: var(--accent);
+  background: var(--surface2);
+}
 .select-copy { min-width: 0; display: grid; gap: 3px; }
 .select-label { color: var(--text2); font-size: 11px; line-height: 1; }
 .select-value { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }
 .custom-select svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; color: var(--text2); transition: transform .15s ease; }
 .custom-select.open > .custom-select-trigger svg { transform: rotate(180deg); }
-.custom-select-menu { z-index: 1000; display: grid; gap: 3px; max-height: min(320px, calc(100dvh - 16px)); overflow-y: auto; padding: 5px; border: 1px solid var(--border2); border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--shadow-md); }
-.custom-select-menu button { min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--radius); background: transparent; color: var(--text2); text-align: left; }
-.custom-select-menu button.focused, .custom-select-menu button:hover { background: var(--surface2); color: var(--text); }
-.custom-select-menu button.active { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 12%, var(--surface2)); color: var(--text); }
+.custom-select-menu {
+  z-index: 1000;
+  display: grid;
+  gap: 3px;
+  max-height: min(320px, calc(100dvh - 16px));
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-md);
+  background: var(--bg1);
+  box-shadow: var(--shadow-md);
+}
+.custom-select-menu button {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text2);
+  text-align: left;
+}
+.custom-select-menu button.focused, .custom-select-menu button:hover {
+  background: var(--surface2);
+  color: var(--text);
+}
+.custom-select-menu button.active {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+  color: var(--text);
+}
 .custom-select-menu button:disabled { opacity: .45; cursor: not-allowed; }
 .custom-select-menu strong, .custom-select-menu small { display: block; }
 .custom-select-menu strong { font-size: 13px; font-weight: 600; }
 .custom-select-menu small { margin-top: 2px; color: var(--text2); font-size: 11px; }
-.select-check { color: var(--accent-h); font-size: 14px; }
+.select-check { color: var(--accent); font-size: 14px; font-weight: 700; }
 @media (max-width: 600px) { .custom-select { width: 100%; } .custom-select-menu { max-height: min(360px, calc(100dvh - 24px)); } }
 </style>

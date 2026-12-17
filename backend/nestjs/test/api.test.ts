@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import fs, { closeSync, mkdtempSync, openSync, readdirSync, readlinkSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
-import { createServer, request as httpRequest } from 'node:http'
+import { createHash, createHmac } from 'node:crypto'
+import dnsPromises from 'node:dns/promises'
+import { EventEmitter } from 'node:events'
+import fs, { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readlinkSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import http, { createServer, request as httpRequest } from 'node:http'
 import type { ClientRequest, IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'
 import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
+import { PassThrough } from 'node:stream'
+import { brotliDecompressSync } from 'node:zlib'
 import { isInstallerSecret } from '../src/auth.service.js'
 import { blockedAddress } from '../src/safe-http.js'
 
@@ -1188,5 +1192,305 @@ describe('large file handling', { concurrency: false }, () => {
     assert.equal(served.response.status, 206)
     const exposed = served.response.headers.get('access-control-expose-headers') ?? ''
     for (const header of ['Content-Range', 'Accept-Ranges', 'Content-Length', 'Content-Disposition']) assert.match(exposed, new RegExp(header))
+  })
+})
+
+describe('security & caching hardening', { concurrency: false }, () => {
+  const uploads = join(root, 'uploads')
+  const authHeader = () => ({ Authorization: `Bearer ${adminJwt}`, 'Content-Type': 'application/json' })
+
+  test('enforces invite-only registration while preserving static TOKEN alongside DB tokens', async () => {
+    const arbitrary = 'arbitrary-unissued-token-999'
+    const arbitraryStatus = await request('/auth/token/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: arbitrary }) })
+    assert.equal(arbitraryStatus.response.status, 200)
+    assert.equal(arbitraryStatus.json.status, 'invalid')
+
+    const arbitraryReg = await request('/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'intruder', password: 'secret123', token: arbitrary }) })
+    assert.equal(arbitraryReg.response.status, 400)
+
+    const prevToken = process.env.TOKEN
+    process.env.TOKEN = 'static-configured-token-xyz'
+    try {
+      const staticStatus = await request('/auth/token/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'static-configured-token-xyz' }) })
+      assert.equal(staticStatus.response.status, 200)
+      assert.equal(staticStatus.json.status, 'available')
+
+      const dbTokenRes = await request('/auth/admin/registration-tokens', { method: 'POST', headers: authHeader(), body: JSON.stringify({ label: 'db-alongside-static' }) })
+      assert.equal(dbTokenRes.response.status, 200)
+      const dbToken = dbTokenRes.json.token
+      const dbStatus = await request('/auth/token/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: dbToken }) })
+      assert.equal(dbStatus.response.status, 200)
+      assert.equal(dbStatus.json.status, 'available')
+
+      const dbReg = await request('/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'invitee', password: 'secret123', token: dbToken }) })
+      assert.equal(dbReg.response.status, 200)
+
+      const staticReg = await request('/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'staticuser', password: 'secret123', token: 'static-configured-token-xyz' }) })
+      assert.equal(staticReg.response.status, 200)
+    } finally {
+      if (prevToken === undefined) delete process.env.TOKEN
+      else process.env.TOKEN = prevToken
+    }
+  })
+
+  test('blocks suspended user DELETE, dotfile filenames, and uploader spoofing', async () => {
+    const login = await request('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'invitee', password: 'secret123' }) })
+    assert.equal(login.response.status, 200)
+    const inviteeToken = login.json.paste_token
+
+    for (const badName of ['.pins.json', '../evil.txt', '.hidden', 'sub/file.txt']) {
+      const form = new FormData()
+      form.append('file', new Blob(['bad']), 'safe.txt')
+      const rejected = await request('/', { method: 'POST', headers: { Authorization: inviteeToken, Filename: badName }, body: form })
+      assert.equal(rejected.response.status, 400, badName)
+    }
+
+    const dotOriginalForm = new FormData()
+    dotOriginalForm.append('file', new Blob(['dot']), '.pins.json')
+    const dotOriginal = await request('/', { method: 'POST', headers: { Authorization: inviteeToken }, body: dotOriginalForm })
+    assert.equal(dotOriginal.response.status, 400)
+
+    const spoofForm = new FormData()
+    spoofForm.append('meta', JSON.stringify({ keepFileName: true, originalName: 'spoof-check.txt', uploader: 'admin', source: 'WebUI' }))
+    spoofForm.append('file', new Blob(['spoof body']), 'spoof-check.txt')
+    const spoofUpload = await request('/', { method: 'POST', headers: { Authorization: inviteeToken }, body: spoofForm })
+    assert.equal(spoofUpload.response.status, 200)
+
+    const meta = await request('/meta/spoof-check.txt', { headers: { Authorization: inviteeToken } })
+    assert.equal(meta.response.status, 200)
+    assert.equal(meta.json.uploader, 'invitee')
+
+    const anonSpoofForm = new FormData()
+    anonSpoofForm.append('meta', JSON.stringify({ uploader: 'admin' }))
+    anonSpoofForm.append('file', new Blob(['anon spoof']), 'anon-spoof.txt')
+    assert.equal((await request('/', { method: 'POST', body: anonSpoofForm })).response.status, 200)
+    const anonMeta = await request('/meta/anon-spoof.txt')
+    assert.equal(anonMeta.response.status, 200)
+    assert.equal(anonMeta.json.uploader, 'Anonymous')
+
+    assert.equal((await request('/auth/admin/users/invitee', { method: 'PATCH', headers: authHeader(), body: JSON.stringify({ suspended: true }) })).response.status, 200)
+    const suspendedDel = await request('/spoof-check.txt', { method: 'DELETE', headers: { Authorization: inviteeToken } })
+    assert.ok([401, 403].includes(suspendedDel.response.status))
+
+    assert.equal((await request('/auth/admin/users/invitee', { method: 'PATCH', headers: authHeader(), body: JSON.stringify({ suspended: false }) })).response.status, 200)
+  })
+
+  test('migrates existing files when rotating user upload token', async () => {
+    const login = await request('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'invitee', password: 'secret123' }) })
+    const oldToken = login.json.paste_token as string
+    const oldDir = join(uploads, Buffer.from(oldToken).toString('base64url'))
+    assert.equal(existsSync(join(oldDir, 'spoof-check.txt')), true)
+
+    const rotated = await request('/auth/admin/users/invitee/token', { method: 'POST', headers: authHeader(), body: '{}' })
+    assert.equal(rotated.response.status, 200)
+    const newToken = rotated.json.upload_token as string
+    const newDir = join(uploads, Buffer.from(newToken).toString('base64url'))
+
+    assert.equal(existsSync(oldDir), false)
+    assert.equal(existsSync(join(newDir, 'spoof-check.txt')), true)
+
+    const rawAfterRotate = await request('/spoof-check.txt?raw=1', { headers: { Authorization: newToken } })
+    assert.equal(rawAfterRotate.response.status, 200)
+    assert.equal(rawAfterRotate.text, 'spoof body')
+
+    const delOldToken = await request('/spoof-check.txt', { method: 'DELETE', headers: { Authorization: oldToken } })
+    assert.equal(delOldToken.response.status, 401)
+  })
+
+  test('scopes webhook tests, skips disabled hooks, and signs enabled hooks with HMAC-SHA256', async () => {
+    const disabled = await request('/auth/admin/webhooks', { method: 'POST', headers: authHeader(), body: JSON.stringify({ url: 'https://hook-disabled.example/hook', events: ['file.uploaded'], secret: 'disabled-secret', enabled: false }) })
+    const enabledSigned = await request('/auth/admin/webhooks', { method: 'POST', headers: authHeader(), body: JSON.stringify({ url: 'http://hook-signed.example/hook', events: ['file.uploaded'], secret: 'my-hook-secret', enabled: true }) })
+    const otherEnabled = await request('/auth/admin/webhooks', { method: 'POST', headers: authHeader(), body: JSON.stringify({ url: 'http://hook-other.example/hook', events: ['file.uploaded'], enabled: true }) })
+    assert.equal(disabled.response.status, 200)
+    assert.equal(enabledSigned.response.status, 200)
+    assert.equal(otherEnabled.response.status, 200)
+
+    const delivered: Array<{ host: string; headers: Record<string, string>; body: string }> = []
+    const origLookup = dnsPromises.lookup
+    const origRequest = http.request
+    ;(dnsPromises as any).lookup = async (hostname: string, opts?: any) => {
+      if (hostname.endsWith('.example')) {
+        return opts?.all ? [{ address: '93.184.216.34', family: 4 }] : { address: '93.184.216.34', family: 4 }
+      }
+      return origLookup(hostname, opts)
+    }
+    ;(http as any).request = (options: any, cb?: any) => {
+      const host = String(options?.headers?.Host ?? options?.hostname ?? '')
+      if (options?.hostname === '93.184.216.34' || host.endsWith('.example') || options?.headers?.['X-Yaemipaste-Timestamp']) {
+        const req = new EventEmitter() as any
+        const chunks: Buffer[] = []
+        req.setTimeout = () => req
+        req.destroy = () => req
+        req.write = (chunk: any) => { if (chunk) chunks.push(Buffer.from(chunk)); return true }
+        req.end = (chunk?: any) => {
+          if (chunk) chunks.push(Buffer.from(chunk))
+          delivered.push({ host: String(options.hostname), headers: options.headers ?? {}, body: Buffer.concat(chunks).toString('utf8') })
+          const res = new PassThrough() as any
+          res.statusCode = 200
+          res.headers = {}
+          res.destroy = () => res
+          queueMicrotask(() => {
+            cb?.(res)
+            res.end('ok')
+          })
+          return req
+        }
+        return req
+      }
+      return origRequest(options, cb)
+    }
+    syncBuiltinESMExports()
+
+    try {
+      const disabledTest = await request(`/auth/admin/webhooks/${disabled.json.id}/test`, { method: 'POST', headers: authHeader() })
+      assert.equal(disabledTest.response.status, 200)
+      assert.equal(disabledTest.json.delivered, false)
+      await new Promise(resolve => setTimeout(resolve, 60))
+      assert.equal(delivered.length, 0)
+
+      const enabledTest = await request(`/auth/admin/webhooks/${enabledSigned.json.id}/test`, { method: 'POST', headers: authHeader() })
+      assert.equal(enabledTest.response.status, 200)
+      assert.equal(enabledTest.json.delivered, true)
+      for (let i = 0; i < 40 && delivered.length < 1; i++) await new Promise(resolve => setTimeout(resolve, 25))
+      assert.equal(delivered.length, 1)
+      assert.equal(delivered[0].host, 'hook-signed.example')
+      const ts = delivered[0].headers['X-Yaemipaste-Timestamp']
+      const sig = delivered[0].headers['X-Yaemipaste-Signature-256']
+      assert.ok(ts && /^\d+$/.test(ts), `missing timestamp: ${ts}`)
+      const expectedSig = `sha256=${createHmac('sha256', 'my-hook-secret').update(`${ts}.${delivered[0].body}`).digest('hex')}`
+      assert.equal(sig, expectedSig)
+      const parsed = JSON.parse(delivered[0].body)
+      assert.equal(parsed.event, 'admin.webhook.test')
+      assert.equal(parsed.payload.webhook_id, enabledSigned.json.id)
+    } finally {
+      ;(dnsPromises as any).lookup = origLookup
+      ;(http as any).request = origRequest
+      syncBuiltinESMExports()
+      await request(`/auth/admin/webhooks/${disabled.json.id}`, { method: 'DELETE', headers: authHeader() })
+      await request(`/auth/admin/webhooks/${enabledSigned.json.id}`, { method: 'DELETE', headers: authHeader() })
+      await request(`/auth/admin/webhooks/${otherEnabled.json.id}`, { method: 'DELETE', headers: authHeader() })
+    }
+  })
+
+  test('sanitizes non-ASCII branding title headers, exposes /branding-meta, and rejects malformed inputs cleanly', async () => {
+    const saved = await request('/auth/admin/settings', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ public_title: 'yaemi — paste 🚀 & <ok>', accent_color: '#fbbf24', base_api_url: 'http://localhost:8000/api' }) })
+    assert.equal(saved.response.status, 200)
+
+    const pub = await request('/auth/admin/public-settings')
+    assert.equal(pub.response.status, 200)
+    const brandingTitle = pub.response.headers.get('x-branding-title') ?? ''
+    assert.match(brandingTitle, /^[\x20-\x7e]+$/)
+    assert.equal(brandingTitle, 'yaemi - paste &amp; &lt;ok&gt;')
+    assert.equal(pub.response.headers.get('x-branding-accent'), '#fbbf24')
+
+    const meta = await request('/auth/admin/branding-meta')
+    assert.equal(meta.response.status, 204)
+    assert.equal(meta.response.headers.get('x-branding-title'), brandingTitle)
+    assert.equal(meta.response.headers.get('x-branding-accent'), '#fbbf24')
+
+    const badPct = await request('/%E0%A4%A')
+    assert.equal(badPct.response.status, 400)
+    const badPctMeta = await request('/meta/%E0%A4%A')
+    assert.equal(badPctMeta.response.status, 400)
+
+    const badBulk = await request('/auth/admin/uploads/bulk-delete', { method: 'POST', headers: authHeader(), body: JSON.stringify({ confirmation: 'PURGE UPLOADS', paths: 'not-an-array' }) })
+    assert.equal(badBulk.response.status, 400)
+
+    const badRegister = await request('/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 123, password: 'secret123', token: 'abc' }) })
+    assert.equal(badRegister.response.status, 400)
+
+    const badAvatarSvg = await request('/auth/me/avatar', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ color: '#1d4ed8', image: 'data:image/svg+xml;base64,' + Buffer.from('<svg/>').toString('base64') }) })
+    assert.equal(badAvatarSvg.response.status, 400)
+
+    const badUrlForm = new FormData()
+    badUrlForm.append('url', 'javascript:alert(1)')
+    const badUrl = await request('/', { method: 'POST', headers: { Authorization: pasteToken }, body: badUrlForm })
+    assert.equal(badUrl.response.status, 400)
+
+    assert.equal(blockedAddress('fe80::1%eth0'), true)
+    assert.equal(blockedAddress('localhost.'), true)
+
+    await request('/auth/admin/settings', { method: 'PUT', headers: authHeader(), body: JSON.stringify({ public_title: 'yaemipaste', accent_color: '', base_api_url: '' }) })
+  })
+
+  test('enriches /list, supports ETag 304 caching and compression, and sandboxes unsafe raw types', async () => {
+    const prevExposeList = config.value.exposeList
+    config.value.exposeList = true
+    try {
+      const login = await request('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'invitee', password: 'secret123' }) })
+      const token = login.json.paste_token
+
+      const metaForm = new FormData()
+      metaForm.append('meta', JSON.stringify({ keepFileName: true, originalName: 'list-meta.txt', source: 'WebUI', passwordSalt: '0123456789abcdefghijkl' }))
+      metaForm.append('file', new Blob(['list metadata body']), 'list-meta.txt')
+      assert.equal((await request('/', { method: 'POST', headers: { Authorization: token }, body: metaForm })).response.status, 200)
+
+      const listRes = await request('/list', { headers: { Authorization: token } })
+      assert.equal(listRes.response.status, 200)
+      assert.equal(listRes.response.headers.get('cache-control'), 'private, no-cache')
+      const listEtag = listRes.response.headers.get('etag') ?? ''
+      assert.ok(listEtag)
+      const listItem = listRes.json.find((row: any) => row.file_name === 'list-meta.txt')
+      assert.ok(listItem)
+      assert.equal(listItem.display_name, 'list-meta.txt')
+      assert.equal(listItem.source, 'WebUI')
+      assert.equal(listItem.mime_type, 'text/plain')
+      assert.equal(listItem.password_salt, '0123456789abcdefghijkl')
+
+      const list304 = await request('/list', { headers: { Authorization: token, 'If-None-Match': listEtag } })
+      assert.equal(list304.response.status, 304)
+
+      const pubRes = await request('/auth/admin/public-settings')
+      assert.equal(pubRes.response.status, 200)
+      assert.equal(pubRes.response.headers.get('cache-control'), 'private, no-cache')
+      const pubEtag = pubRes.response.headers.get('etag') ?? ''
+      assert.ok(pubEtag)
+      assert.equal((await request('/auth/admin/public-settings', { headers: { 'If-None-Match': pubEtag } })).response.status, 304)
+
+      // Verify brotli compression on JSON >= 512 bytes.
+      const compressed = await new Promise<{ status?: number; encoding?: string; json: any }>((resolve, reject) => {
+        httpRequest(`${base}/auth/admin/uploads`, {
+          headers: { ...authHeader(), 'Accept-Encoding': 'br', Connection: 'close' },
+        }, incoming => {
+          const chunks: Buffer[] = []
+          incoming.on('data', (chunk: Buffer) => chunks.push(chunk))
+          incoming.on('end', () => {
+            const raw = Buffer.concat(chunks)
+            const body = incoming.headers['content-encoding'] === 'br' ? brotliDecompressSync(raw).toString('utf8') : raw.toString('utf8')
+            resolve({ status: incoming.statusCode, encoding: String(incoming.headers['content-encoding'] ?? ''), json: JSON.parse(body) })
+          })
+          incoming.on('error', reject)
+        }).on('error', reject).end()
+      })
+      assert.equal(compressed.status, 200)
+      assert.equal(compressed.encoding, 'br')
+      assert.ok(Array.isArray(compressed.json))
+
+      const rawFile = await request('/hello.txt?raw=1')
+      assert.equal(rawFile.response.status, 200)
+      assert.equal(rawFile.response.headers.get('cache-control'), 'private, no-cache')
+      const fileEtag = rawFile.response.headers.get('etag') ?? ''
+      assert.equal((await request('/hello.txt?raw=1', { headers: { 'If-None-Match': fileEtag } })).response.status, 304)
+
+      for (const [name, expectedType] of [['evil.html', /^text\/plain/], ['feed.xml', /^text\/plain/], ['vector.svg', /^application\/octet-stream/]] as const) {
+        const form = new FormData()
+        form.append('file', new Blob(['<svg onload="alert(1)"/>']), name)
+        assert.equal((await request('/', { method: 'POST', body: form })).response.status, 200)
+        const served = await request(`/${name}?raw=1`)
+        assert.equal(served.response.status, 200)
+        assert.match(served.response.headers.get('content-disposition') ?? '', /^attachment;/)
+        assert.equal(served.response.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+        assert.equal(served.response.headers.get('x-content-type-options'), 'nosniff')
+        assert.match(served.response.headers.get('content-type') ?? '', expectedType)
+        assert.equal(served.response.headers.get('x-powered-by'), null)
+
+        const adminServed = await request(`/auth/admin/uploads/content?path=${encodeURIComponent(name)}`, { headers: authHeader() })
+        assert.equal(adminServed.response.status, 200)
+        assert.match(adminServed.response.headers.get('content-disposition') ?? '', /^attachment;/)
+        assert.equal(adminServed.response.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+      }
+    } finally {
+      config.value.exposeList = prevExposeList
+    }
   })
 })

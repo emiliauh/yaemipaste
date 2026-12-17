@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue'
 import { applyAccent, DEFAULT_ACCENT, hexToHsl, hslToHex, hslToRgb, normalizeHex } from '../lib/branding'
+import { useDialogFocusTrap } from '../lib/dialogFocus'
 
 const props = defineProps<{ open: boolean; initialHex: string | null }>()
 const emit = defineEmits<{ save: [hex: string]; cancel: [] }>()
 
+const dialogRef = ref<HTMLElement | null>(null)
+const closeButtonRef = ref<HTMLButtonElement | null>(null)
 const wheelCanvas = ref<HTMLCanvasElement | null>(null)
 const dragging = ref(false)
 const hue = ref(40)
@@ -12,6 +15,13 @@ const sat = ref(0.85)
 const light = ref(0.55)
 const hexText = ref(DEFAULT_ACCENT)
 const hexValid = ref(true)
+
+useDialogFocusTrap({
+  open: () => props.open,
+  containerRef: dialogRef,
+  initialFocusRef: closeButtonRef,
+  onClose: cancel,
+})
 
 function currentHex(): string {
   return hslToHex(hue.value, sat.value, light.value)
@@ -115,6 +125,34 @@ function onPointerUp() {
   dragging.value = false
 }
 
+function onWheelKeydown(event: KeyboardEvent) {
+  const stepHue = event.shiftKey ? 15 : 5
+  const stepSat = event.shiftKey ? 0.1 : 0.04
+  if (event.key === 'ArrowRight') {
+    event.preventDefault()
+    hue.value = (hue.value + stepHue) % 360
+  } else if (event.key === 'ArrowLeft') {
+    event.preventDefault()
+    hue.value = (hue.value - stepHue + 360) % 360
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    sat.value = Math.min(1, sat.value + stepSat)
+  } else if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    sat.value = Math.max(0, sat.value - stepSat)
+  } else {
+    return
+  }
+  applyDraft()
+  drawWheel()
+}
+
+function onHueChange(event: Event) {
+  hue.value = Number((event.target as HTMLInputElement).value)
+  applyDraft()
+  drawWheel()
+}
+
 function onLightChange(event: Event) {
   light.value = Number((event.target as HTMLInputElement).value) / 100
   applyDraft()
@@ -145,10 +183,6 @@ function save() {
   emit('save', normalized)
 }
 
-function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') cancel()
-}
-
 watch(() => props.open, (open) => {
   if (!open) return
   const start = props.initialHex ?? DEFAULT_ACCENT
@@ -161,70 +195,82 @@ watch(() => props.open, (open) => {
 </script>
 
 <template>
-  <div v-if="open" class="accent-dialog-backdrop" @click.self="cancel">
-    <div
-      class="accent-dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Choose accent color"
-      @keydown="onKeydown"
-    >
-      <header class="accent-dialog-header">
-        <strong>Accent color</strong>
-        <button class="btn-ghost icon-close" type="button" aria-label="Close color picker" @click="cancel">✕</button>
-      </header>
+  <Teleport to="body">
+    <div v-if="open" class="modal-backdrop accent-dialog-backdrop" @click.self="cancel">
+      <div
+        ref="dialogRef"
+        class="modal accent-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Choose accent color"
+      >
+        <header class="accent-dialog-header">
+          <h2>Accent color</h2>
+          <button ref="closeButtonRef" class="btn-ghost icon-close" type="button" aria-label="Close color picker" @click="cancel">✕</button>
+        </header>
 
-      <div class="accent-dialog-body">
-        <div class="accent-wheel-wrap">
-          <canvas
-            ref="wheelCanvas"
-            class="accent-wheel"
-            width="180"
-            height="180"
-            role="application"
-            aria-label="Color wheel"
-            @pointerdown="onPointerDown"
-            @pointermove="onPointerMove"
-            @pointerup="onPointerUp"
-            @pointercancel="onPointerUp"
-          ></canvas>
-        </div>
-        <div class="accent-controls">
-          <label class="accent-lightness">
-            <span>Lightness</span>
-            <input type="range" min="0" max="100" :value="Math.round(light * 100)" aria-label="Lightness" @input="onLightChange" />
-          </label>
-          <label class="accent-hex">
-            <span>Hex</span>
-            <input
-              v-model="hexText"
-              inputmode="text"
-              spellcheck="false"
-              aria-label="Hex color"
-              :class="{ 'is-invalid': !hexValid }"
-              @input="onHexInput"
-            />
-          </label>
-          <div class="accent-preview-row">
-            <span class="accent-preview-label">Preview</span>
-            <span class="accent-swatch" :style="{ background: hexText }"></span>
+        <div class="accent-dialog-body">
+          <div class="accent-wheel-wrap">
+            <canvas
+              ref="wheelCanvas"
+              class="accent-wheel"
+              width="180"
+              height="180"
+              tabindex="0"
+              role="img"
+              :aria-label="`Color wheel, current color ${hexText}. Use arrow keys to adjust hue and saturation.`"
+              @pointerdown="onPointerDown"
+              @pointermove="onPointerMove"
+              @pointerup="onPointerUp"
+              @pointercancel="onPointerUp"
+              @keydown="onWheelKeydown"
+            ></canvas>
+          </div>
+          <div class="accent-controls">
+            <label class="accent-range">
+              <span>Hue</span>
+              <input type="range" min="0" max="360" :value="Math.round(hue)" aria-label="Hue" @input="onHueChange" />
+            </label>
+            <label class="accent-range">
+              <span>Lightness</span>
+              <input type="range" min="0" max="100" :value="Math.round(light * 100)" aria-label="Lightness" @input="onLightChange" />
+            </label>
+            <label class="accent-hex" for="accent-hex-input">
+              <span>Hex</span>
+              <input
+                id="accent-hex-input"
+                v-model="hexText"
+                inputmode="text"
+                spellcheck="false"
+                aria-label="Hex color"
+                :aria-invalid="!hexValid"
+                :aria-describedby="!hexValid ? 'accent-hex-error' : undefined"
+                :class="{ 'is-invalid': !hexValid }"
+                @input="onHexInput"
+              />
+            </label>
+            <p v-if="!hexValid" id="accent-hex-error" class="accent-error" role="alert">Enter a 6-digit hex color like #f5b32e.</p>
+            <div class="accent-preview-row">
+              <span class="accent-preview-label">Preview</span>
+              <span class="accent-swatch" :style="{ background: hexText }"></span>
+            </div>
           </div>
         </div>
-      </div>
 
-      <footer class="accent-dialog-actions">
-        <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
-        <button class="btn-primary" type="button" data-testid="accent-save" @click="save">Save</button>
-      </footer>
+        <footer class="accent-dialog-actions">
+          <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
+          <button class="btn-primary" type="button" data-testid="accent-save" @click="save">Save</button>
+        </footer>
+      </div>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>
 .accent-dialog-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 300;
+  z-index: 360;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -232,17 +278,17 @@ watch(() => props.open, (open) => {
   background: var(--modal-bg);
 }
 .accent-dialog {
-  width: min(400px, calc(100vw - 24px));
+  width: min(420px, calc(100vw - 24px));
   max-height: calc(100vh - 24px);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
   overflow: auto;
-  padding: var(--space-4);
+  padding: var(--space-5);
   border: 1px solid var(--border2);
   border-radius: var(--radius-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
+  background: var(--bg1);
+  box-shadow: var(--shadow-lg), var(--card-inset);
 }
 .accent-dialog-header {
   display: flex;
@@ -250,9 +296,10 @@ watch(() => props.open, (open) => {
   justify-content: space-between;
   gap: var(--space-3);
 }
-.accent-dialog-header strong {
+.accent-dialog-header h2 {
   color: var(--text);
   font-size: var(--fs-h2);
+  font-weight: 600;
 }
 .accent-dialog-body {
   display: grid;
@@ -271,14 +318,14 @@ watch(() => props.open, (open) => {
   border-radius: 50%;
   touch-action: none;
   cursor: crosshair;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border2);
 }
 .accent-controls {
   display: grid;
   gap: var(--space-3);
   align-content: start;
 }
-.accent-lightness,
+.accent-range,
 .accent-hex {
   display: grid;
   gap: 4px;
@@ -289,23 +336,27 @@ watch(() => props.open, (open) => {
   font-size: var(--fs-xs);
   font-weight: 600;
 }
-.accent-lightness input[type="range"] {
+.accent-range input[type="range"] {
   width: 100%;
   accent-color: var(--accent);
 }
 .accent-hex input {
   width: 100%;
-  min-height: 38px;
+  min-height: 36px;
   padding: 6px 10px;
   color: var(--text);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
-  border: 1px solid var(--border2);
+  border: 1px solid var(--input-border);
   border-radius: var(--radius-sm);
-  background: var(--bg1);
+  background: var(--bg);
 }
 .accent-hex input.is-invalid {
   border-color: var(--red);
+}
+.accent-error {
+  color: var(--red);
+  font-size: var(--fs-xs);
 }
 .accent-preview-row {
   display: flex;
@@ -315,7 +366,7 @@ watch(() => props.open, (open) => {
 .accent-swatch {
   width: 26px;
   height: 26px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border2);
   border-radius: var(--radius-sm);
 }
 .accent-dialog-actions {
@@ -337,7 +388,8 @@ watch(() => props.open, (open) => {
   .accent-controls {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .accent-preview-row {
+  .accent-preview-row,
+  .accent-error {
     grid-column: 1 / -1;
   }
 }

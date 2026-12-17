@@ -13,6 +13,7 @@ import { AVATAR_COLORS, readAvatarImage, useAvatar } from '../lib/avatar'
 import { useNotificationStore } from '../stores/notifications'
 import { usePublicSettings } from '../lib/publicSettings'
 import AvatarTile from '../components/AvatarTile.vue'
+import StatusBadge from '../components/StatusBadge.vue'
 import LogoutConfirmDialog from '../components/LogoutConfirmDialog.vue'
 
 const router = useRouter()
@@ -28,10 +29,14 @@ const memberSince = ref('')
 const currentPassword = ref('')
 const nextPassword = ref('')
 const confirmPassword = ref('')
+const showCurrentPassword = ref(false)
+const showNewPassword = ref(false)
+const showConfirmPassword = ref(false)
 const passwordBusy = ref(false)
 const passwordError = ref('')
 const passwordChanged = ref(false)
-const confirmLogout = ref(false)
+const logoutDialogMode = ref<'single' | 'all' | null>(null)
+const logoutBusy = ref(false)
 
 // Picture upload
 const avatarBusy = ref(false)
@@ -40,7 +45,7 @@ const avatarInput = ref<HTMLInputElement | null>(null)
 const avatarColor = computed(() => avatarPrefs.value.color)
 
 function setColor(color: string) {
-  saveAvatar({ ...avatarPrefs.value, color })
+  void saveAvatar({ ...avatarPrefs.value, color })
 }
 
 async function onAvatarFile(event: Event) {
@@ -52,7 +57,7 @@ async function onAvatarFile(event: Event) {
   avatarError.value = ''
   try {
     const image = await readAvatarImage(file)
-    saveAvatar({ ...avatarPrefs.value, image })
+    await saveAvatar({ ...avatarPrefs.value, image })
     notificationStore.push('Profile picture updated')
   } catch (e: any) {
     avatarError.value = e?.message ?? 'Could not read that image'
@@ -62,11 +67,12 @@ async function onAvatarFile(event: Event) {
 }
 
 function removePicture() {
-  saveAvatar({ ...avatarPrefs.value, image: null })
+  void saveAvatar({ ...avatarPrefs.value, image: null })
 }
 
 async function changePassword() {
   passwordError.value = ''
+  passwordChanged.value = false
   if (nextPassword.value.length < 6) {
     passwordError.value = 'New password must be at least 6 characters.'
     return
@@ -86,6 +92,9 @@ async function changePassword() {
     currentPassword.value = ''
     nextPassword.value = ''
     confirmPassword.value = ''
+    showCurrentPassword.value = false
+    showNewPassword.value = false
+    showConfirmPassword.value = false
     notificationStore.push('Password changed')
   } catch (e: any) {
     passwordError.value = e?.message ?? 'Could not change password'
@@ -94,26 +103,38 @@ async function changePassword() {
   }
 }
 
-async function logoutAllDevices() {
-  try {
-    await authLogoutAllDevices()
-    notificationStore.push('Logged out of all other devices')
-  } catch (e: any) {
-    notificationStore.push(e?.message ?? 'Could not log out other devices', 'error')
-  }
-}
-
-function logout() {
-  authLogout()
-  void router.push('/login')
+function requestLogoutAllDevices() {
+  logoutDialogMode.value = 'all'
 }
 
 function requestLogout() {
-  confirmLogout.value = true
+  logoutDialogMode.value = 'single'
 }
 
 function cancelLogout() {
-  confirmLogout.value = false
+  if (logoutBusy.value) return
+  logoutDialogMode.value = null
+}
+
+async function confirmLogoutAction() {
+  if (!logoutDialogMode.value || logoutBusy.value) return
+  if (logoutDialogMode.value === 'single') {
+    logoutDialogMode.value = null
+    authLogout()
+    void router.push('/login')
+    return
+  }
+  logoutBusy.value = true
+  try {
+    await authLogoutAllDevices()
+    logoutDialogMode.value = null
+    notificationStore.push('Logged out of all devices')
+    void router.push('/login')
+  } catch (e: any) {
+    notificationStore.push(e?.message ?? 'Could not log out all devices', 'error')
+  } finally {
+    logoutBusy.value = false
+  }
 }
 
 onMounted(async () => {
@@ -134,10 +155,8 @@ onMounted(async () => {
 <template>
   <div class="account-view" data-testid="account-page">
     <header class="page-header">
-      <div>
-        <h1>Account</h1>
-        <p>Manage your profile picture, password, and sessions.</p>
-      </div>
+      <h1>Account</h1>
+      <p>Manage your profile picture, password, and active sessions.</p>
     </header>
 
     <div class="account-grid">
@@ -145,8 +164,10 @@ onMounted(async () => {
         <div class="profile-card">
           <AvatarTile :name="username" :prefs="avatarPrefs" size="lg" />
           <div class="profile-meta">
-            <span class="profile-name">{{ username }}</span>
-            <span class="profile-role">{{ isAdmin ? 'Administrator' : 'Member' }}</span>
+            <div class="profile-identity">
+              <span class="profile-name">{{ username }}</span>
+              <StatusBadge :variant="isAdmin ? 'enabled' : 'neutral'" :label="isAdmin ? 'Administrator' : 'Member'" />
+            </div>
             <span v-if="memberSince" class="profile-since">Member since {{ memberSince }}</span>
           </div>
         </div>
@@ -155,125 +176,195 @@ onMounted(async () => {
 
         <section class="account-section" aria-label="Profile picture">
           <div class="section-heading">
-            <label>Profile picture</label>
+            <h2 class="section-title">Profile picture</h2>
             <button
               v-if="avatarPrefs.image"
               class="btn-ghost btn-xs"
               type="button"
+              :disabled="avatarBusy"
               data-testid="account-avatar-remove"
               @click="removePicture"
-            >Remove</button>
+            >
+              Remove picture
+            </button>
           </div>
-          <div class="picture-row">
-            <AvatarTile :name="username" :prefs="avatarPrefs" size="lg" />
-            <div class="picture-actions">
-              <button
-                class="btn-primary"
-                type="button"
-                data-testid="account-avatar-upload"
-                :disabled="avatarBusy"
-                @click="avatarInput?.click()"
-              >
-                {{ avatarBusy ? 'Processing…' : avatarPrefs.image ? 'Change picture' : 'Upload picture' }}
-              </button>
-              <p class="field-hint">Square images work best. It is resized to 128×128 and stored in this browser.</p>
-            </div>
+          <div class="picture-controls">
+            <button
+              class="btn-secondary btn-sm"
+              type="button"
+              data-testid="account-avatar-upload"
+              :disabled="avatarBusy"
+              @click="avatarInput?.click()"
+            >
+              {{ avatarBusy ? 'Processing…' : avatarPrefs.image ? 'Change picture' : 'Upload picture' }}
+            </button>
+            <p class="field-hint">Resized to 128×128 and synced to your account</p>
             <input
               ref="avatarInput"
               type="file"
               accept="image/*"
-              class="visually-hidden"
+              hidden
+              tabindex="-1"
+              aria-hidden="true"
               data-testid="account-avatar-file"
               @change="onAvatarFile"
             />
           </div>
           <p v-if="avatarError" class="account-error" role="alert">{{ avatarError }}</p>
-          <div class="avatar-color-grid" role="group" aria-label="Choose a background color">
-            <button
-              v-for="color in AVATAR_COLORS"
-              :key="color"
-              type="button"
-              class="avatar-color"
-              :class="{ active: avatarColor === color }"
-              :style="{ background: color }"
-              :aria-label="'Avatar color ' + color"
-              :aria-pressed="avatarColor === color"
-              :data-testid="'account-avatar-color-' + color.slice(1)"
-              @click="setColor(color)"
-            />
+          <div class="avatar-color-block">
+            <div class="avatar-color-grid" role="group" aria-label="Choose a background color">
+              <button
+                v-for="color in AVATAR_COLORS"
+                :key="color"
+                type="button"
+                class="avatar-color"
+                :class="{ active: avatarColor === color }"
+                :style="{ background: color }"
+                :aria-label="'Avatar color ' + color"
+                :aria-pressed="avatarColor === color"
+                :data-testid="'account-avatar-color-' + color.slice(1)"
+                @click="setColor(color)"
+              />
+            </div>
+            <p class="field-hint">Used behind the picture and when no picture is set.</p>
           </div>
-          <p class="field-hint">Used behind the picture and when no picture is set.</p>
         </section>
       </div>
 
       <div class="card account-card">
         <section class="account-section" aria-label="Change password">
           <div class="section-heading">
-            <label>Change password</label>
+            <h2 class="section-title">Change password</h2>
           </div>
-          <div v-if="passwordChanged" class="account-success" data-testid="account-password-success">
+          <div v-if="passwordChanged" class="account-success" role="status" aria-live="polite" data-testid="account-password-success">
             Password updated.
           </div>
-          <div class="field">
-            <label for="account-current-password">Current password</label>
-            <input
-              id="account-current-password"
-              v-model="currentPassword"
-              type="password"
-              autocomplete="current-password"
-              data-testid="account-current-password"
-            />
-          </div>
-          <div class="field">
-            <label for="account-new-password">New password</label>
-            <input
-              id="account-new-password"
-              v-model="nextPassword"
-              type="password"
-              autocomplete="new-password"
-              data-testid="account-new-password"
-            />
-          </div>
-          <div class="field">
-            <label for="account-confirm-password">Confirm new password</label>
-            <input
-              id="account-confirm-password"
-              v-model="confirmPassword"
-              type="password"
-              autocomplete="new-password"
-              data-testid="account-confirm-password"
-            />
-          </div>
-          <p v-if="passwordError" class="account-error" role="alert">{{ passwordError }}</p>
-          <button
-            class="btn-primary panel-full"
-            type="button"
-            :disabled="passwordBusy || !currentPassword || !nextPassword || !confirmPassword"
-            data-testid="account-change-password"
-            @click="changePassword"
-          >
-            {{ passwordBusy ? 'Changing…' : 'Update password' }}
-          </button>
+          <form class="password-form" @submit.prevent="changePassword">
+            <div class="field">
+              <label for="account-current-password">Current password</label>
+              <div class="password-wrap">
+                <input
+                  id="account-current-password"
+                  v-model="currentPassword"
+                  :type="showCurrentPassword ? 'text' : 'password'"
+                  autocomplete="current-password"
+                  :aria-invalid="passwordError ? 'true' : undefined"
+                  :aria-describedby="passwordError ? 'account-password-error' : undefined"
+                  data-testid="account-current-password"
+                />
+                <button
+                  type="button"
+                  class="password-toggle"
+                  :aria-label="showCurrentPassword ? 'Hide current password' : 'Show current password'"
+                  @click="showCurrentPassword = !showCurrentPassword"
+                >
+                  <svg v-if="showCurrentPassword" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M3 3l18 18"/>
+                    <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/>
+                    <path d="M9.9 4.2A10.8 10.8 0 0 1 12 4c5.3 0 9.5 4.2 10.5 8-.4 1.6-1.5 3.3-3 4.8"/>
+                    <path d="M6.2 6.2C4.3 7.7 2.9 9.8 2 12c1 3.8 5.2 8 10 8 1 0 2-.2 2.9-.5"/>
+                  </svg>
+                  <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M2 12s3.8-8 10-8 10 8 10 8-3.8 8-10 8-10-8-10-8z"/>
+                    <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="account-new-password">New password</label>
+              <div class="password-wrap">
+                <input
+                  id="account-new-password"
+                  v-model="nextPassword"
+                  :type="showNewPassword ? 'text' : 'password'"
+                  autocomplete="new-password"
+                  :aria-invalid="passwordError ? 'true' : undefined"
+                  :aria-describedby="passwordError ? 'account-password-error' : undefined"
+                  data-testid="account-new-password"
+                />
+                <button
+                  type="button"
+                  class="password-toggle"
+                  :aria-label="showNewPassword ? 'Hide new password' : 'Show new password'"
+                  @click="showNewPassword = !showNewPassword"
+                >
+                  <svg v-if="showNewPassword" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M3 3l18 18"/>
+                    <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/>
+                    <path d="M9.9 4.2A10.8 10.8 0 0 1 12 4c5.3 0 9.5 4.2 10.5 8-.4 1.6-1.5 3.3-3 4.8"/>
+                    <path d="M6.2 6.2C4.3 7.7 2.9 9.8 2 12c1 3.8 5.2 8 10 8 1 0 2-.2 2.9-.5"/>
+                  </svg>
+                  <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M2 12s3.8-8 10-8 10 8 10 8-3.8 8-10 8-10-8-10-8z"/>
+                    <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="account-confirm-password">Confirm new password</label>
+              <div class="password-wrap">
+                <input
+                  id="account-confirm-password"
+                  v-model="confirmPassword"
+                  :type="showConfirmPassword ? 'text' : 'password'"
+                  autocomplete="new-password"
+                  :aria-invalid="passwordError ? 'true' : undefined"
+                  :aria-describedby="passwordError ? 'account-password-error' : undefined"
+                  data-testid="account-confirm-password"
+                />
+                <button
+                  type="button"
+                  class="password-toggle"
+                  :aria-label="showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'"
+                  @click="showConfirmPassword = !showConfirmPassword"
+                >
+                  <svg v-if="showConfirmPassword" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M3 3l18 18"/>
+                    <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/>
+                    <path d="M9.9 4.2A10.8 10.8 0 0 1 12 4c5.3 0 9.5 4.2 10.5 8-.4 1.6-1.5 3.3-3 4.8"/>
+                    <path d="M6.2 6.2C4.3 7.7 2.9 9.8 2 12c1 3.8 5.2 8 10 8 1 0 2-.2 2.9-.5"/>
+                  </svg>
+                  <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M2 12s3.8-8 10-8 10 8 10 8-3.8 8-10 8-10-8-10-8z"/>
+                    <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <p v-if="passwordError" id="account-password-error" class="account-error" role="alert">{{ passwordError }}</p>
+            <button
+              class="btn-primary panel-full"
+              type="submit"
+              :disabled="passwordBusy || !currentPassword || !nextPassword || !confirmPassword"
+              data-testid="account-change-password"
+            >
+              {{ passwordBusy ? 'Updating…' : 'Update password' }}
+            </button>
+          </form>
         </section>
 
         <div class="divider" aria-hidden="true"></div>
 
         <section class="account-section" aria-label="Sessions">
           <div class="section-heading">
-            <label>Sessions</label>
+            <h2 class="section-title">Sessions</h2>
           </div>
+          <p class="field-hint">Signs out every active session across all browsers and devices, including this one.</p>
           <button
-            class="btn-ghost panel-full"
+            class="btn-secondary panel-full"
             type="button"
+            :disabled="logoutBusy"
             data-testid="account-logout-all"
-            @click="logoutAllDevices"
+            @click="requestLogoutAllDevices"
           >
-            Log out all other devices
+            Log out of all devices
           </button>
         </section>
 
         <div class="account-footer">
-          <button class="btn-red panel-full" type="button" data-testid="account-logout" @click="requestLogout">
+          <button class="btn-danger panel-full" type="button" :disabled="logoutBusy" data-testid="account-logout" @click="requestLogout">
             Log out
           </button>
         </div>
@@ -281,10 +372,13 @@ onMounted(async () => {
     </div>
 
     <LogoutConfirmDialog
-      :open="confirmLogout"
+      :open="logoutDialogMode !== null"
       :app-name="appName"
+      :title="logoutDialogMode === 'all' ? 'Log out of all devices?' : undefined"
+      :message="logoutDialogMode === 'all' ? 'This signs out every active session across all devices, including this browser. You will need to sign in again.' : undefined"
+      :confirm-label="logoutDialogMode === 'all' ? 'Log out all devices' : 'Log out'"
       @close="cancelLogout"
-      @confirm="logout"
+      @confirm="confirmLogoutAction"
     />
   </div>
 </template>
@@ -302,7 +396,7 @@ onMounted(async () => {
 .page-header {
   display: grid;
   gap: var(--space-1);
-  margin-bottom: var(--space-3);
+  margin-bottom: var(--space-4);
 }
 .page-header h1 {
   color: var(--text);
@@ -323,7 +417,7 @@ onMounted(async () => {
   gap: var(--space-4);
   padding: var(--space-5);
   border-radius: var(--radius-lg);
-  box-shadow: 0 18px 42px color-mix(in srgb, var(--shadow) 24%, transparent);
+  box-shadow: var(--shadow-sm), var(--card-inset);
   min-width: 0;
 }
 .profile-card {
@@ -338,8 +432,15 @@ onMounted(async () => {
 .profile-meta {
   min-width: 0;
   display: grid;
-  gap: 1px;
+  gap: 4px;
   line-height: 1.25;
+}
+.profile-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
 }
 .profile-name {
   overflow: hidden;
@@ -348,11 +449,6 @@ onMounted(async () => {
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.profile-role {
-  color: var(--accent);
-  font-size: var(--fs-xs);
-  font-weight: 600;
 }
 .profile-since {
   color: var(--text3);
@@ -364,32 +460,30 @@ onMounted(async () => {
 }
 .account-section {
   display: grid;
-  gap: var(--space-2);
+  gap: var(--space-3);
 }
 .section-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
 }
-.section-heading label {
-  color: var(--text2);
-  font-size: var(--fs-xs);
+.section-title {
+  color: var(--text);
+  font-size: var(--fs-sm);
   font-weight: 600;
+  line-height: var(--lh-tight);
+  margin: 0;
 }
-.btn-xs {
-  min-height: 28px;
-  padding: 2px 10px;
-  font-size: var(--fs-xs);
-}
-.picture-row {
+.picture-controls {
   display: flex;
-  align-items: center;
-  gap: var(--space-4);
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
 }
-.picture-actions {
-  min-width: 0;
+.avatar-color-block {
   display: grid;
-  gap: var(--space-1);
+  gap: var(--space-2);
 }
 .field-hint {
   color: var(--text2);
@@ -416,6 +510,10 @@ onMounted(async () => {
 .avatar-color.active {
   box-shadow: 0 0 0 2px var(--bg1), 0 0 0 4px color-mix(in srgb, var(--accent) 55%, transparent);
 }
+.password-form {
+  display: grid;
+  gap: var(--space-3);
+}
 .field {
   display: flex;
   flex-direction: column;
@@ -424,44 +522,62 @@ onMounted(async () => {
 .field label {
   color: var(--text2);
   font-size: var(--fs-xs);
+  font-weight: 500;
 }
 .field input {
   width: 100%;
   font-size: var(--fs-sm);
 }
+.password-wrap {
+  position: relative;
+}
+.password-wrap input {
+  padding-right: calc(var(--space-6) + var(--space-2));
+}
+.password-toggle {
+  position: absolute;
+  right: var(--space-1);
+  top: 50%;
+  transform: translateY(-50%);
+  width: var(--space-6);
+  height: var(--space-6);
+  min-height: var(--space-6);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.password-toggle:hover {
+  color: var(--text);
+  background: var(--bg2);
+}
 .panel-full {
   width: 100%;
 }
 .account-error {
-  color: var(--red-h);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  color: var(--red);
   font-size: var(--fs-xs);
   line-height: var(--lh-body);
 }
 .account-success {
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--success-border);
-  border-radius: var(--radius);
-  background: color-mix(in srgb, var(--green) 10%, transparent);
+  border: 1px solid var(--green-border);
+  border-radius: var(--radius-sm);
+  background: var(--green-bg);
   color: var(--green);
   font-size: var(--fs-xs);
 }
 .account-footer {
   display: grid;
   gap: var(--space-2);
-}
-.visually-hidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-@media (max-width: 480px) {
-  .picture-row {
-    align-items: flex-start;
-    flex-direction: column;
-  }
 }
 @media (max-width: 860px) {
   .account-grid {

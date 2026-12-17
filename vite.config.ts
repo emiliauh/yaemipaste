@@ -4,6 +4,9 @@ import cssInjectedByJsPlugin from 'vite-plugin-css-injected-by-js'
 
 export default defineConfig({
   plugins: [vue(), cssInjectedByJsPlugin()],
+  worker: {
+    format: 'es',
+  },
   server: {
     port: 5173,
     proxy: {
@@ -21,5 +24,23 @@ export default defineConfig({
     cssMinify: 'lightningcss',
     sourcemap: false,
     reportCompressedSize: false,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vendor-fflate',
+              test: /node_modules[\\/]fflate/,
+              priority: 20,
+            },
+            {
+              name: 'vendor-vue',
+              test: /node_modules[\\/](vue|vue-router|pinia|@vue)[\\/]/,
+              priority: 10,
+            },
+          ],
+        },
+      },
+    },
   },
 })

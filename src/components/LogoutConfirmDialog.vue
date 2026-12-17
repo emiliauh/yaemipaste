@@ -1,34 +1,63 @@
 <script setup lang="ts">
-defineProps<{
+import { ref } from 'vue'
+import { useDialogFocusTrap } from '../lib/dialogFocus'
+
+const props = withDefaults(defineProps<{
   open: boolean
   appName: string
-}>()
+  title?: string
+  message?: string
+  confirmLabel?: string
+}>(), {
+  title: undefined,
+  message: 'You\'ll need to sign in again to upload files and manage your account.',
+  confirmLabel: 'Log out',
+})
 
 const emit = defineEmits<{ close: [], confirm: [] }>()
+
+const dialogRef = ref<HTMLElement | null>(null)
+const cancelRef = ref<HTMLButtonElement | null>(null)
+
+useDialogFocusTrap({
+  open: () => props.open,
+  containerRef: dialogRef,
+  initialFocusRef: cancelRef,
+  onClose: () => emit('close'),
+})
 </script>
 
 <template>
-  <div v-if="open" class="confirm-backdrop" data-testid="account-logout-confirm" @click.self="emit('close')">
-    <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="account-logout-title">
-      <div class="confirm-icon" aria-hidden="true">!</div>
-      <div class="confirm-header">
-        <strong id="account-logout-title">Log out of {{ appName }}?</strong>
-        <button class="btn-ghost confirm-close icon-close" type="button" aria-label="Close confirmation" @click="emit('close')">✕</button>
-      </div>
-      <p class="confirm-message">You'll need to sign in again to upload files and manage your account.</p>
-      <div class="confirm-actions">
-        <button class="btn-ghost" type="button" data-testid="account-logout-confirm-cancel" @click="emit('close')">Cancel</button>
-        <button class="btn-red" type="button" data-testid="account-logout-confirm-submit" @click="emit('confirm')">Log out</button>
+  <Teleport to="body">
+    <div v-if="open" class="modal-backdrop confirm-backdrop" data-testid="account-logout-confirm" @click.self="emit('close')">
+      <div
+        ref="dialogRef"
+        class="modal confirm-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="account-logout-title"
+        aria-describedby="account-logout-message"
+      >
+        <div class="confirm-icon" aria-hidden="true">!</div>
+        <div class="confirm-header">
+          <h2 id="account-logout-title">{{ title ?? `Log out of ${appName}?` }}</h2>
+          <button class="btn-ghost confirm-close icon-close" type="button" aria-label="Close confirmation" @click="emit('close')">✕</button>
+        </div>
+        <p id="account-logout-message" class="confirm-message">{{ message }}</p>
+        <div class="confirm-actions">
+          <button ref="cancelRef" class="btn-ghost" type="button" data-testid="account-logout-confirm-cancel" @click="emit('close')">Cancel</button>
+          <button class="btn-danger-solid" type="button" data-testid="account-logout-confirm-submit" @click="emit('confirm')">{{ confirmLabel }}</button>
+        </div>
       </div>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>
 .confirm-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 300;
+  z-index: 360;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -42,7 +71,7 @@ const emit = defineEmits<{ close: [], confirm: [] }>()
   border-radius: var(--radius-lg);
   background: var(--bg1);
   padding: var(--space-5);
-  box-shadow: 0 24px 64px color-mix(in srgb, var(--shadow) 90%, transparent);
+  box-shadow: var(--shadow-lg), var(--card-inset);
 }
 .confirm-icon {
   width: 34px;
@@ -51,9 +80,9 @@ const emit = defineEmits<{ close: [], confirm: [] }>()
   align-items: center;
   justify-content: center;
   margin-bottom: var(--space-3);
-  border: 1px solid color-mix(in srgb, var(--red) 55%, var(--border));
+  border: 1px solid var(--error-border);
   border-radius: var(--radius-full);
-  color: var(--red-h);
+  color: var(--red);
   background: var(--danger-bg);
   font-weight: 700;
 }
@@ -64,7 +93,7 @@ const emit = defineEmits<{ close: [], confirm: [] }>()
   gap: var(--space-3);
   padding-right: var(--space-6);
 }
-.confirm-header strong {
+.confirm-header h2 {
   color: var(--text);
   font-size: var(--fs-h2);
   font-weight: 600;
@@ -74,10 +103,6 @@ const emit = defineEmits<{ close: [], confirm: [] }>()
   position: absolute;
   top: 12px;
   right: 12px;
-}
-.confirm-close:hover {
-  background: var(--bg2);
-  color: var(--text);
 }
 .confirm-message {
   margin-top: var(--space-2);

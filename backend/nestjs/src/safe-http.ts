@@ -3,6 +3,7 @@ import type { IncomingMessage } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
+import { apiError } from './errors.js'
 
 function ipv4Bytes(value: string): number[] | undefined {
   const parts = value.split('.')
@@ -75,10 +76,13 @@ function blockedIpv6(bytes: number[]): boolean {
 }
 
 export function blockedAddress(address: string): boolean {
-  const value = address.toLowerCase().replace(/^\[|\]$/g, '')
+  let value = address.toLowerCase().replace(/^\[|\]$/g, '')
+  if (value.includes('%')) return true
+  value = value.replace(/\.+$/, '')
+  if (!value) return true
   if (value === 'localhost' || value.endsWith('.localhost') || value.endsWith('.local')) return true
   const bytes = ipBytes(value)
-  if (!bytes) return false
+  if (!bytes) return isIP(value) !== 0
   if (bytes.length === 4) return blockedIpv4(bytes)
   if (inPrefix(bytes, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff], 96)) return blockedIpv4(bytes.slice(12))
   return blockedIpv6(bytes)
@@ -89,20 +93,39 @@ export function assertPublicHttpUrl(url: URL) {
   if (blockedAddress(url.hostname)) throw new Error('target is private')
 }
 
-export async function requestPinnedHttp(url: URL, options: { method: string; headers?: Record<string, string>; body?: string; timeoutMs: number }): Promise<IncomingMessage> {
+export function assertSafeRedirect(from: URL, to: URL) {
+  if (from.protocol === 'https:' && to.protocol === 'http:') {
+    throw new Error('redirect downgraded from https to http')
+  }
+  assertPublicHttpUrl(to)
+}
+
+export function validateRedirectTarget(raw: string): string {
+  if (typeof raw !== 'string' || /[\r\n\0]/.test(raw)) throw apiError(400, 'invalid URL')
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 4096) throw apiError(400, 'invalid URL')
+  let parsed: URL
+  try { parsed = new URL(trimmed) } catch { throw apiError(400, 'invalid URL') }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw apiError(400, 'invalid URL')
+  return parsed.toString()
+}
+
+export async function requestPinnedHttp(url: URL, options: { method: string; headers?: Record<string, string>; body?: string; timeoutMs: number; signal?: AbortSignal }): Promise<IncomingMessage> {
   assertPublicHttpUrl(url)
-  const addresses = await lookup(url.hostname, { all: true })
+  const normalizedHost = url.hostname.replace(/^\[|\]$/g, '')
+  const addresses = await lookup(normalizedHost, { all: true })
   if (!addresses.length || addresses.some(item => blockedAddress(item.address))) throw new Error('target is private')
   const address = addresses[0]
   type LookupOptions = { all?: boolean }
   type LookupCallback = (error: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void
-  const requestOptions = {
-    hostname: url.hostname,
+  const requestOptions: Record<string, any> = {
+    hostname: normalizedHost,
     port: url.port ? Number(url.port) : undefined,
     path: `${url.pathname || '/'}${url.search}`,
     method: options.method,
     headers: options.headers,
-    servername: url.hostname,
+    signal: options.signal,
+    ...(isIP(normalizedHost) === 0 ? { servername: normalizedHost } : {}),
     // Pin the address checked above so DNS cannot change between validation and connect.
     lookup: ((_: string, lookupOptions: LookupOptions, callback: LookupCallback) => {
       // Node may ask a custom resolver for all candidates when auto-selecting

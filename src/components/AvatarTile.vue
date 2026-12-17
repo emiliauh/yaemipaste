@@ -12,10 +12,25 @@ const props = withDefaults(defineProps<{
 })
 
 const showImage = computed(() => !!props.prefs.image)
+
+function swatchLuminance(hex: string): number {
+  const clean = hex.trim().replace(/^#/, '')
+  const full = /^[0-9a-f]{3}$/i.test(clean)
+    ? clean.split('').map((c) => c + c).join('')
+    : clean
+  if (!/^[0-9a-f]{6}$/i.test(full)) return 0
+  const channels = [0, 2, 4].map((offset) => {
+    const v = parseInt(full.slice(offset, offset + 2), 16) / 255
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+}
+
+const glyphColor = computed(() => (swatchLuminance(props.prefs.color) > 0.18 ? '#19130a' : '#ffffff'))
 </script>
 
 <template>
-  <span class="avatar-tile" :class="size" :style="{ background: prefs.color }" aria-hidden="true">
+  <span class="avatar-tile" :class="size" :style="{ background: prefs.color, color: glyphColor }" aria-hidden="true">
     <img v-if="showImage" :src="prefs.image ?? undefined" alt="" />
     <span v-else class="avatar-glyph">{{ avatarGlyph(name) }}</span>
   </span>

@@ -26,6 +26,17 @@ const KEY_STORAGE = 'rp_e2ee_keys'
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
 const BLOCKED_STORAGE_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+const MAX_CACHED_KEYS = 64
+const YIELD_INTERVAL_MS = 16
+const UNSAFE_MIME_TYPES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'text/xml',
+  'application/xml',
+])
+const UNSAFE_MIME_SUBSTRINGS = ['javascript', 'ecmascript', 'script', 'svg', 'html']
+
 export interface EncryptedMetadata {
   name: string
   type: string
@@ -49,10 +60,12 @@ interface EncryptedHeaderV2 extends EncryptedMetadata {
 
 export type CryptoProgress = (percent: number) => void
 
-interface StoredKey extends EncryptedMetadata {
+export interface StoredEncryptedFile extends EncryptedMetadata {
   key: string
   origin: string
 }
+
+type StoredKey = StoredEncryptedFile
 
 export interface EncryptionResult {
   blob: Blob
@@ -63,6 +76,100 @@ export interface EncryptionResult {
 export interface DecryptionResult {
   blob: Blob
   metadata: EncryptedMetadata
+}
+
+export interface DecryptStreamOptions {
+  maxBytes?: number
+  maxPlaintextBytes?: number
+  onHeader?: (meta: EncryptedMetadata) => 'continue' | 'abort' | void
+  onProgress?: CryptoProgress
+  signal?: AbortSignal
+}
+
+class LruCache<K, V> {
+  private readonly max: number
+  private readonly entries = new Map<K, V>()
+
+  constructor(max: number) {
+    this.max = max
+  }
+
+  get(key: K): V | undefined {
+    const value = this.entries.get(key)
+    if (value === undefined) return undefined
+    this.entries.delete(key)
+    this.entries.set(key, value)
+    return value
+  }
+
+  set(key: K, value: V): void {
+    if (this.entries.has(key)) {
+      this.entries.delete(key)
+    } else if (this.entries.size >= this.max) {
+      const oldest = this.entries.keys().next().value
+      if (oldest !== undefined) this.entries.delete(oldest)
+    }
+    this.entries.set(key, value)
+  }
+
+  delete(key: K): void {
+    this.entries.delete(key)
+  }
+
+  clear(): void {
+    this.entries.clear()
+  }
+}
+
+const rawKeyCache = new LruCache<string, Promise<CryptoKey>>(MAX_CACHED_KEYS)
+const derivedKeyCache = new LruCache<string, Promise<CryptoKey>>(MAX_CACHED_KEYS)
+let derivedKeyEpoch = 0
+
+let cachedKeys: Record<string, StoredEncryptedFile> | null = null
+const aliasIndex = new Map<string, string>()
+let storageListenerRegistered = false
+let lastYieldAt = 0
+
+function safeLocationOrigin(): string {
+  return typeof window !== 'undefined' && window.location ? window.location.origin : ''
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return
+  if (typeof signal.throwIfAborted === 'function') signal.throwIfAborted()
+  throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+}
+
+function abortError(message = 'Decryption aborted'): DOMException {
+  return new DOMException(message, 'AbortError')
+}
+
+/**
+ * Coerces active/scriptable MIME types to a safe passive representation
+ * depending on whether the decrypted payload is being previewed or downloaded.
+ */
+export function sanitizeDecryptedMimeType(type: string, mode: 'preview' | 'download'): string {
+  const normalized = (type ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  if (!normalized) return 'application/octet-stream'
+  if (
+    UNSAFE_MIME_TYPES.has(normalized)
+    || UNSAFE_MIME_SUBSTRINGS.some((token) => normalized.includes(token))
+  ) {
+    return mode === 'preview' ? 'text/plain' : 'application/octet-stream'
+  }
+  return normalized
+}
+
+/** Clears cached password-derived CryptoKey promises (should run on logout). */
+export function clearDerivedKeyCache(): void {
+  derivedKeyEpoch += 1
+  derivedKeyCache.clear()
+}
+
+/** Clears the in-memory `rp_e2ee_keys` cache and alias index. */
+export function clearEncryptedKeyCache(): void {
+  cachedKeys = null
+  aliasIndex.clear()
 }
 
 export function supportsBrowserEncryption(): boolean {
@@ -129,14 +236,22 @@ export class BlobSpool {
 // Not setTimeout/requestAnimationFrame: both are throttled or paused in
 // background tabs, which would stall a long encryption to a crawl.
 function yieldToEventLoop(): Promise<void> {
-  return new Promise((resolve) => {
-    const channel = new MessageChannel()
-    channel.port1.onmessage = () => {
-      channel.port1.close()
-      resolve()
-    }
-    channel.port2.postMessage(null)
-  })
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  if (now - lastYieldAt < YIELD_INTERVAL_MS) return Promise.resolve()
+  lastYieldAt = now
+  if (typeof MessageChannel !== 'undefined') {
+    return new Promise((resolve) => {
+      const channel = new MessageChannel()
+      channel.port1.onmessage = () => {
+        channel.port1.onmessage = null
+        channel.port1.close()
+        channel.port2.close()
+        resolve()
+      }
+      channel.port2.postMessage(null)
+    })
+  }
+  return new Promise((resolve) => setTimeout(resolve, 0))
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -165,9 +280,18 @@ async function importAesKey(rawKey: string): Promise<CryptoKey> {
   requireBrowserEncryption()
   const normalized = normalizeToBase64Url(rawKey)
   if (!normalized) throw new Error('Invalid decryption key')
+  const cached = rawKeyCache.get(normalized)
+  if (cached) return cached
   const keyBytes = base64UrlToBytes(normalized)
   if (keyBytes.byteLength !== 32) throw new Error('Invalid decryption key')
-  return crypto.subtle.importKey('raw', bytesToArrayBuffer(keyBytes), 'AES-GCM', false, ['decrypt'])
+  const pending = crypto.subtle
+    .importKey('raw', bytesToArrayBuffer(keyBytes), 'AES-GCM', false, ['decrypt'])
+    .catch((err) => {
+      rawKeyCache.delete(normalized)
+      throw err
+    })
+  rawKeyCache.set(normalized, pending)
+  return pending
 }
 
 function normalizeToBase64Url(value: string): string | null {
@@ -178,7 +302,20 @@ function normalizeToBase64Url(value: string): string | null {
   return trimmed.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
 }
 
+function ensureStorageListener(): void {
+  if (storageListenerRegistered || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return
+  }
+  storageListenerRegistered = true
+  window.addEventListener('storage', (event) => {
+    if (!event.key || event.key === KEY_STORAGE) {
+      clearEncryptedKeyCache()
+    }
+  })
+}
+
 function readStoredKeys(): Record<string, StoredKey> {
+  if (typeof localStorage === 'undefined') return Object.create(null)
   const parsed: unknown = (() => {
     try {
       return JSON.parse(localStorage.getItem(KEY_STORAGE) ?? '{}')
@@ -187,7 +324,7 @@ function readStoredKeys(): Record<string, StoredKey> {
     }
   })()
 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return Object.create(null)
   const safeKeys: Record<string, StoredKey> = Object.create(null)
   for (const [fileName, value] of Object.entries(parsed)) {
     if (!isSafeStorageKey(fileName)) continue
@@ -199,6 +336,7 @@ function readStoredKeys(): Record<string, StoredKey> {
 }
 
 function writeStoredKeys(keys: Record<string, StoredKey>) {
+  if (typeof localStorage === 'undefined') return
   const safeKeys: Record<string, StoredKey> = Object.create(null)
   for (const [fileName, value] of Object.entries(keys)) {
     if (!isSafeStorageKey(fileName)) continue
@@ -206,6 +344,51 @@ function writeStoredKeys(keys: Record<string, StoredKey>) {
     if (normalized) safeKeys[fileName] = normalized
   }
   localStorage.setItem(KEY_STORAGE, JSON.stringify(safeKeys))
+}
+
+function rebuildAliasIndex(keys: Record<string, StoredKey>): void {
+  aliasIndex.clear()
+  const entries = Object.keys(keys)
+  // Pass 1: exact and leading-slash-stripped names take highest priority.
+  for (const canonical of entries) {
+    if (!isSafeStorageKey(canonical)) continue
+    aliasIndex.set(canonical, canonical)
+    const cleaned = canonical.replace(/^\/+/, '')
+    if (cleaned && isSafeStorageKey(cleaned) && !aliasIndex.has(cleaned)) {
+      aliasIndex.set(cleaned, canonical)
+    }
+  }
+  // Pass 2: .rpenc suffix toggle aliases.
+  for (const canonical of entries) {
+    const cleaned = canonical.replace(/^\/+/, '')
+    if (!cleaned || !isSafeStorageKey(cleaned)) continue
+    const toggled = cleaned.toLowerCase().endsWith('.rpenc') ? cleaned.slice(0, -6) : `${cleaned}.rpenc`
+    if (isSafeStorageKey(toggled) && !aliasIndex.has(toggled)) {
+      aliasIndex.set(toggled, canonical)
+    }
+  }
+  // Pass 3: base fileId aliases.
+  for (const canonical of entries) {
+    const cleaned = canonical.replace(/^\/+/, '')
+    if (!cleaned) continue
+    const fileId = fileIdFromFileName(cleaned)
+    if (!fileId) continue
+    if (isSafeStorageKey(fileId) && !aliasIndex.has(fileId)) {
+      aliasIndex.set(fileId, canonical)
+    }
+    const idWithExt = `${fileId}.rpenc`
+    if (isSafeStorageKey(idWithExt) && !aliasIndex.has(idWithExt)) {
+      aliasIndex.set(idWithExt, canonical)
+    }
+  }
+}
+
+function ensureKeyCache(): Record<string, StoredKey> {
+  ensureStorageListener()
+  if (cachedKeys !== null) return cachedKeys
+  cachedKeys = readStoredKeys()
+  rebuildAliasIndex(cachedKeys)
+  return cachedKeys
 }
 
 function isSafeStorageKey(fileName: string): boolean {
@@ -224,7 +407,7 @@ function normalizeStoredKey(value: unknown, fallbackName: string): StoredKey | n
   const normalizedKey = isPwKey ? `pw:${normalizedPayload}` : normalizedPayload
   const origin = typeof candidate.origin === 'string' && candidate.origin.trim()
     ? candidate.origin
-    : window.location.origin
+    : safeLocationOrigin()
   const type = typeof candidate.type === 'string' && candidate.type.trim()
     ? candidate.type
     : 'application/octet-stream'
@@ -323,7 +506,14 @@ function fileMetadata(file: File, uploader: string): EncryptedMetadata {
   }
 }
 
-async function sealFile(file: File, key: CryptoKey, metadata: EncryptedMetadata, onProgress?: CryptoProgress): Promise<Blob> {
+async function sealFile(
+  file: File,
+  key: CryptoKey,
+  metadata: EncryptedMetadata,
+  onProgress?: CryptoProgress,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  throwIfAborted(signal)
   // Each file has its own key (random, or derived with a fresh salt), and the
   // counter is unique per chunk, so a nonce can never repeat under one key.
   const noncePrefix = crypto.getRandomValues(new Uint8Array(V2_NONCE_PREFIX_BYTES))
@@ -347,27 +537,38 @@ async function sealFile(file: File, key: CryptoKey, metadata: EncryptedMetadata,
   const progress = { percent: -1 }
   reportProgress(onProgress, 0, chunkCount, progress)
   for (let index = 0; index < chunkCount; index += 1) {
+    throwIfAborted(signal)
     const start = index * V2_CHUNK_BYTES
     const plaintext = await file.slice(start, start + V2_CHUNK_BYTES).arrayBuffer()
+    throwIfAborted(signal)
     const sealed = await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv: streamNonce(noncePrefix, index, index === chunkCount - 1), additionalData: prefix },
       key,
       plaintext,
     )
+    throwIfAborted(signal)
     spool.append(new Uint8Array(sealed))
     reportProgress(onProgress, index + 1, chunkCount, progress)
     await yieldToEventLoop()
   }
+  throwIfAborted(signal)
   return spool.finish('application/octet-stream')
 }
 
-export async function encryptFile(file: File, uploader: string, onProgress?: CryptoProgress): Promise<EncryptionResult> {
+export async function encryptFile(
+  file: File,
+  uploader: string,
+  onProgress?: CryptoProgress,
+  signal?: AbortSignal,
+): Promise<EncryptionResult> {
   requireBrowserEncryption()
+  throwIfAborted(signal)
   const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])
+  throwIfAborted(signal)
   const rawKey = bytesToBase64Url(new Uint8Array(await crypto.subtle.exportKey('raw', key)))
   const metadata = fileMetadata(file, uploader)
   return {
-    blob: await sealFile(file, key, metadata, onProgress),
+    blob: await sealFile(file, key, metadata, onProgress, signal),
     key: rawKey,
     metadata,
   }
@@ -417,7 +618,7 @@ async function openChunkedBlob(blob: Blob, key: CryptoKey, head: Uint8Array, onP
     createdAt: header.createdAt,
     uploader: header.uploader,
   }
-  return { blob: await spool.finish(metadata.type), metadata }
+  return { blob: await spool.finish(sanitizeDecryptedMimeType(metadata.type, 'preview')), metadata }
 }
 
 function readHeader<T>(payload: Uint8Array, parse: (value: unknown) => T): { header: T; bodyOffset: number } {
@@ -470,8 +671,350 @@ async function decryptBlobWithKey(blob: Blob, key: CryptoKey, onProgress?: Crypt
   }
 
   return {
-    blob: new Blob([plaintext], { type: metadata.type }),
+    blob: new Blob([plaintext], { type: sanitizeDecryptedMimeType(metadata.type, 'preview') }),
     metadata,
+  }
+}
+
+class ResponseByteReader {
+  private readonly reader: ReadableStreamDefaultReader<Uint8Array> | null
+  private fallbackLoaded = false
+  private readonly chunks: Uint8Array[] = []
+  private headOffset = 0
+  private queuedBytes = 0
+  private eof = false
+  private closed = false
+  private totalRead = 0
+  private readonly response: Response
+
+  constructor(response: Response) {
+    this.response = response
+    this.reader = response.body?.getReader() ?? null
+  }
+
+  get bytesRead(): number {
+    return this.totalRead
+  }
+
+  get availableBytes(): number {
+    return this.queuedBytes
+  }
+
+  async cancel(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    if (this.reader) {
+      await this.reader.cancel().catch(() => undefined)
+      try {
+        this.reader.releaseLock()
+      } catch {
+        // already released
+      }
+    }
+  }
+
+  async readNextChunk(signal?: AbortSignal): Promise<boolean> {
+    if (this.eof) return false
+    throwIfAborted(signal)
+    if (!this.reader) {
+      if (!this.fallbackLoaded) {
+        this.fallbackLoaded = true
+        const buf = new Uint8Array(await this.response.arrayBuffer())
+        throwIfAborted(signal)
+        if (buf.byteLength > 0) {
+          this.chunks.push(buf)
+          this.queuedBytes += buf.byteLength
+          this.totalRead += buf.byteLength
+        }
+      }
+      this.eof = true
+      return this.queuedBytes > 0
+    }
+    const { done, value } = await this.reader.read()
+    throwIfAborted(signal)
+    if (done) {
+      this.eof = true
+      return false
+    }
+    if (value && value.byteLength > 0) {
+      this.chunks.push(value)
+      this.queuedBytes += value.byteLength
+      this.totalRead += value.byteLength
+    }
+    return true
+  }
+
+  async fillUntil(needed: number, signal?: AbortSignal): Promise<boolean> {
+    while (this.queuedBytes < needed && !this.eof) {
+      await this.readNextChunk(signal)
+    }
+    return this.queuedBytes >= needed
+  }
+
+  peek(length: number): Uint8Array<ArrayBuffer> {
+    const take = Math.min(length, this.queuedBytes)
+    const out = new Uint8Array(take)
+    let copied = 0
+    let chunkIndex = 0
+    let offset = this.headOffset
+    while (copied < take && chunkIndex < this.chunks.length) {
+      const chunk = this.chunks[chunkIndex]
+      const available = chunk.byteLength - offset
+      const n = Math.min(available, take - copied)
+      out.set(chunk.subarray(offset, offset + n), copied)
+      copied += n
+      chunkIndex += 1
+      offset = 0
+    }
+    return out
+  }
+
+  consume(length: number): Uint8Array<ArrayBuffer> {
+    const take = Math.min(length, this.queuedBytes)
+    const out = new Uint8Array(take)
+    let copied = 0
+    while (copied < take && this.chunks.length > 0) {
+      const chunk = this.chunks[0]
+      const available = chunk.byteLength - this.headOffset
+      const n = Math.min(available, take - copied)
+      out.set(chunk.subarray(this.headOffset, this.headOffset + n), copied)
+      copied += n
+      this.headOffset += n
+      this.queuedBytes -= n
+      if (this.headOffset >= chunk.byteLength) {
+        this.chunks.shift()
+        this.headOffset = 0
+      }
+    }
+    return out
+  }
+
+  async hasExtraBytes(signal?: AbortSignal): Promise<boolean> {
+    if (this.queuedBytes > 0) return true
+    if (this.eof) return false
+    await this.fillUntil(1, signal)
+    return this.queuedBytes > 0
+  }
+}
+
+/**
+ * Decrypts an encrypted HTTP `Response` in a single streaming pass without
+ * buffering the whole payload or issuing a separate Range preflight.
+ */
+export async function decryptStreamWithCryptoKey(
+  response: Response,
+  key: CryptoKey,
+  options: DecryptStreamOptions = {},
+): Promise<DecryptionResult> {
+  requireBrowserEncryption()
+  throwIfAborted(options.signal)
+
+  const byteReader = new ResponseByteReader(response)
+  const onAbort = () => {
+    void byteReader.cancel()
+  }
+  options.signal?.addEventListener('abort', onAbort, { once: true })
+
+  try {
+    const hasMagic = await byteReader.fillUntil(MAGIC_LENGTH, options.signal)
+    if (!hasMagic) throw new Error('This file is not a supported encrypted file')
+    const magic = byteReader.peek(MAGIC_LENGTH)
+
+    if (hasMagicBytes(magic, MAGIC_V2_BYTES)) {
+      const hasLength = await byteReader.fillUntil(MAGIC_LENGTH + HEADER_LENGTH_BYTES, options.signal)
+      if (!hasLength) throw new Error('Encrypted file header is incomplete')
+      const lengthProbe = byteReader.peek(MAGIC_LENGTH + HEADER_LENGTH_BYTES)
+      const headerLength = new DataView(lengthProbe.buffer, lengthProbe.byteOffset + MAGIC_LENGTH, HEADER_LENGTH_BYTES).getUint32(0)
+      if (!headerLength || headerLength > MAX_HEADER_BYTES) {
+        throw new Error('Encrypted file header is invalid')
+      }
+
+      const bodyOffset = MAGIC_LENGTH + HEADER_LENGTH_BYTES + headerLength
+      const hasHeader = await byteReader.fillUntil(bodyOffset, options.signal)
+      if (!hasHeader) throw new Error('Encrypted file header is incomplete')
+
+      const prefix = byteReader.consume(bodyOffset)
+      const { header } = readHeader(prefix, parseEncryptedHeaderV2)
+      const metadata: EncryptedMetadata = {
+        name: header.name,
+        type: header.type,
+        size: header.size,
+        createdAt: header.createdAt,
+        uploader: header.uploader,
+      }
+
+      if (options.maxBytes !== undefined && metadata.size > options.maxBytes) {
+        await byteReader.cancel()
+        throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
+      }
+      if (options.onHeader?.(metadata) === 'abort') {
+        await byteReader.cancel()
+        throw abortError()
+      }
+
+      const noncePrefix = base64UrlToBytes(header.noncePrefix)
+      const chunkCount = Math.max(1, Math.ceil(header.size / header.chunkSize))
+      const spool = new BlobSpool()
+      const progress = { percent: -1 }
+      let plaintextBytes = 0
+      let stoppedForPreview = false
+      const maxPlaintext = options.maxPlaintextBytes !== undefined
+        ? Math.max(0, options.maxPlaintextBytes)
+        : undefined
+
+      reportProgress(options.onProgress, 0, chunkCount, progress)
+
+      for (let index = 0; index < chunkCount; index += 1) {
+        throwIfAborted(options.signal)
+        const isFinal = index === chunkCount - 1
+        const expectedPlaintextBytes = isFinal ? (header.size - index * header.chunkSize) : header.chunkSize
+        if (expectedPlaintextBytes < 0) throw new Error(CORRUPTED_MESSAGE)
+        const expectedSealedBytes = expectedPlaintextBytes + GCM_TAG_BYTES
+
+        const hasChunk = await byteReader.fillUntil(expectedSealedBytes, options.signal)
+        if (!hasChunk) {
+          await byteReader.cancel()
+          throw new Error(CORRUPTED_MESSAGE)
+        }
+
+        const sealed = byteReader.consume(expectedSealedBytes)
+        let plaintext: ArrayBuffer
+        try {
+          plaintext = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: streamNonce(noncePrefix, index, isFinal), additionalData: prefix },
+            key,
+            sealed,
+          )
+        } catch {
+          await byteReader.cancel()
+          throw new Error(index === 0 ? WRONG_KEY_MESSAGE : CORRUPTED_MESSAGE)
+        }
+        throwIfAborted(options.signal)
+
+        const plainView = new Uint8Array(plaintext)
+        if (maxPlaintext !== undefined) {
+          const remaining = Math.max(0, maxPlaintext - plaintextBytes)
+          if (plainView.byteLength >= remaining) {
+            if (remaining > 0) spool.append(plainView.subarray(0, remaining))
+            plaintextBytes += remaining
+            stoppedForPreview = true
+            reportProgress(options.onProgress, chunkCount, chunkCount, progress)
+            await byteReader.cancel()
+            break
+          }
+        }
+
+        spool.append(plainView)
+        plaintextBytes += plainView.byteLength
+        reportProgress(options.onProgress, index + 1, chunkCount, progress)
+        await yieldToEventLoop()
+      }
+
+      if (!stoppedForPreview) {
+        if (await byteReader.hasExtraBytes(options.signal)) {
+          await byteReader.cancel()
+          throw new Error(CORRUPTED_MESSAGE)
+        }
+        if (plaintextBytes !== header.size) {
+          throw new Error(CORRUPTED_MESSAGE)
+        }
+      }
+
+      return {
+        blob: await spool.finish(sanitizeDecryptedMimeType(metadata.type, 'preview')),
+        metadata,
+      }
+    }
+
+    if (!hasMagicBytes(magic, MAGIC_V1_BYTES)) {
+      await byteReader.cancel()
+      throw new Error('This file is not a supported encrypted file')
+    }
+
+    // Legacy V1 payloads: single AES-GCM ciphertext, bounded by maxBytes.
+    const rawContentLength = response.headers.has('content-encoding')
+      ? null
+      : response.headers.get('content-length')
+    const contentLength = rawContentLength && /^\d+$/.test(rawContentLength) ? Number(rawContentLength) : null
+    if (options.maxBytes !== undefined && contentLength !== null && contentLength > options.maxBytes) {
+      await byteReader.cancel()
+      throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
+    }
+
+    const hasLength = await byteReader.fillUntil(MAGIC_LENGTH + HEADER_LENGTH_BYTES, options.signal)
+    if (!hasLength) throw new Error('Encrypted file header is incomplete')
+    const lengthProbe = byteReader.peek(MAGIC_LENGTH + HEADER_LENGTH_BYTES)
+    const headerLength = new DataView(lengthProbe.buffer, lengthProbe.byteOffset + MAGIC_LENGTH, HEADER_LENGTH_BYTES).getUint32(0)
+    if (!headerLength || headerLength > MAX_HEADER_BYTES) {
+      throw new Error('Encrypted file header is invalid')
+    }
+    const bodyOffset = MAGIC_LENGTH + HEADER_LENGTH_BYTES + headerLength
+    if (options.maxBytes !== undefined && bodyOffset > options.maxBytes) {
+      await byteReader.cancel()
+      throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
+    }
+    const hasHeader = await byteReader.fillUntil(bodyOffset, options.signal)
+    if (!hasHeader) throw new Error('Encrypted file header is incomplete')
+
+    const prefix = byteReader.consume(bodyOffset)
+    const { header } = readHeader(prefix, parseEncryptedHeader)
+    const metadata: EncryptedMetadata = {
+      name: header.name,
+      type: header.type,
+      size: header.size,
+      createdAt: header.createdAt,
+      uploader: header.uploader ?? 'Unknown (token user)',
+    }
+    if (options.maxBytes !== undefined && metadata.size > options.maxBytes) {
+      await byteReader.cancel()
+      throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
+    }
+    if (options.onHeader?.(metadata) === 'abort') {
+      await byteReader.cancel()
+      throw abortError()
+    }
+
+    const progress = { percent: -1 }
+    reportProgress(options.onProgress, 0, contentLength ?? 100, progress)
+    while (await byteReader.readNextChunk(options.signal)) {
+      if (options.maxBytes !== undefined && byteReader.bytesRead > options.maxBytes) {
+        await byteReader.cancel()
+        throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
+      }
+      if (contentLength && contentLength > 0) {
+        reportProgress(options.onProgress, Math.min(byteReader.bytesRead, contentLength), contentLength, progress)
+      }
+    }
+    if (options.maxBytes !== undefined && byteReader.bytesRead > options.maxBytes) {
+      throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
+    }
+
+    const ciphertext = byteReader.consume(byteReader.availableBytes)
+    if (!ciphertext.byteLength) throw new Error('Encrypted payload is empty')
+
+    let plaintext: ArrayBuffer
+    try {
+      plaintext = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: base64UrlToBytes(header.iv) as unknown as BufferSource },
+        key,
+        ciphertext as unknown as BufferSource,
+      )
+    } catch {
+      throw new Error(WRONG_KEY_MESSAGE)
+    }
+
+    let plainView = new Uint8Array(plaintext)
+    if (options.maxPlaintextBytes !== undefined && plainView.byteLength > options.maxPlaintextBytes) {
+      plainView = plainView.subarray(0, Math.max(0, options.maxPlaintextBytes))
+    }
+    options.onProgress?.(100)
+    return {
+      blob: new Blob([plainView], { type: sanitizeDecryptedMimeType(metadata.type, 'preview') }),
+      metadata,
+    }
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort)
+    await byteReader.cancel()
   }
 }
 
@@ -523,20 +1066,31 @@ export async function decryptEncryptedBlob(blob: Blob, rawKey: string, onProgres
 
 async function deriveKeyFromPassword(password: string, salt: Uint8Array): Promise<CryptoKey> {
   requireBrowserEncryption()
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(password),
-    'PBKDF2',
-    false,
-    ['deriveKey'],
-  )
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: bytesToArrayBuffer(salt), iterations: 200_000, hash: 'SHA-256' },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  )
+  const cacheKey = `${bytesToBase64Url(salt)}:${password}`
+  const cached = derivedKeyCache.get(cacheKey)
+  if (cached) return cached
+  const epoch = derivedKeyEpoch
+  const pending = (async () => {
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(password),
+      'PBKDF2',
+      false,
+      ['deriveKey'],
+    )
+    return crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: bytesToArrayBuffer(salt), iterations: 200_000, hash: 'SHA-256' },
+      keyMaterial,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    )
+  })().catch((err) => {
+    if (derivedKeyEpoch === epoch) derivedKeyCache.delete(cacheKey)
+    throw err
+  })
+  if (derivedKeyEpoch === epoch) derivedKeyCache.set(cacheKey, pending)
+  return pending
 }
 
 export interface PasswordEncryptionResult {
@@ -545,14 +1099,22 @@ export interface PasswordEncryptionResult {
   metadata: EncryptedMetadata
 }
 
-export async function encryptFileWithPassword(file: File, password: string, uploader: string, onProgress?: CryptoProgress): Promise<PasswordEncryptionResult> {
+export async function encryptFileWithPassword(
+  file: File,
+  password: string,
+  uploader: string,
+  onProgress?: CryptoProgress,
+  signal?: AbortSignal,
+): Promise<PasswordEncryptionResult> {
   requireBrowserEncryption()
+  throwIfAborted(signal)
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const saltStr = bytesToBase64Url(salt)
   const key = await deriveKeyFromPassword(password, salt)
+  throwIfAborted(signal)
   const metadata = fileMetadata(file, uploader)
   return {
-    blob: await sealFile(file, key, metadata, onProgress),
+    blob: await sealFile(file, key, metadata, onProgress, signal),
     salt: saltStr,
     metadata,
   }
@@ -571,52 +1133,73 @@ export async function isEncryptedBlob(blob: Blob): Promise<boolean> {
 
 export function rememberEncryptedFile(fileName: string, key: string, metadata: EncryptedMetadata, origin: string) {
   if (!isSafeStorageKey(fileName)) throw new Error('Invalid encrypted file identifier')
-  const keys = readStoredKeys()
-  keys[fileName] = { key, origin, ...metadata }
+  const keys = ensureKeyCache()
+  const normalized = normalizeStoredKey({ key, origin, ...metadata }, fileName)
+  if (!normalized) throw new Error('Invalid encrypted key')
+  keys[fileName] = normalized
+  rebuildAliasIndex(keys)
   writeStoredKeys(keys)
 }
 
 export function forgetEncryptedFile(fileName: string) {
   if (!isSafeStorageKey(fileName)) return
-  const keys = readStoredKeys()
-  delete keys[fileName]
+  const keys = ensureKeyCache()
+  const cleaned = fileName.replace(/^\/+/, '')
+  let changed = false
+  if (fileName in keys) {
+    delete keys[fileName]
+    changed = true
+  }
+  if (cleaned && cleaned in keys) {
+    delete keys[cleaned]
+    changed = true
+  }
+  if (!changed) return
+  rebuildAliasIndex(keys)
   writeStoredKeys(keys)
 }
 
-function keyLookupCandidates(fileName: string): string[] {
+function lookupAliasCanonical(keys: Record<string, StoredKey>, fileName: string): StoredKey | null {
   const cleaned = fileName.replace(/^\/+/, '')
-  const candidates = new Set<string>([cleaned])
-  if (cleaned.toLowerCase().endsWith('.rpenc')) candidates.add(cleaned.slice(0, -6))
-  else candidates.add(`${cleaned}.rpenc`)
+  if (!cleaned) return null
+  const exactAlias = aliasIndex.get(cleaned)
+  if (exactAlias && keys[exactAlias]) return keys[exactAlias]
+  const toggled = cleaned.toLowerCase().endsWith('.rpenc') ? cleaned.slice(0, -6) : `${cleaned}.rpenc`
+  if (isSafeStorageKey(toggled)) {
+    const toggledAlias = aliasIndex.get(toggled)
+    if (toggledAlias && keys[toggledAlias]) return keys[toggledAlias]
+  }
   const fileId = fileIdFromFileName(cleaned)
   if (fileId) {
-    candidates.add(fileId)
-    candidates.add(`${fileId}.rpenc`)
-  }
-  return [...candidates].filter(isSafeStorageKey)
-}
-
-export function getStoredEncryptedFile(fileName: string): StoredKey | null {
-  if (!isSafeStorageKey(fileName)) return null
-  const keys = readStoredKeys()
-  for (const candidate of keyLookupCandidates(fileName)) {
-    const stored = keys[candidate]
-    if (!stored) continue
-    if (candidate !== fileName) {
-      keys[fileName] = stored
-      writeStoredKeys(keys)
+    if (isSafeStorageKey(fileId)) {
+      const idAlias = aliasIndex.get(fileId)
+      if (idAlias && keys[idAlias]) return keys[idAlias]
     }
-    return stored
+    const idWithExt = `${fileId}.rpenc`
+    if (isSafeStorageKey(idWithExt)) {
+      const idExtAlias = aliasIndex.get(idWithExt)
+      if (idExtAlias && keys[idExtAlias]) return keys[idExtAlias]
+    }
   }
   return null
 }
 
-export function encryptedShareUrl(fileName: string, key: string, origin = window.location.origin): string {
+export function getStoredEncryptedFile(fileName: string): StoredKey | null {
+  if (!isSafeStorageKey(fileName)) return null
+  const keys = ensureKeyCache()
+  const direct = keys[fileName]
+  if (direct) return direct
+  const cleaned = fileName.replace(/^\/+/, '')
+  if (cleaned && isSafeStorageKey(cleaned) && keys[cleaned]) return keys[cleaned]
+  return lookupAliasCanonical(keys, fileName)
+}
+
+export function encryptedShareUrl(fileName: string, key: string, origin = safeLocationOrigin()): string {
   if (key.startsWith('pw:')) return passwordEncryptedShareUrl(fileName, key.slice(3), origin)
   return `${origin}/file/${encodeFileTokenFromName(fileName)}/preview#${encodeURIComponent(key)}`
 }
 
-export function passwordEncryptedShareUrl(fileName: string, salt: string, origin = window.location.origin): string {
+export function passwordEncryptedShareUrl(fileName: string, salt: string, origin = safeLocationOrigin()): string {
   return `${origin}/file/${encodeFileTokenFromName(fileName)}+pw:${salt}/preview`
 }
 
@@ -624,7 +1207,7 @@ export function originFromUrl(value: string): string {
   try {
     return new URL(value).origin
   } catch {
-    return window.location.origin
+    return safeLocationOrigin()
   }
 }
 

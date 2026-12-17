@@ -22,5 +22,6 @@ const tab = computed<'files' | 'history'>(() => (
 <style scoped>
 .dashboard-view {
   width: 100%;
+  min-width: 0;
 }
 </style>

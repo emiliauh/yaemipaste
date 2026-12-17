@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { applyLogo, DEFAULT_LOGO_PRESET, presetInnerSvg, PRESET_ICONS, type BrandingLogo } from '../lib/branding'
+import { useDialogFocusTrap } from '../lib/dialogFocus'
 
 const props = defineProps<{ open: boolean; initialLogo: BrandingLogo | null }>()
 const emit = defineEmits<{ save: [logo: BrandingLogo]; cancel: [] }>()
@@ -8,12 +9,21 @@ const emit = defineEmits<{ save: [logo: BrandingLogo]; cancel: [] }>()
 const MAX_UPLOAD_BYTES = 1_000_000
 const presetKeys = Object.keys(PRESET_ICONS)
 
+const dialogRef = ref<HTMLElement | null>(null)
+const closeButtonRef = ref<HTMLButtonElement | null>(null)
 const mode = ref<'preset' | 'upload'>('preset')
 const presetSelected = ref<string>(DEFAULT_LOGO_PRESET)
 const uploadDataUrl = ref('')
 const fileName = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 const error = ref('')
+
+useDialogFocusTrap({
+  open: () => props.open,
+  containerRef: dialogRef,
+  initialFocusRef: closeButtonRef,
+  onClose: cancel,
+})
 
 function draft(): BrandingLogo {
   return mode.value === 'upload' && uploadDataUrl.value
@@ -72,10 +82,6 @@ function save() {
   emit('save', draft())
 }
 
-function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') cancel()
-}
-
 watch(() => props.open, (open) => {
   if (!open) return
   const start = props.initialLogo ?? { type: 'preset' as const, preset: DEFAULT_LOGO_PRESET }
@@ -89,72 +95,74 @@ watch(() => props.open, (open) => {
 </script>
 
 <template>
-  <div v-if="open" class="logo-dialog-backdrop" @click.self="cancel">
-    <div
-      class="logo-dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Choose site logo"
-      @keydown="onKeydown"
-    >
-      <header class="logo-dialog-header">
-        <strong>Site logo</strong>
-        <button class="btn-ghost icon-close" type="button" aria-label="Close logo picker" @click="cancel">✕</button>
-      </header>
+  <Teleport to="body">
+    <div v-if="open" class="modal-backdrop logo-dialog-backdrop" @click.self="cancel">
+      <div
+        ref="dialogRef"
+        class="modal logo-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Choose site logo"
+      >
+        <header class="logo-dialog-header">
+          <h2>Site logo</h2>
+          <button ref="closeButtonRef" class="btn-ghost icon-close" type="button" aria-label="Close logo picker" @click="cancel">✕</button>
+        </header>
 
-      <div class="logo-mode-toggle" role="group" aria-label="Logo source">
-        <button :class="{ selected: mode === 'preset' }" type="button" @click="mode = 'preset'">Preset icon</button>
-        <button :class="{ selected: mode === 'upload' }" type="button" @click="mode = 'upload'">Upload image</button>
-      </div>
-
-      <div v-if="mode === 'preset'" class="logo-preset-grid">
-        <button
-          v-for="key in presetKeys"
-          :key="key"
-          type="button"
-          class="logo-preset"
-          :class="{ selected: presetSelected === key }"
-          :aria-pressed="presetSelected === key"
-          :aria-label="'Use ' + key + ' icon'"
-          @click="selectPreset(key)"
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true" v-html="presetInnerSvg(key)"></svg>
-        </button>
-      </div>
-
-      <div v-else class="logo-upload">
-        <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/webp,image/x-icon,image/svg+xml" hidden @change="onFileChange" />
-        <div class="logo-upload-preview">
-          <img v-if="uploadDataUrl" :src="uploadDataUrl" alt="Uploaded logo preview" />
-          <span v-else class="logo-upload-placeholder">No image selected</span>
+        <div class="logo-mode-toggle" role="group" aria-label="Logo source">
+          <button :class="{ selected: mode === 'preset' }" :aria-pressed="mode === 'preset'" type="button" @click="mode = 'preset'">Preset icon</button>
+          <button :class="{ selected: mode === 'upload' }" :aria-pressed="mode === 'upload'" type="button" @click="mode = 'upload'">Upload image</button>
         </div>
-        <button class="btn-ghost" type="button" @click="chooseUpload">Choose image…</button>
-        <p v-if="fileName" class="logo-upload-name">{{ fileName }}</p>
+
+        <div v-if="mode === 'preset'" class="logo-preset-grid">
+          <button
+            v-for="key in presetKeys"
+            :key="key"
+            type="button"
+            class="logo-preset"
+            :class="{ selected: presetSelected === key }"
+            :aria-pressed="presetSelected === key"
+            :aria-label="'Use ' + key + ' icon'"
+            @click="selectPreset(key)"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" v-html="presetInnerSvg(key)"></svg>
+          </button>
+        </div>
+
+        <div v-else class="logo-upload">
+          <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/webp,image/x-icon,image/svg+xml" hidden tabindex="-1" aria-hidden="true" @change="onFileChange" />
+          <div class="logo-upload-preview">
+            <img v-if="uploadDataUrl" :src="uploadDataUrl" alt="Uploaded logo preview" />
+            <span v-else class="logo-upload-placeholder">No image selected</span>
+          </div>
+          <button class="btn-secondary" type="button" @click="chooseUpload">Choose image…</button>
+          <p v-if="fileName" class="logo-upload-name">{{ fileName }}</p>
+        </div>
+
+        <p v-if="error" class="logo-error" role="alert">{{ error }}</p>
+
+        <div class="logo-live-row">
+          <span class="logo-live-label">Live preview</span>
+          <span class="logo-live-mark" aria-hidden="true">
+            <svg v-if="draft().type === 'preset'" viewBox="0 0 24 24" v-html="presetInnerSvg(presetSelected)"></svg>
+            <img v-else :src="uploadDataUrl" alt="" />
+          </span>
+        </div>
+
+        <footer class="logo-dialog-actions">
+          <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
+          <button class="btn-primary" type="button" data-testid="logo-save" @click="save">Save</button>
+        </footer>
       </div>
-
-      <p v-if="error" class="logo-error">{{ error }}</p>
-
-      <div class="logo-live-row">
-        <span class="logo-live-label">Live preview</span>
-        <span class="logo-live-mark" aria-hidden="true">
-          <svg v-if="draft().type === 'preset'" viewBox="0 0 24 24" v-html="presetInnerSvg(presetSelected)"></svg>
-          <img v-else :src="uploadDataUrl" alt="" />
-        </span>
-      </div>
-
-      <footer class="logo-dialog-actions">
-        <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
-        <button class="btn-primary" type="button" data-testid="logo-save" @click="save">Save</button>
-      </footer>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>
 .logo-dialog-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 300;
+  z-index: 360;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -168,11 +176,11 @@ watch(() => props.open, (open) => {
   flex-direction: column;
   gap: var(--space-4);
   overflow: auto;
-  padding: var(--space-4);
+  padding: var(--space-5);
   border: 1px solid var(--border2);
   border-radius: var(--radius-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
+  background: var(--bg1);
+  box-shadow: var(--shadow-lg), var(--card-inset);
 }
 .logo-dialog-header {
   display: flex;
@@ -180,9 +188,10 @@ watch(() => props.open, (open) => {
   justify-content: space-between;
   gap: var(--space-3);
 }
-.logo-dialog-header strong {
+.logo-dialog-header h2 {
   color: var(--text);
   font-size: var(--fs-h2);
+  font-weight: 600;
 }
 .logo-mode-toggle {
   display: grid;
@@ -221,14 +230,14 @@ watch(() => props.open, (open) => {
   padding: var(--space-2);
   color: var(--text2);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg1);
+  border-radius: var(--radius-sm);
+  background: var(--bg2);
   transition: color var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out), background var(--duration-fast) var(--ease-out);
 }
 .logo-preset:hover {
   color: var(--text);
-  border-color: var(--border2);
-  background: var(--bg2);
+  border-color: var(--input-border);
+  background: var(--surface2);
 }
 .logo-preset.selected {
   color: var(--on-accent);
@@ -258,7 +267,7 @@ watch(() => props.open, (open) => {
   justify-content: center;
   overflow: hidden;
   border: 1px solid var(--border2);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   background: var(--bg2);
 }
 .logo-upload-preview img {
@@ -303,7 +312,7 @@ watch(() => props.open, (open) => {
   justify-content: center;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   background: var(--bg2);
 }
 .logo-live-mark svg {

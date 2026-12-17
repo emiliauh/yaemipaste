@@ -3,36 +3,70 @@ import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import App from './App.vue'
 import router from './router'
-import { hydrateSessionIdentity, verifyStoredSession } from './lib/api'
+import { getSessionMe, isOnline } from './lib/api'
 import { initTheme } from './lib/theme'
 import { applyCachedBranding } from './lib/branding'
 import { loadAvatarFromServer } from './lib/avatar'
-import { usePublicSettings } from './lib/publicSettings'
+import { hasCachedPublicSettings, usePublicSettings } from './lib/publicSettings'
+import { useNotificationStore } from './stores/notifications'
 import './style.css'
+
+export { isOnline }
+
+function isAbortError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'AbortError') return true
+  if (typeof error === 'object' && error !== null && 'name' in error) {
+    return (error as { name?: unknown }).name === 'AbortError'
+  }
+  return false
+}
+
+function formatUnhandledError(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim()
+  if (typeof error === 'string' && error.trim()) return error.trim()
+  return fallback
+}
 
 initTheme()
 // Fast path: restore the last-applied accent/favicon synchronously.
 applyCachedBranding()
 
-// The accent/logo are global server settings served to every visitor. Block
-// the first mount until the global public settings have been fetched and
-// applied, so themed content never paints with the default color before the
-// real accent arrives - for all users, not just cached ones. A short bound
-// keeps the app booting even if the API is slow or unreachable.
+const pinia = createPinia()
+const app = createApp(App).use(pinia).use(router)
+
+app.config.errorHandler = (err, _instance, info) => {
+  if (isAbortError(err)) return
+  console.error('Unhandled application error', info, err)
+  useNotificationStore(pinia).push(formatUnhandledError(err, 'An unexpected error occurred'), 'error')
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('unhandledrejection', (event) => {
+    if (isAbortError(event.reason)) {
+      event.preventDefault()
+      return
+    }
+    console.error('Unhandled promise rejection', event.reason)
+    useNotificationStore(pinia).push(formatUnhandledError(event.reason, 'An unexpected error occurred'), 'error')
+  })
+}
+
 async function boot() {
   const { refreshPublicSettings } = usePublicSettings()
-  await Promise.race([
-    refreshPublicSettings(),
-    new Promise((resolve) => setTimeout(resolve, 1500)),
-  ])
-  // Confirm any stored session is still valid before the user can act on the
-  // assumption that they're logged in - most importantly, before an upload
-  // under an invalid token could silently succeed as anonymous instead.
-  void verifyStoredSession()
-  void hydrateSessionIdentity()
-  // Profile picture is stored server-side per-account; fetch it so the picture
-  // follows the user across devices instead of only living in this browser.
-  void loadAvatarFromServer()
-  createApp(App).use(createPinia()).use(router).mount('#app')
+  if (hasCachedPublicSettings()) {
+    // Mount immediately with cached branding and revalidate public settings in background.
+    void refreshPublicSettings()
+  } else {
+    // Block initial mount briefly when no cached branding exists so themed colors apply before first paint.
+    await Promise.race([
+      refreshPublicSettings(),
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ])
+  }
+
+  app.mount('#app')
+
+  // Single deduplicated /auth/me call verifies the session, hydrates identity, and syncs avatar.
+  void getSessionMe().then(() => loadAvatarFromServer())
 }
 void boot()

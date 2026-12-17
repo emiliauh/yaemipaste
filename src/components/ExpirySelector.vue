@@ -1,53 +1,174 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { defaultExpiryValue, expiryOptions, maxExpiryDays, type ExpiryValue } from '../lib/expiry'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { defaultExpiryValue, expiryOptions, type ExpiryOption, type ExpiryValue } from '../lib/expiry'
 
 const model = defineModel<ExpiryValue>({ required: true })
-const open = ref(false)
-const revealNever = ref(false)
-const mobileCollapsed = ref(true)
+
+const uid = useId()
+const listboxId = `expiry-listbox-${uid}`
+const triggerId = `expiry-trigger-${uid}`
+
 const menuRef = ref<HTMLElement | null>(null)
-const selectedValue = computed(() => model.value)
-const visibleOptions = computed(() => (revealNever.value ? expiryOptions : expiryOptions.filter((option) => option.value !== 'never')))
-const selected = computed(() => expiryOptions.find((option) => option.value === model.value)
-  ?? expiryOptions.find((option) => option.value === defaultExpiryValue)
-  ?? expiryOptions[0])
+const triggerRef = ref<HTMLButtonElement | null>(null)
+const listboxRef = ref<HTMLElement | null>(null)
+
+const open = ref(false)
+const activeIndex = ref(0)
+const alignRight = ref(false)
 let openedAt = 0
 
-function choose(value: ExpiryValue) {
-  if (value === 'never' && !revealNever.value) return
+const boundedOptions = computed<ExpiryOption[]>(() =>
+  expiryOptions.filter((option) => !option.danger),
+)
+const foreverOption = computed<ExpiryOption | undefined>(() =>
+  expiryOptions.find((option) => option.danger || option.value === 'never'),
+)
+const allOptions = computed<ExpiryOption[]>(() =>
+  foreverOption.value ? [...boundedOptions.value, foreverOption.value] : boundedOptions.value,
+)
+const selected = computed<ExpiryOption>(
+  () =>
+    allOptions.value.find((option) => option.value === model.value)
+    ?? allOptions.value.find((option) => option.value === defaultExpiryValue)
+    ?? allOptions.value[0],
+)
+const isNeverSelected = computed(() => model.value === 'never')
+const activeDescendantId = computed(() => (open.value ? optionId(activeIndex.value) : undefined))
+
+function optionId(index: number): string {
+  return `${listboxId}-opt-${index}`
+}
+
+function syncActiveToSelected() {
+  const index = allOptions.value.findIndex((option) => option.value === model.value)
+  activeIndex.value = index >= 0 ? index : 0
+}
+
+function scrollActiveIntoView() {
+  void nextTick(() => {
+    const el = document.getElementById(optionId(activeIndex.value))
+    el?.scrollIntoView?.({ block: 'nearest' })
+  })
+}
+
+function updateMenuAlignment() {
+  const menu = menuRef.value
+  const list = listboxRef.value
+  if (!menu || !list) return
+  const triggerRect = menu.getBoundingClientRect()
+  const listWidth = list.offsetWidth || 216
+  const viewportWidth = window.innerWidth
+  const wouldOverflowRight = triggerRect.left + listWidth > viewportWidth - 8
+  const wouldOverflowLeft = triggerRect.right - listWidth < 8
+  if (wouldOverflowRight && !wouldOverflowLeft) {
+    alignRight.value = true
+  } else if (wouldOverflowLeft) {
+    alignRight.value = false
+  } else {
+    alignRight.value = triggerRect.left > viewportWidth / 2
+  }
+}
+
+async function openMenu(initialIndex?: number) {
+  if (!allOptions.value.length) return
+  if (typeof initialIndex === 'number') {
+    activeIndex.value = Math.max(0, Math.min(allOptions.value.length - 1, initialIndex))
+  } else {
+    syncActiveToSelected()
+  }
+  open.value = true
+  openedAt = performance.now()
+  await nextTick()
+  updateMenuAlignment()
+  scrollActiveIntoView()
+}
+
+function close(restoreFocus = false) {
+  if (!open.value) return
+  open.value = false
+  if (restoreFocus) {
+    void nextTick(() => {
+      triggerRef.value?.focus()
+    })
+  }
+}
+
+function toggleMenu() {
+  if (open.value) {
+    close(false)
+  } else {
+    void openMenu()
+  }
+}
+
+function choose(value: ExpiryValue, restoreFocus = false) {
   model.value = value
-  open.value = false
-  if (window.matchMedia('(max-width: 600px)').matches) mobileCollapsed.value = true
+  close(restoreFocus)
 }
 
-function expandMobile() {
-  mobileCollapsed.value = false
-}
+function onKeydown(event: KeyboardEvent) {
+  const total = allOptions.value.length
+  if (!total) return
 
-function collapseMobile() {
-  open.value = false
-  mobileCollapsed.value = true
-}
-
-defineExpose({ collapse: collapseMobile })
-
-function onTriggerClick(event: MouseEvent) {
-  if (event.shiftKey) {
-    revealNever.value = true
-    open.value = true
-    openedAt = performance.now()
+  if (!open.value) {
+    if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      void openMenu()
+      return
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      void openMenu(total - 1)
+    }
     return
   }
-  open.value = !open.value
-  if (open.value) openedAt = performance.now()
+
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    close(true)
+    return
+  }
+  if (event.key === 'Tab') {
+    close(false)
+    return
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    activeIndex.value = (activeIndex.value + 1) % total
+    scrollActiveIntoView()
+    return
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    activeIndex.value = (activeIndex.value - 1 + total) % total
+    scrollActiveIntoView()
+    return
+  }
+  if (event.key === 'Home') {
+    event.preventDefault()
+    activeIndex.value = 0
+    scrollActiveIntoView()
+    return
+  }
+  if (event.key === 'End') {
+    event.preventDefault()
+    activeIndex.value = total - 1
+    scrollActiveIntoView()
+    return
+  }
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault()
+    const option = allOptions.value[activeIndex.value]
+    if (option) choose(option.value, true)
+  }
 }
 
-function onPointerDown(event: PointerEvent) {
+function onDocumentPointerDown(event: PointerEvent) {
   if (!open.value) return
   const target = event.target as Node | null
   if (menuRef.value && target && !menuRef.value.contains(target)) {
-    open.value = false
+    close(false)
   }
 }
 
@@ -56,398 +177,324 @@ function onUserScroll(event: Event) {
   const target = event.target as Node | null
   if (target && menuRef.value?.contains(target)) return
   if (performance.now() - openedAt < 300) return
-  open.value = false
+  close(false)
+}
+
+function onViewportResize() {
+  if (open.value) updateMenuAlignment()
 }
 
 function onVisibilityChange() {
   if (document.visibilityState === 'hidden') {
-    open.value = false
-    mobileCollapsed.value = true
+    close(false)
   }
 }
 
+defineExpose({
+  collapse: () => close(false),
+})
+
+watch(model, syncActiveToSelected, { immediate: true })
+
 onMounted(() => {
-  document.addEventListener('pointerdown', onPointerDown, true)
+  document.addEventListener('pointerdown', onDocumentPointerDown, true)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('resize', onViewportResize)
   window.addEventListener('wheel', onUserScroll, { passive: true, capture: true })
   window.addEventListener('touchmove', onUserScroll, { passive: true, capture: true })
 })
 
-onUnmounted(() => {
-  document.removeEventListener('pointerdown', onPointerDown, true)
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onDocumentPointerDown, true)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('resize', onViewportResize)
   window.removeEventListener('wheel', onUserScroll, { capture: true })
   window.removeEventListener('touchmove', onUserScroll, { capture: true })
 })
 </script>
 
 <template>
-  <div ref="menuRef" class="expiry-menu" :class="{ 'mobile-collapsed': mobileCollapsed }" data-testid="expiry-menu">
+  <div ref="menuRef" class="expiry-menu" :class="{ open, 'is-never': isNeverSelected }" data-testid="expiry-menu">
     <button
-      class="expiry-mobile-toggle"
+      :id="triggerId"
+      ref="triggerRef"
+      class="expiry-trigger"
       type="button"
-      aria-label="Show expiry options"
-      data-testid="expiry-mobile-toggle"
-      @click="expandMobile"
+      aria-haspopup="listbox"
+      :aria-expanded="open"
+      :aria-controls="listboxId"
+      :aria-activedescendant="activeDescendantId"
+      :aria-label="`Retention: ${selected.label}`"
+      data-testid="expiry-trigger"
+      @click="toggleMenu"
+      @keydown="onKeydown"
     >
-      <span>{{ selected.label }}</span>
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <polyline points="18 15 12 9 6 15"/>
+      <svg class="expiry-clock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9" />
+        <polyline points="12 7 12 12 15.5 14" />
+      </svg>
+      <span v-if="isNeverSelected" class="expiry-never-dot" aria-hidden="true" />
+      <span class="expiry-value">{{ selected.label }}</span>
+      <svg class="expiry-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="6 9 12 15 18 9" />
       </svg>
     </button>
 
-    <div class="expiry-panel" data-testid="expiry-panel">
-      <div class="expiry-panel-top">
-        <div class="expiry-headings">
-          <div class="expiry-label">Keep for · max {{ maxExpiryDays }} days</div>
-          <div class="expiry-tip">To use Forever, hold <kbd>Shift</kbd> and click.</div>
-        </div>
+    <Transition name="dropdown-fade">
+      <div
+        v-if="open"
+        :id="listboxId"
+        ref="listboxRef"
+        class="expiry-options"
+        :class="{ 'align-right': alignRight }"
+        role="listbox"
+        aria-label="Retention"
+        :aria-activedescendant="activeDescendantId"
+        data-testid="expiry-options"
+        @keydown="onKeydown"
+      >
         <button
-          class="expiry-collapse"
+          v-for="(option, index) in boundedOptions"
+          :id="optionId(index)"
+          :key="option.value"
           type="button"
-          aria-label="Hide expiry options"
-          data-testid="expiry-collapse"
-          @click="collapseMobile"
+          role="option"
+          tabindex="-1"
+          class="expiry-option"
+          :class="{ active: option.value === model, focused: index === activeIndex }"
+          :aria-selected="option.value === model"
+          :data-testid="`expiry-option-${option.value}`"
+          @mouseenter="activeIndex = index"
+          @focus="activeIndex = index"
+          @click="choose(option.value, true)"
         >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polyline points="6 9 12 15 18 9"/>
+          <span class="expiry-option-label">{{ option.label }}</span>
+          <svg v-if="option.value === model" class="expiry-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="20 6 9 17 4 12" />
+          </svg>
+        </button>
+
+        <div v-if="foreverOption" class="expiry-divider" role="separator" aria-hidden="true" />
+
+        <button
+          v-if="foreverOption"
+          :id="optionId(boundedOptions.length)"
+          type="button"
+          role="option"
+          tabindex="-1"
+          class="expiry-option is-forever"
+          :class="{ active: foreverOption.value === model, focused: boundedOptions.length === activeIndex }"
+          :aria-selected="foreverOption.value === model"
+          data-testid="expiry-option-never"
+          @mouseenter="activeIndex = boundedOptions.length"
+          @focus="activeIndex = boundedOptions.length"
+          @click="choose(foreverOption.value, true)"
+        >
+          <span class="expiry-option-copy">
+            <span class="expiry-option-label">{{ foreverOption.label }}</span>
+            <span class="expiry-option-sub">No auto-delete</span>
+          </span>
+          <svg v-if="foreverOption.value === model" class="expiry-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="20 6 9 17 4 12" />
           </svg>
         </button>
       </div>
-      <button
-        class="expiry-trigger"
-        type="button"
-        aria-haspopup="listbox"
-        :aria-expanded="open"
-        data-testid="expiry-trigger"
-        @click.stop="onTriggerClick"
-      >
-        <span class="expiry-value">{{ selected.label }}</span>
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="6 9 12 15 18 9"/>
-        </svg>
-      </button>
-
-      <Transition name="expiry-options-fade">
-        <div v-if="open" class="expiry-options" role="listbox" data-testid="expiry-options">
-          <button
-            v-for="option in visibleOptions"
-            :key="option.value"
-            type="button"
-            role="option"
-            :aria-selected="option.value === selectedValue"
-            :class="{ active: option.value === selectedValue, danger: option.danger }"
-            :data-testid="`expiry-option-${option.value}`"
-            @click="choose(option.value)"
-          >
-            <span class="option-dot"></span>
-            {{ option.label }}
-          </button>
-        </div>
-      </Transition>
-    </div>
+    </Transition>
   </div>
 </template>
 
 <style scoped>
 .expiry-menu {
   position: relative;
-  z-index: 60;
-  width: 100%;
-}
-.expiry-mobile-toggle,
-.expiry-collapse {
-  display: none;
-}
-.expiry-panel {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-4);
-  width: 100%;
-  min-height: 58px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4);
-  box-shadow: var(--shadow-sm);
-  animation: expiry-panel-in 260ms var(--ease-out) both;
-}
-@keyframes expiry-panel-in {
-  from { opacity: 0; transform: translateY(-6px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-.expiry-panel-top {
-  min-width: 0;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  flex: 1 1 auto;
+  z-index: 40;
 }
-.expiry-headings {
-  min-width: 0;
-  display: grid;
-  gap: var(--space-1);
-}
-.expiry-label {
-  color: var(--accent-h);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  line-height: var(--lh-tight);
-  text-transform: none;
-}
-.expiry-tip {
-  color: var(--text2);
-  font-size: var(--fs-xs);
-  line-height: var(--lh-body);
-}
-.expiry-tip kbd {
-  border: 1px solid color-mix(in srgb, var(--border2) 84%, transparent);
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--bg2) 78%, transparent);
-  color: var(--text2);
-  font-size: 10px;
-  line-height: 1;
-  padding: 1px 5px 2px;
-}
+
 .expiry-trigger {
-  flex: 0 0 184px;
-  min-height: 40px;
-  border: 1px solid color-mix(in srgb, var(--border2) 90%, transparent);
-  border-radius: var(--radius-sm);
-  background: var(--bg2);
-  color: var(--text);
-  display: flex;
+  height: 36px;
+  min-height: 36px;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: 0 var(--space-3) 0 var(--space-4);
-  transition: border-color var(--duration-fast) var(--ease-out), background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+  gap: 7px;
+  padding: 0 10px 0 11px;
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-sm);
+  background: var(--bg1);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  line-height: 1;
+  transition:
+    border-color var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
 }
+
 .expiry-trigger:hover,
-.expiry-trigger[aria-expanded="true"] {
-  border-color: color-mix(in srgb, var(--accent) 58%, var(--border2));
+.expiry-menu.open .expiry-trigger {
+  border-color: var(--input-border);
+  background: var(--surface2);
 }
-.expiry-trigger svg {
-  flex: 0 0 auto;
+
+.expiry-menu.is-never .expiry-trigger {
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--border2));
+}
+
+.expiry-clock-icon {
+  flex: none;
   color: var(--text2);
 }
+
+.expiry-menu.is-never .expiry-clock-icon {
+  color: var(--amber);
+}
+
+.expiry-never-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--amber);
+}
+
 .expiry-value {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text);
-  font-size: var(--fs-body);
-  font-weight: 500;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.expiry-chevron {
+  flex: none;
+  color: var(--text3);
+  margin-left: 2px;
+  transition: transform var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+
+.expiry-menu.open .expiry-chevron {
+  transform: rotate(180deg);
+  color: var(--text2);
+}
+
 .expiry-options {
   position: absolute;
-  /* Anchor to the trigger row, rather than the full panel.  The panel also
-     contains the helper copy, so using 100% left an unnecessary visual gap. */
-  top: 60px;
-  right: 12px;
-  z-index: 70;
-  width: 184px;
-  border: 1px solid color-mix(in srgb, var(--border2) 88%, transparent);
+  top: calc(100% + 6px);
+  left: 0;
+  right: auto;
+  z-index: 80;
+  min-width: max(100%, 212px);
+  max-width: calc(100vw - 24px);
+  max-height: min(320px, calc(100dvh - 24px));
+  overflow-y: auto;
+  padding: 5px;
+  display: grid;
+  gap: 2px;
+  border: 1px solid var(--border2);
   border-radius: var(--radius-md);
-  background: var(--surface);
-  padding: var(--space-2);
-  box-shadow: var(--shadow-md);
+  background: var(--bg1);
+  box-shadow: var(--shadow-md), var(--card-inset);
 }
-.expiry-options-fade-enter-active {
-  transition: opacity 240ms var(--ease-out), transform 240ms var(--ease-out);
+
+.expiry-options.align-right {
+  left: auto;
+  right: 0;
 }
-.expiry-options-fade-leave-active {
-  transition: none;
-}
-.expiry-options-fade-enter-from,
-.expiry-options-fade-leave-to {
-  opacity: 0;
-  transform: translateY(-10px);
-}
-@media (prefers-reduced-motion: reduce) {
-  .expiry-panel,
-  .expiry-options-fade-enter-active {
-    transition: none;
-  }
-}
-.expiry-options button {
-  position: relative;
+
+.expiry-option {
   width: 100%;
   min-height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text2);
-  text-align: left;
-  padding: var(--space-2) var(--space-3);
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
   font-size: var(--fs-sm);
-  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+  font-weight: 500;
+  text-align: left;
+  transition:
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out);
 }
-.expiry-options button:hover,
-.expiry-options button.active {
-  background: color-mix(in srgb, var(--bg2) 86%, transparent);
+
+.expiry-option:hover,
+.expiry-option.focused {
+  background: var(--surface2);
   color: var(--text);
 }
-.option-dot {
-  display: none;
-  width: 7px;
-  height: 7px;
-  border: 1px solid var(--text2);
-  border-radius: 50%;
-  background: var(--bg1);
-}
-.expiry-options button.active .option-dot {
-  border-color: var(--accent);
-  background: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
-}
-.expiry-options button.active::after {
-  content: "✓";
-  margin-left: auto;
-  color: var(--accent);
-  font-size: 13px;
+
+.expiry-option.active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  color: var(--text);
   font-weight: 600;
 }
-.expiry-options button.danger .option-dot {
-  border-color: var(--red);
+
+.expiry-check {
+  flex: none;
+  color: var(--accent);
 }
-.expiry-options button.danger:hover,
-.expiry-options button.danger.active {
-  background: var(--danger-bg);
-  color: var(--red-h);
+
+.expiry-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 2px;
 }
-@media (max-width: 600px) {
-  .expiry-menu {
-    width: 100%;
-  }
-  .expiry-menu.mobile-collapsed {
-    width: auto;
-    align-self: flex-start;
-    padding: 0;
-    border-color: var(--border);
-    background: transparent;
-    box-shadow: none;
-  }
-  .expiry-mobile-toggle {
-    border: 1px solid var(--border2);
-    background: var(--bg1);
-    color: var(--text2);
-    display: none;
-    align-items: center;
-    gap: var(--space-2);
-    min-height: 34px;
-    padding: var(--space-2);
-    box-shadow: 0 8px 24px var(--shadow);
-    transition: color var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
-  }
-  .expiry-mobile-toggle:hover {
-    color: var(--text);
-    border-color: var(--border2);
-  }
-  .expiry-menu.mobile-collapsed .expiry-mobile-toggle {
-    display: inline-flex;
-  }
-  .expiry-panel {
-    display: block;
-    min-height: auto;
-    max-height: 220px;
-    /* Keep the listbox reachable below the trigger on touch screens.  The
-       old clipped panel made the control look like it did nothing when the
-       options were actually rendered outside the panel's bounds. */
-    overflow: visible;
-    border-radius: var(--radius-md);
-    background: var(--bg1);
-    padding: var(--space-2);
-    box-shadow: 0 8px 24px var(--shadow);
-    backdrop-filter: none;
-    opacity: 1;
-    transition: max-height 220ms var(--ease-out), opacity 180ms var(--ease-out), padding 220ms var(--ease-out), border-color 220ms var(--ease-out);
-  }
-  .expiry-menu.mobile-collapsed .expiry-panel {
-    display: none;
-    max-height: 0;
-    padding-top: 0;
-    padding-bottom: 0;
-    border-width: 0;
-    border-color: transparent;
-    opacity: 0;
-    visibility: hidden;
-    pointer-events: none;
-  }
-  .expiry-panel-top {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: var(--space-2);
-    margin-bottom: 5px;
-  }
+
+.expiry-option.is-forever {
+  min-height: 44px;
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber-bg) 35%, transparent);
+}
+
+.expiry-option.is-forever:hover,
+.expiry-option.is-forever.focused {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
+.expiry-option.is-forever.active {
+  background: var(--amber-bg);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.expiry-option.is-forever .expiry-check {
+  color: var(--amber);
+}
+
+.expiry-option-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.expiry-option-label {
+  line-height: 1.25;
+}
+
+.expiry-option-sub {
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  color: var(--text2);
+  line-height: 1.2;
+}
+
+@media (max-width: 640px) {
   .expiry-trigger {
-    width: 100%;
-    min-height: auto;
-    flex: 0 1 auto;
-    border-radius: var(--radius-sm);
-    padding: var(--space-2);
+    height: auto;
+    min-height: 40px;
+    padding: 0 12px;
   }
-  .expiry-options {
-    top: calc(100% + 4px);
-    left: 0;
-    right: 0;
-    width: auto;
-    border-radius: var(--radius-md);
+
+  .expiry-option {
+    min-height: 40px;
   }
-  .expiry-label {
-    margin-bottom: 0;
-  }
-  .expiry-tip {
-    margin-bottom: 0;
-    max-width: 140px;
-  }
-  .expiry-collapse {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid var(--border);
-    background: transparent;
-    color: var(--text2);
-    min-width: 28px;
-    min-height: 24px;
-    padding: var(--space-1) var(--space-2);
-    transition: color var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
-  }
-  .expiry-collapse:hover {
-    color: var(--text);
-    border-color: var(--border2);
-  }
-  .expiry-collapse:active {
-    transform: scale(0.92);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .expiry-panel {
-    transition: none;
-  }
-}
-@media (min-width: 601px) {
-  .expiry-panel {
-    align-items: center;
-    min-height: 84px;
-  }
-  .expiry-label {
-    font-size: var(--fs-sm);
-    letter-spacing: 0.15em;
-  }
-  .expiry-tip {
-    font-size: var(--fs-sm);
-  }
-  .expiry-tip kbd {
-    font-size: var(--fs-xs);
-    padding: 2px 6px 3px;
+
+  .expiry-option.is-forever {
+    min-height: 48px;
   }
 }
 </style>

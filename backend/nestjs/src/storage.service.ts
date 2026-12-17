@@ -1,10 +1,11 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, join, relative, resolve } from 'node:path'
 import { ConfigService, type RandomUrlConfig } from './config.service.js'
 import { apiError } from './errors.js'
 import { AuthService } from './auth.service.js'
+import { validateRedirectTarget } from './safe-http.js'
 import { sha256File, tempDirName } from './temp-files.js'
 
 export type UploadMetadata = { keep_file_name: boolean; original_name: string; uploader: string; source: string; password_salt?: string }
@@ -43,12 +44,14 @@ function randomName(config: RandomUrlConfig): string {
     return Array.from(bytes, byte => alphabet[byte % alphabet.length]).join('')
   }
   const words = ['amber', 'cedar', 'cobalt', 'crimson', 'maple', 'meadow', 'north', 'orbit', 'river', 'silver', 'violet', 'winter']
-  return Array.from({ length: config.words ?? 2 }, () => words[Math.floor(Math.random() * words.length)]).join(config.separator ?? '-')
+  return Array.from({ length: config.words ?? 2 }, () => words[randomInt(words.length)]).join(config.separator ?? '-')
 }
 
 function safeChild(root: string, name: string): string {
   const clean = basename(name)
-  if (!clean || clean === '.' || clean === '..' || clean !== name || name.includes('\0') || name.includes('\\')) throw apiError(400, 'invalid filename')
+  if (!clean || clean === '.' || clean === '..' || clean.startsWith('.') || clean !== name || name.includes('\0') || name.includes('\\') || /[\u0000-\u001f\u007f]/.test(name)) {
+    throw apiError(400, 'invalid filename')
+  }
   const resolvedRoot = resolve(root)
   const candidate = resolve(resolvedRoot, clean)
   if (relative(resolvedRoot, candidate).startsWith('..')) throw apiError(400, 'invalid filename')
@@ -68,15 +71,22 @@ function mimeFromName(name: string): string {
 @Injectable()
 export class StorageService implements OnModuleInit, OnModuleDestroy {
   private readonly root: string
+  private readonly ensuredDirs = new Set<string>()
   private cleanupTimer?: ReturnType<typeof setInterval>
 
   constructor(private readonly config: ConfigService, private readonly auth: AuthService) {
     this.root = resolve(config.value.uploadPath)
-    mkdirSync(this.root, { recursive: true })
-    for (const directory of ['', 'url', 'oneshot', 'oneshot_url']) mkdirSync(join(this.root, directory), { recursive: true })
+    this.ensureDir(this.root)
+    for (const directory of ['', 'url', 'oneshot', 'oneshot_url']) this.ensureDir(join(this.root, directory))
     // Anything still here was abandoned by a previous process.
     rmSync(this.tempRoot, { recursive: true, force: true })
     mkdirSync(this.tempRoot, { recursive: true })
+  }
+
+  private ensureDir(directory: string) {
+    if (this.ensuredDirs.has(directory)) return
+    mkdirSync(directory, { recursive: true })
+    this.ensuredDirs.add(directory)
   }
 
   get uploadRoot() { return this.root }
@@ -113,8 +123,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
 
   rootForToken(token?: string): string {
     const root = token ? join(this.root, this.auth.tokenDirectory(token)) : this.root
-    mkdirSync(root, { recursive: true })
-    for (const directory of ['', 'url', 'oneshot', 'oneshot_url']) mkdirSync(join(root, directory), { recursive: true })
+    for (const directory of ['', 'url', 'oneshot', 'oneshot_url']) this.ensureDir(join(root, directory))
     return root
   }
 
@@ -147,7 +156,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
 
   writeMetadata(root: string, storedName: string, metadata: UploadMetadata) {
     if (!metadata.keep_file_name && !metadata.uploader.trim() && !metadata.source.trim() && !metadata.password_salt?.trim()) return
-    mkdirSync(join(root, '.rpmeta'), { recursive: true })
+    this.ensureDir(join(root, '.rpmeta'))
     const body = {
       display_name: metadata.keep_file_name && metadata.original_name.trim() ? metadata.original_name.trim() : undefined,
       uploader: metadata.uploader.trim() || undefined,
@@ -157,47 +166,68 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     writeFileSync(this.metadataPath(root, storedName), JSON.stringify(body))
   }
 
-  readMetadata(root: string, name: string): any | undefined {
-    const parse = (value: string) => {
-      const metadata = JSON.parse(value)
-      if (metadata && metadata.password_salt == null && typeof metadata.passwordSalt === 'string') {
-        metadata.password_salt = metadata.passwordSalt
-      }
-      return metadata
+  private parseMetadataJson(value: string) {
+    const metadata = JSON.parse(value)
+    if (metadata && metadata.password_salt == null && typeof metadata.passwordSalt === 'string') {
+      metadata.password_salt = metadata.passwordSalt
     }
+    return metadata
+  }
+
+  readMetadata(root: string, name: string): any | undefined {
     const candidates = [name, stripExpiry(name)]
     for (const candidate of candidates) {
-      try { return parse(readFileSync(this.metadataPath(root, candidate), 'utf8')) } catch { /* try the next compatible sidecar name */ }
+      try { return this.parseMetadataJson(readFileSync(this.metadataPath(root, candidate), 'utf8')) } catch { /* try the next compatible sidecar name */ }
     }
     try {
       const prefix = `${stripExpiry(name)}.`
       const sidecar = readdirSync(join(root, '.rpmeta')).find(entry => entry.startsWith(prefix) && entry.endsWith('.json'))
-      if (sidecar) return parse(readFileSync(join(root, '.rpmeta', sidecar), 'utf8'))
+      if (sidecar) return this.parseMetadataJson(readFileSync(join(root, '.rpmeta', sidecar), 'utf8'))
     } catch { /* metadata is optional */ }
     return undefined
   }
 
+  private isBlacklistedName(name: string): boolean {
+    const blacklist = this.config.value.mimeBlacklist
+    if (!blacklist.length) return false
+    return blacklist.includes(this.contentType(name)) || blacklist.includes(mimeFromName(name))
+  }
+
   async store(type: 'file' | 'remote' | 'oneshot' | 'url' | 'oneshot_url', input: Buffer | string | { path: string }, originalName: string, expiry: number | undefined, headerName: string | undefined, metadata: UploadMetadata, token?: string): Promise<StoredFile> {
+    let sanitizedHeader: string | undefined
+    if (headerName !== undefined) {
+      const trimmed = headerName.trim()
+      if (!trimmed || trimmed.startsWith('.') || trimmed.includes('/') || trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+        throw apiError(400, 'invalid filename')
+      }
+      sanitizedHeader = trimmed
+    }
     const root = this.rootForToken(token)
     const directory = type === 'file' || type === 'remote' ? root : join(root, type)
-    mkdirSync(directory, { recursive: true })
+    this.ensureDir(directory)
     const source = typeof input === 'object' && !Buffer.isBuffer(input) ? input.path : undefined
-    const data = source == null ? Buffer.from(input as Buffer | string) : undefined
+    let data = source == null ? Buffer.from(input as Buffer | string) : undefined
     const size = data?.length ?? statSync(source as string).size
-    const guessedMime = mimeFromName(originalName)
-    if (this.config.value.mimeBlacklist.includes(guessedMime)) throw apiError(415, 'this file type is not permitted')
+    if (this.isBlacklistedName(originalName)) throw apiError(415, 'this file type is not permitted')
     if (size === 0) throw apiError(400, 'invalid file size')
     const limit = this.auth.fileSizeLimit()
     if (limit != null && size > limit) throw apiError(413, 'file exceeds the configured file size limit')
     if (this.config.value.maxContentLength && size > this.config.value.maxContentLength) throw apiError(413, 'payload too large')
     if ((type === 'url' || type === 'oneshot_url') && size > maxLinkBytes) throw apiError(413, 'url is too long')
+    if (type === 'url' || type === 'oneshot_url') {
+      const rawUrl = (data ?? readFileSync(source as string)).toString('utf8')
+      const validUrl = validateRedirectTarget(rawUrl)
+      if (data != null) data = Buffer.from(validUrl, 'utf8')
+      else writeFileSync(source as string, validUrl, 'utf8')
+    }
     if (type === 'remote' && !this.config.value.duplicateFiles && expiry == null) {
       const existing = await this.findDuplicate(data ?? (source as string), size)
       if (existing) return { fileName: stripExpiry(existing.name), storedName: existing.name, root: existing.root, path: existing.path, size }
     }
     if (this.config.value.maxUploadDirSize != null && this.directorySize(this.root) + size > this.config.value.maxUploadDirSize) throw apiError(507, 'upload directory size limit exceeded')
-    let name = type === 'url' || type === 'oneshot_url' ? (headerName || (this.config.value.randomUrl ? randomName(this.config.value.randomUrl) : type)) : this.applyNameRules(headerName || originalName)
-    if (headerName) name = basename(headerName)
+    let name = type === 'url' || type === 'oneshot_url' ? (sanitizedHeader || (this.config.value.randomUrl ? randomName(this.config.value.randomUrl) : type)) : this.applyNameRules(sanitizedHeader || originalName)
+    if (sanitizedHeader) name = sanitizedHeader
+    if (this.isBlacklistedName(name)) throw apiError(415, 'this file type is not permitted')
     const path = safeChild(directory, name)
     if (existsSync(path) && !expiry) throw apiError(409, 'file already exists')
     const storedName = expiry ? `${name}.${expiry}` : name
@@ -234,8 +264,8 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   }
 
   locate(requested: string, token?: string): LocatedFile {
-    const clean = decodeURIComponent(requested).replace(/^\/+/, '')
-    if (!clean || clean.includes('/') || clean.includes('\\')) throw apiError(404, 'file is not found or expired :(')
+    const clean = requested.replace(/^\/+/, '')
+    if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) throw apiError(404, 'file is not found or expired :(')
     const roots = token ? [this.rootForToken(token)] : [this.root]
     if (!token) {
       for (const entry of readdirSync(this.root, { withFileTypes: true })) if (entry.isDirectory() && !hiddenDirs.has(entry.name)) roots.push(join(this.root, entry.name))
@@ -260,18 +290,21 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   }
 
   resolveToken(token: string): { fileName: string; rawPath: string; uploader?: string; located: LocatedFile } {
-    const clean = decodeURIComponent(token).replace(/^\/+/, '')
-    if (!clean || clean.includes('/')) throw apiError(404, 'file is not found or expired :(')
+    const clean = token.replace(/^\/+/, '')
+    if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) throw apiError(404, 'file is not found or expired :(')
     const matches: Array<{ located: LocatedFile; owner?: string }> = []
     const roots = [this.root]
     for (const entry of readdirSync(this.root, { withFileTypes: true })) if (entry.isDirectory() && !hiddenDirs.has(entry.name)) roots.push(join(this.root, entry.name))
     for (const root of roots) {
       for (const directory of [root, join(root, 'url'), join(root, 'oneshot'), join(root, 'oneshot_url')]) {
         if (!existsSync(directory)) continue
-        for (const name of readdirSync(directory)) if ((stripExpiry(name) === clean || stripExpiry(name).split('.')[0] === clean) && (!expiryFromName(name) || (expiryFromName(name) as number) > Date.now())) {
-          const located: LocatedFile = { path: join(directory, name), root, name, kind: directory.endsWith('/url') ? 'url' : directory.endsWith('/oneshot') ? 'oneshot' : directory.endsWith('/oneshot_url') ? 'oneshot_url' : 'file' }
-          const ownerToken = root === this.root ? undefined : Buffer.from(root.split('/').pop()!, 'base64url').toString()
-          matches.push({ located, owner: ownerToken ? this.auth.userByToken(ownerToken)?.username : undefined })
+        for (const name of readdirSync(directory)) {
+          if (name.startsWith('.')) continue
+          if ((stripExpiry(name) === clean || stripExpiry(name).split('.')[0] === clean) && (!expiryFromName(name) || (expiryFromName(name) as number) > Date.now())) {
+            const located: LocatedFile = { path: join(directory, name), root, name, kind: directory.endsWith('/url') ? 'url' : directory.endsWith('/oneshot') ? 'oneshot' : directory.endsWith('/oneshot_url') ? 'oneshot_url' : 'file' }
+            const ownerToken = root === this.root ? undefined : Buffer.from(root.split('/').pop()!, 'base64url').toString()
+            matches.push({ located, owner: ownerToken ? this.auth.userByToken(ownerToken)?.username : undefined })
+          }
         }
       }
     }
@@ -296,6 +329,24 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     try { unlinkSync(sidecar) } catch { /* metadata is optional */ }
   }
 
+  removeAdminFile(filePath: string): number {
+    let size = 0
+    try {
+      const stat = statSync(filePath)
+      if (!stat.isFile()) return 0
+      size = stat.size
+      unlinkSync(filePath)
+    } catch {
+      return 0
+    }
+    const relativePath = relative(this.root, filePath).replaceAll('\\', '/')
+    const first = relativePath.split('/')[0]
+    const isRootStore = first === relativePath || ['url', 'oneshot', 'oneshot_url'].includes(first)
+    const storeRoot = isRootStore ? this.root : join(this.root, first)
+    try { unlinkSync(this.metadataPath(storeRoot, basename(filePath))) } catch { /* metadata is optional */ }
+    return size
+  }
+
   expiresAt(name: string) { return expiryFromName(name) }
   metadataFor(located: LocatedFile) { return this.readMetadata(located.root, located.name) }
   fileStat(located: LocatedFile) { return statSync(located.path) }
@@ -304,12 +355,46 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   restoreOneshot(located: LocatedFile) { renameSync(`${located.path}.consumed`, located.path) }
   listFiles(root: string) {
     const rows: any[] = []
+    const metaDir = join(root, '.rpmeta')
+    let metaFiles: Set<string> | undefined
+    let metaFileList: string[] | undefined
+    try {
+      metaFileList = readdirSync(metaDir)
+      metaFiles = new Set(metaFileList)
+    } catch {
+      metaFiles = undefined
+    }
     for (const entry of readdirSync(root, { withFileTypes: true })) {
       if (!entry.isFile() || entry.name.startsWith('.')) continue
       const expiry = expiryFromName(entry.name)
       if (expiry && expiry <= Date.now()) continue
-      const stat = statSync(join(root, entry.name))
-      rows.push({ file_name: stripExpiry(entry.name), file_size: stat.size, creation_date_utc: utcSeconds(stat.birthtimeMs), expires_at_utc: expiry ? utcSeconds(expiry) : null })
+      let stat: ReturnType<typeof statSync>
+      try { stat = statSync(join(root, entry.name)) } catch { continue }
+      const fileName = stripExpiry(entry.name)
+      let meta: any
+      if (metaFiles) {
+        const direct = `${entry.name.replaceAll('/', '_')}.json`
+        const stripped = `${fileName.replaceAll('/', '_')}.json`
+        const sidecarName = metaFiles.has(direct)
+          ? direct
+          : metaFiles.has(stripped)
+            ? stripped
+            : metaFileList?.find(item => item.startsWith(`${fileName}.`) && item.endsWith('.json'))
+        if (sidecarName) {
+          try { meta = this.parseMetadataJson(readFileSync(join(metaDir, sidecarName), 'utf8')) } catch { /* metadata is optional */ }
+        }
+      }
+      const displayName = meta?.display_name ?? null
+      rows.push({
+        file_name: fileName,
+        file_size: stat.size,
+        creation_date_utc: utcSeconds(stat.birthtimeMs),
+        expires_at_utc: expiry ? utcSeconds(expiry) : null,
+        display_name: displayName,
+        source: meta?.source ?? null,
+        mime_type: this.contentType(displayName ?? fileName),
+        password_salt: meta?.password_salt ?? meta?.passwordSalt ?? null,
+      })
     }
     return rows
   }

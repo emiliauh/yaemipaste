@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { encodeFileToken, publicDownloadFileUrl, resolveFileName } from '../lib/api'
+import { startDirectDownload } from '../lib/filePayload'
 import { usePublicSettings } from '../lib/publicSettings'
 
 const route = useRoute()
@@ -8,7 +10,20 @@ const { refreshPublicSettings } = usePublicSettings()
 const fileKey = String(route.params.filekey ?? '')
 const filePart = fileKey.split('+')[0]
 
+const state = ref<'loading' | 'started' | 'error'>('loading')
+const errorMessage = ref('')
+const downloadHref = ref('')
+const downloadFileName = ref('')
+const previewPath = computed(() => (fileKey ? `/file/${encodeURIComponent(fileKey)}/preview` : '/files'))
+
 async function redirect() {
+  state.value = 'loading'
+  errorMessage.value = ''
+  if (!filePart) {
+    errorMessage.value = 'Missing file identifier.'
+    state.value = 'error'
+    return
+  }
   try {
     await refreshPublicSettings()
     const fileName = await resolveFileName(filePart)
@@ -17,21 +32,115 @@ async function redirect() {
       return
     }
     const rawUrl = publicDownloadFileUrl(fileName)
-    const previewUrl = `/file/${encodeFileToken(fileName)}/preview`
-    const link = document.createElement('a')
-    link.href = rawUrl
-    link.download = fileName
-    link.rel = 'noopener'
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => window.location.replace(previewUrl), 150)
-  } catch {
-    window.location.replace('/files')
+    downloadHref.value = rawUrl
+    downloadFileName.value = fileName
+    startDirectDownload(rawUrl)
+    state.value = 'started'
+  } catch (e: any) {
+    errorMessage.value = e?.message ?? 'Could not prepare this download.'
+    state.value = 'error'
   }
 }
 
-void redirect()
+onMounted(() => {
+  void redirect()
+})
 </script>
 
-<template></template>
+<template>
+  <main class="redirect-page">
+    <section class="card redirect-card">
+      <div v-if="state === 'loading'" class="redirect-status" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>Preparing download…</span>
+      </div>
+
+      <div v-else-if="state === 'started'" class="redirect-ready">
+        <h1>Download started</h1>
+        <p class="redirect-copy">If your browser did not begin downloading automatically, use the direct link below.</p>
+        <div class="redirect-actions">
+          <a class="btn-link btn-primary" :href="downloadHref" :download="downloadFileName">Download again</a>
+          <router-link :to="`/file/${encodeFileToken(downloadFileName)}/preview`" class="btn-link btn-secondary">
+            Open preview
+          </router-link>
+        </div>
+      </div>
+
+      <div v-else class="redirect-error" role="alert">
+        <h1>Download unavailable</h1>
+        <p>{{ errorMessage }}</p>
+        <div class="redirect-actions">
+          <router-link v-if="fileKey" :to="previewPath" class="btn-link btn-secondary">Back to preview</router-link>
+          <router-link to="/files" class="btn-link btn-ghost">Go to Files</router-link>
+        </div>
+      </div>
+    </section>
+  </main>
+</template>
+
+<style scoped>
+.redirect-page {
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+}
+.redirect-card {
+  width: min(460px, 100%);
+  text-align: center;
+  display: grid;
+  gap: var(--space-3);
+}
+.redirect-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  color: var(--text2);
+  font-size: var(--fs-sm);
+  padding: var(--space-2) 0;
+}
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.redirect-ready,
+.redirect-error {
+  display: grid;
+  gap: var(--space-3);
+}
+h1 {
+  color: var(--text);
+  font-size: var(--fs-h1);
+  line-height: var(--lh-tight);
+  font-weight: 600;
+}
+.redirect-copy,
+.redirect-error p {
+  color: var(--text2);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-body);
+}
+.redirect-error p {
+  color: var(--red);
+}
+.redirect-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.btn-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-sm);
+  text-decoration: none;
+}
+</style>

@@ -1,4 +1,14 @@
-import { BlobSpool, ENCRYPTED_PREFIX_BYTES, hasEncryptedMagic, verifyEncryptedPrefix } from './e2ee'
+import {
+  BlobSpool,
+  decryptStreamWithCryptoKey,
+  ENCRYPTED_PREFIX_BYTES,
+  hasEncryptedMagic,
+  verifyEncryptedPrefix,
+  type CryptoProgress,
+  type DecryptionResult,
+  type DecryptStreamOptions,
+  type EncryptedMetadata,
+} from './e2ee'
 
 // Only the magic is needed to recognise an encrypted payload.
 const SNIFF_BYTES = 16
@@ -157,6 +167,129 @@ export async function fetchEncryptedPayloadBlob(
   await verifyPrefixKey(prefix, key)
   return readFullPayload(url, prefix, init, onProgress)
 }
+
+/** Backward-compatible alias for `fetchEncryptedPayloadBlob`. */
+export const fetchEncryptedPayload = fetchEncryptedPayloadBlob
+
+export interface FetchAndDecryptOptions extends DecryptStreamOptions {
+  headers?: HeadersInit
+  requestInit?: RequestInit
+}
+
+function isAbortDomError(error: unknown): boolean {
+  return (error instanceof DOMException && error.name === 'AbortError')
+    || (typeof error === 'object' && error !== null && 'name' in error && (error as { name?: unknown }).name === 'AbortError')
+}
+
+function throwSignalIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return
+  if (typeof signal.throwIfAborted === 'function') signal.throwIfAborted()
+  throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+}
+
+/**
+ * Fetches and decrypts an encrypted file in a single streaming pass.
+ * Fires the first `fetch()` concurrently with `keyPromise` so PBKDF2 key
+ * derivation overlaps network TTFB, then streams straight into
+ * `decryptStreamWithCryptoKey()`.
+ */
+export async function fetchAndDecryptEncryptedFile(
+  urls: string[],
+  keyPromise: Promise<CryptoKey>,
+  options: FetchAndDecryptOptions = {},
+): Promise<DecryptionResult> {
+  const candidates = urls.filter((url, index, all) => Boolean(url) && all.indexOf(url) === index)
+  if (!candidates.length) throw new Error('Could not download encrypted payload')
+
+  throwSignalIfAborted(options.signal)
+
+  const init: RequestInit = {
+    cache: 'no-store',
+    ...options.requestInit,
+    headers: options.headers ?? options.requestInit?.headers,
+    signal: options.signal,
+  }
+
+  type FetchOutcome = { ok: true; response: Response } | { ok: false; error: unknown }
+  const attemptFetch = (url: string): Promise<FetchOutcome> =>
+    fetch(url, init).then(
+      (response) => ({ ok: true as const, response }),
+      (error) => ({ ok: false as const, error }),
+    )
+
+  const [firstFetchOutcome, keyOutcome] = await Promise.all([
+    attemptFetch(candidates[0]),
+    keyPromise.then(
+      (key) => ({ ok: true as const, key }),
+      (error) => ({ ok: false as const, error }),
+    ),
+  ])
+
+  if (!keyOutcome.ok) {
+    if (firstFetchOutcome.ok) void firstFetchOutcome.response.body?.cancel().catch(() => undefined)
+    throw keyOutcome.error
+  }
+
+  if (options.signal?.aborted) {
+    if (firstFetchOutcome.ok) void firstFetchOutcome.response.body?.cancel().catch(() => undefined)
+    throwSignalIfAborted(options.signal)
+  }
+
+  const key = keyOutcome.key
+  let sawNotFound = false
+  let sawHtmlPayload = false
+  let lastError: unknown = null
+
+  for (let index = 0; index < candidates.length; index += 1) {
+    const outcome = index === 0 ? firstFetchOutcome : await attemptFetch(candidates[index])
+    if (!outcome.ok) {
+      if (isAbortDomError(outcome.error)) throw outcome.error
+      lastError = outcome.error
+      continue
+    }
+
+    const { response } = outcome
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined)
+      if (response.status === 404) {
+        sawNotFound = true
+        continue
+      }
+      if (response.status === 401) throw new Error('Unauthorized')
+      if (response.status === 403) throw new Error('Access denied')
+      lastError = new Error(`Could not download encrypted payload (HTTP ${response.status})`)
+      continue
+    }
+
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+    if (contentType.includes('text/html')) {
+      void response.body?.cancel().catch(() => undefined)
+      sawHtmlPayload = true
+      continue
+    }
+    if (contentType.includes('application/json')) {
+      void response.body?.cancel().catch(() => undefined)
+      continue
+    }
+
+    return await decryptStreamWithCryptoKey(response, key, {
+      maxBytes: options.maxBytes,
+      maxPlaintextBytes: options.maxPlaintextBytes,
+      onHeader: options.onHeader,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+  }
+
+  if (sawNotFound) throw new Error('File not found or expired')
+  if (sawHtmlPayload) {
+    throw new Error('Could not load encrypted payload on this device. Try opening the same link in your browser.')
+  }
+  if (lastError instanceof Error) throw lastError
+  throw new Error('Could not download encrypted payload')
+}
+
+export type { CryptoProgress, DecryptionResult, DecryptStreamOptions, EncryptedMetadata }
 
 /**
  * Starts a streamed browser download in a hidden iframe. On a split API host a

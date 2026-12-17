@@ -3,37 +3,37 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   adminBulkDeleteUploads,
-  adminUploadContentUrl,
-  adminCreateRegistrationToken,
   adminClearRegistrationTokenHistory,
+  adminCreateRegistrationToken,
   adminCreateUser,
-  adminListRegistrationTokens,
-  adminRevokeRegistrationToken,
   adminCreateWebhook,
   adminDeleteUpload,
   adminDeleteUser,
   adminDeleteWebhook,
+  adminListRegistrationTokens,
   adminPurgeExpired,
   adminPurgeUserUploads,
+  adminRevokeRegistrationToken,
   adminRotateUserToken,
   adminTestWebhook,
-  adminUploads,
   adminUpdateSettings,
   adminUpdateUser,
   adminUpdateWebhook,
-  authLogout,
+  adminUploadContentUrl,
+  adminUploads,
   displayUploaderName,
+  fileUrl,
   formatBytes,
   formatGigabytes,
   formatTimestamp,
   getAuthUsername,
-  fileUrl,
+  isOnline,
   publicDownloadUrl,
   publicPreviewUrl,
   type AdminAuditEntry,
   type AdminDashboard,
-  type AdminSettings,
   type AdminRegistrationToken,
+  type AdminSettings,
   type AdminUpload,
   type AdminUser,
   type AdminWebhook,
@@ -41,85 +41,218 @@ import {
   type WebhookDelivery,
 } from '../lib/api'
 import ActionConfirmDialog from '../components/ActionConfirmDialog.vue'
-import FilePreview from '../components/FilePreview.vue'
-import { HOVER_PREVIEW_MAX_BYTES } from '../lib/filePayload'
-import LogoutConfirmDialog from '../components/LogoutConfirmDialog.vue'
-import CustomSelect, { type SelectOption } from '../components/CustomSelect.vue'
-import { useNotificationStore } from '../stores/notifications'
-import { usePublicSettings } from '../lib/publicSettings'
-import { loadAdminData, peekAdminData, updateCachedAdminUploads } from '../lib/adminData'
-import { applyAccent, applyLogo, DEFAULT_ACCENT, effectiveLogo, normalizeHex, presetInnerSvg, type BrandingLogo } from '../lib/branding'
 import AccentColorDialog from '../components/AccentColorDialog.vue'
+import CustomSelect, { type SelectOption } from '../components/CustomSelect.vue'
+import FilePreview from '../components/FilePreview.vue'
 import LogoDialog from '../components/LogoDialog.vue'
-import sharexLogoUrl from '../assets/sharex-logo-white-transparent.png'
+import ShareXBadge from '../components/ShareXBadge.vue'
+import StatusBadge, { type StatusVariant } from '../components/StatusBadge.vue'
+import { loadAdminScope, peekAdminScope, refreshAdminScopes, updateCachedAdminUploads, type AdminDataSnapshot, type AdminScope } from '../lib/adminData'
+import { applyAccent, applyLogo, DEFAULT_ACCENT, effectiveLogo, normalizeHex, presetInnerSvg, type BrandingLogo } from '../lib/branding'
+import { useDialogFocusTrap } from '../lib/dialogFocus'
+import { HOVER_PREVIEW_MAX_BYTES } from '../lib/filePayload'
+import { usePublicSettings } from '../lib/publicSettings'
+import { useShortcuts } from '../lib/shortcuts'
+import { useNotificationStore } from '../stores/notifications'
 
 const router = useRouter()
 const route = useRoute()
 const notifications = useNotificationStore()
 const tabs = ['Overview', 'Users', 'Uploads', 'Settings', 'Webhooks', 'Audit'] as const
 type AdminTab = typeof tabs[number]
-const ADMIN_UPLOAD_REFRESH_MS = 2_000
+
+const ADMIN_UPLOAD_REFRESH_MS = 20_000
+const VISIBILITY_REFRESH_COOLDOWN_MS = 30_000
+const HOVER_PREVIEW_DELAY_MS = 200
+const DEFAULT_WEBHOOK_EVENTS = 'file.uploaded,file.deleted'
+
 type ConfirmationRequest = {
   title: string
   message: string
   detail?: string
   confirmLabel: string
   success: string
+  scopes?: AdminScope[]
   work: () => Promise<unknown>
 }
+
 type UploadHoverPreview = {
   upload: AdminUpload
   x: number
   y: number
 }
 
+function tabToScope(target: AdminTab): AdminScope {
+  return target.toLowerCase() as AdminScope
+}
+
+function unitForBytes(bytes: number): 'MB' | 'GB' {
+  return bytes > 0 && bytes < 1024 ** 3 ? 'MB' : 'GB'
+}
+
+function createSettingsFormState(next: AdminSettings | undefined) {
+  return {
+    app_name: next?.app_name ?? 'yaemipaste',
+    public_title: next?.public_title ?? 'yaemipaste',
+    base_api_url: next?.base_api_url ?? '',
+    registration_enabled: next?.registration_enabled !== 'false',
+    file_size_limit_bytes: Number(next?.file_size_limit_bytes ?? 0) || 0,
+    file_size_limit_unlimited: next?.file_size_limit_unlimited === 'true',
+    upload_access_mode: next?.upload_access_mode === 'public' ? 'public' as const : 'private' as const,
+    passkeys_enabled: next?.passkeys_enabled === 'true',
+    turnstile_enabled: next?.turnstile_enabled === 'true',
+    turnstile_site_key: next?.turnstile_site_key ?? '',
+    // Secrets are intentionally write-only: never repopulate one from the API.
+    turnstile_secret_key: '',
+    accent_color: next?.accent_color ?? '',
+    logo_type: next?.logo_type ?? '',
+    logo_preset: next?.logo_preset ?? '',
+    branding_logo: next?.branding_logo ?? '',
+  }
+}
+
+const initialSnapshot = peekAdminScope()
+const initialLoadedScopes = new Set<AdminScope>()
+if (initialSnapshot.dashboard) initialLoadedScopes.add('overview')
+if (initialSnapshot.users) initialLoadedScopes.add('users')
+if (initialSnapshot.uploads) initialLoadedScopes.add('uploads')
+if (initialSnapshot.settings) initialLoadedScopes.add('settings')
+if (initialSnapshot.webhooks || initialSnapshot.deliveries) initialLoadedScopes.add('webhooks')
+if (initialSnapshot.audit) initialLoadedScopes.add('audit')
+
 const tab = ref<AdminTab>('Overview')
 const adminTabsScroll = ref<HTMLElement | null>(null)
 const adminTabsCanScrollLeft = ref(false)
 const adminTabsCanScrollRight = ref(false)
 const adminTabsHasOverflow = computed(() => adminTabsCanScrollLeft.value || adminTabsCanScrollRight.value)
+
+const loadedScopes = ref<Set<AdminScope>>(initialLoadedScopes)
+const loading = ref(false)
+const actionBusy = ref(false)
+const error = ref('')
+
+const dashboard = ref<AdminDashboard | null>(initialSnapshot.dashboard ?? null)
+const users = ref<AdminUser[]>(initialSnapshot.users ?? [])
+const uploads = ref<AdminUpload[]>(initialSnapshot.uploads ?? [])
+const selectedUploads = ref<Set<string>>(new Set())
+const settings = ref<AdminSettings>(initialSnapshot.settings ?? {})
+const webhooks = ref<AdminWebhook[]>(initialSnapshot.webhooks ?? [])
+const deliveries = ref<WebhookDelivery[]>(initialSnapshot.deliveries ?? [])
+const audit = ref<AdminAuditEntry[]>(initialSnapshot.audit ?? [])
+
 const confirmationRequest = ref<ConfirmationRequest | null>(null)
 const confirmationAcknowledged = ref(false)
 const confirmationBusy = ref(false)
+
 const tokenDialog = ref<{ username: string; token: string; kind: 'upload' | 'registration'; expiresAt: number | null } | null>(null)
+const tokenDialogRef = ref<HTMLElement | null>(null)
 const tokenCopied = ref(false)
 const copiedUploadPath = ref<string | null>(null)
 let copiedUploadTimer: ReturnType<typeof setTimeout> | null = null
+
 const createMode = ref<'user' | 'token'>('user')
 const newRegistrationToken = ref({ label: '', ttl_seconds: '86400' })
 const registrationTokens = ref<AdminRegistrationToken[]>([])
 const registrationTokensLoading = ref(false)
-const registrationExpiryOpen = ref(false)
-const registrationExpiryPicker = ref<HTMLElement | null>(null)
-let lastAdminMenuOpen = 0
-const registrationTokenExpiryOptions = [
-  { value: '3600', label: '1 hour' },
-  { value: '86400', label: '24 hours' },
-  { value: '604800', label: '7 days' },
-  { value: '2592000', label: '30 days' },
-  { value: '0', label: 'Never' },
+const registrationTokenExpiryOptions: SelectOption[] = [
+  { value: '3600', label: '1 hour', hint: 'Expires in 60 minutes' },
+  { value: '86400', label: '24 hours', hint: 'Default invitation window' },
+  { value: '604800', label: '7 days', hint: 'One week' },
+  { value: '2592000', label: '30 days', hint: 'One month' },
+  { value: '0', label: 'Never', hint: 'Until used or revoked' },
 ]
-const selectedRegistrationExpiry = computed(() => (
-  registrationTokenExpiryOptions.find((option) => option.value === newRegistrationToken.value.ttl_seconds)
-  ?? registrationTokenExpiryOptions[0]
-))
 const activeRegistrationTokenCount = computed(() => registrationTokens.value.filter((token) => token.status === 'available').length)
 const hasRegistrationTokenHistory = computed(() => registrationTokens.value.some((token) => token.status !== 'available'))
-const initialAdminData = peekAdminData()
-const loading = ref(!initialAdminData)
-const error = ref('')
-const dashboard = ref<AdminDashboard | null>(initialAdminData?.dashboard ?? null)
-const users = ref<AdminUser[]>(initialAdminData?.users ?? [])
-const uploads = ref<AdminUpload[]>(initialAdminData?.uploads ?? [])
-const selectedUploads = ref<Set<string>>(new Set())
-const settings = ref<AdminSettings>(initialAdminData?.settings ?? {})
-const webhooks = ref<AdminWebhook[]>(initialAdminData?.webhooks ?? [])
-const deliveries = ref<WebhookDelivery[]>(initialAdminData?.deliveries ?? [])
-const audit = ref<AdminAuditEntry[]>(initialAdminData?.audit ?? [])
+
+const newUser = ref({ username: '', password: '', upload_token: '', is_admin: false })
+const webhookForm = ref({ url: '', events: DEFAULT_WEBHOOK_EVENTS, secret: '', enabled: true })
+const editingWebhookId = ref<number | null>(null)
+const editWebhookForm = ref({ url: '', events: [] as string[], secret: '', enabled: true })
+
+const initialForm = createSettingsFormState(initialSnapshot.settings)
+const settingsForm = ref(initialForm)
+const settingsBaseline = ref(JSON.stringify(initialForm))
+const settingsDirty = computed(() => JSON.stringify(settingsForm.value) !== settingsBaseline.value)
+const fileSizeLimitUnit = ref<'MB' | 'GB'>(unitForBytes(initialForm.file_size_limit_bytes))
+
+const accentDialogOpen = ref(false)
+const logoDialogOpen = ref(false)
+const currentAccent = computed(() => normalizeHex(settingsForm.value.accent_color) ?? DEFAULT_ACCENT)
+const currentLogo = computed(() => effectiveLogo(settingsForm.value, null))
+
+const webhookEventOptions = [
+  { value: 'file.uploaded', label: 'File uploaded', description: 'When a new file or paste is stored.' },
+  { value: 'file.deleted', label: 'File deleted', description: 'When a file is removed manually or by cleanup.' },
+  { value: 'user.created', label: 'User created', description: 'When an account is created.' },
+  { value: 'user.deleted', label: 'User deleted', description: 'When an account is removed.' },
+]
+
+const filterText = ref('')
+const searchingUploads = ref(false)
+let searchIndicatorTimer: ReturnType<typeof setTimeout> | null = null
+const filterOwner = ref('')
+const filterExpired = ref<'all' | 'expired' | 'active'>('all')
+
+const auditSearch = ref('')
+const auditStatusFilter = ref<'all' | 'success' | 'failed'>('all')
+const auditStatusOptions: SelectOption[] = [
+  { value: 'all', label: 'All statuses', hint: 'Succeeded and failed' },
+  { value: 'success', label: 'Success', hint: 'Completed actions' },
+  { value: 'failed', label: 'Failed', hint: 'Rejected or errored' },
+]
+
+const PAGE_SIZE = 10
+const UPLOAD_PAGE_SIZES = [15, 30, 45] as const
+type UploadPageSize = typeof UPLOAD_PAGE_SIZES[number]
+const uploadsPageSize = ref<UploadPageSize>(15)
+const uploadsActionsOpen = ref(false)
+
+const uploadRowMenuOpen = ref<string | null>(null)
+const uploadRowMenuTrigger = ref<HTMLButtonElement | null>(null)
+const uploadRowMenuPanel = ref<HTMLElement | null>(null)
+const uploadRowMenuStyle = ref<Record<string, string>>({})
+
+const userRowMenuOpen = ref<string | null>(null)
+const userRowMenuTrigger = ref<HTMLButtonElement | null>(null)
+const userRowMenuPanel = ref<HTMLElement | null>(null)
+const userRowMenuStyle = ref<Record<string, string>>({})
+
+const usersTableScroll = ref<HTMLElement | null>(null)
+const uploadsTableScroll = ref<HTMLElement | null>(null)
+const previewUpload = ref<AdminUpload | null>(null)
+const hoverUploadPreview = ref<UploadHoverPreview | null>(null)
+const hoverImageLoading = ref(false)
+let hoverShowTimer: ReturnType<typeof setTimeout> | null = null
+const uploadHoverEnabled = typeof window !== 'undefined'
+  && window.matchMedia('(hover: hover) and (pointer: fine)').matches
+
 let refreshSequence = 0
 let uploadsRefreshSequence = 0
 let registrationTokensSequence = 0
 let uploadsRefreshTimer: ReturnType<typeof setInterval> | null = null
+let lastAdminMenuOpen = 0
+let lastVisibilityRefresh = 0
+
+const currentUser = getAuthUsername()
+const { refreshPublicSettings, appName } = usePublicSettings()
+
+useDialogFocusTrap({
+  open: computed(() => Boolean(tokenDialog.value)),
+  containerRef: tokenDialogRef,
+  onClose: () => { tokenDialog.value = null },
+})
+
+useShortcuts([
+  {
+    keys: 'Mod+S',
+    description: 'Save admin settings',
+    allowInInput: true,
+    when: () => tab.value === 'Settings' && !actionBusy.value && !confirmationRequest.value && !accentDialogOpen.value && !logoDialogOpen.value,
+    handler: () => {
+      if (settingsDirty.value) void saveSettings()
+    },
+  },
+])
 
 function tabFromRoute(): AdminTab {
   const section = String(route.params.section ?? '').toLowerCase()
@@ -143,39 +276,16 @@ function updateAdminTabsScrollState() {
 function scrollAdminTabs(direction: -1 | 1) {
   const element = adminTabsScroll.value
   if (!element) return
+  const reduceMotion = typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
   element.scrollBy({
     left: direction * Math.max(140, element.clientWidth * 0.7),
-    behavior: 'smooth',
+    behavior: reduceMotion ? 'auto' : 'smooth',
   })
 }
 
 watch(() => route.params.section, () => {
   tab.value = tabFromRoute()
 }, { immediate: true })
-
-const newUser = ref({ username: '', password: '', upload_token: '', is_admin: false })
-const webhookForm = ref({ url: '', events: 'file.uploaded,file.deleted', secret: '', enabled: true })
-const settingsForm = ref({
-  app_name: initialAdminData?.settings.app_name ?? '',
-  public_title: initialAdminData?.settings.public_title ?? '',
-  base_api_url: initialAdminData?.settings.base_api_url ?? '',
-  registration_enabled: initialAdminData?.settings.registration_enabled !== 'false',
-  file_size_limit_bytes: Number(initialAdminData?.settings.file_size_limit_bytes ?? 0) || 0,
-  file_size_limit_unlimited: initialAdminData?.settings.file_size_limit_unlimited === 'true',
-  upload_access_mode: initialAdminData?.settings.upload_access_mode === 'public' ? 'public' as const : 'private' as const,
-  passkeys_enabled: initialAdminData?.settings.passkeys_enabled === 'true',
-  turnstile_enabled: initialAdminData?.settings.turnstile_enabled === 'true',
-  turnstile_site_key: initialAdminData?.settings.turnstile_site_key ?? '',
-  turnstile_secret_key: '',
-  accent_color: initialAdminData?.settings.accent_color ?? '',
-  logo_type: initialAdminData?.settings.logo_type ?? '',
-  logo_preset: initialAdminData?.settings.logo_preset ?? '',
-  branding_logo: initialAdminData?.settings.branding_logo ?? '',
-})
-const accentDialogOpen = ref(false)
-const logoDialogOpen = ref(false)
-const currentAccent = computed(() => normalizeHex(settingsForm.value.accent_color) ?? DEFAULT_ACCENT)
-const currentLogo = computed(() => effectiveLogo(settingsForm.value, null))
 
 function openAccentDialog() { accentDialogOpen.value = true }
 function onAccentSave(hex: string) { settingsForm.value.accent_color = hex; accentDialogOpen.value = false }
@@ -188,40 +298,151 @@ function onLogoSave(logo: BrandingLogo) {
   logoDialogOpen.value = false
 }
 function onLogoCancel() { applyLogo(effectiveLogo(settingsForm.value, null)); logoDialogOpen.value = false }
-const turnstileSecretPlaceholder = computed(() => settings.value.turnstile_secret_configured === 'true'
-  ? '*****************'
-  : 'Enter a secret key')
-const webhookEventOptions = [
-  { value: 'file.uploaded', label: 'File uploaded', description: 'When a new file or paste is stored.' },
-  { value: 'file.deleted', label: 'File deleted', description: 'When a file is removed manually or by cleanup.' },
-  { value: 'user.created', label: 'User created', description: 'When an account is created.' },
-  { value: 'user.deleted', label: 'User deleted', description: 'When an account is removed.' },
-]
+
 function webhookEventLabel(event: string): string {
   return webhookEventOptions.find((option) => option.value === event)?.label
     ?? event.replace(/\./g, ' ')
 }
-const filterText = ref('')
-const searchingUploads = ref(false)
-let searchIndicatorTimer: ReturnType<typeof setTimeout> | null = null
-const filterOwner = ref('')
-const filterExpired = ref<'all' | 'expired' | 'active'>('all')
-const PAGE_SIZE = 10
-const UPLOAD_PAGE_SIZES = [15, 30, 45] as const
-type UploadPageSize = typeof UPLOAD_PAGE_SIZES[number]
-const uploadsPageSize = ref<UploadPageSize>(15)
-const uploadsActionsOpen = ref(false)
-const uploadRowMenuOpen = ref<string | null>(null)
-const userRowMenuOpen = ref<string | null>(null)
-const userRowMenuTrigger = ref<HTMLButtonElement | null>(null)
-const userRowMenuPanel = ref<HTMLElement | null>(null)
-const userRowMenuStyle = ref<Record<string, string>>({})
-const usersTableScroll = ref<HTMLElement | null>(null)
-const uploadsTableScroll = ref<HTMLElement | null>(null)
-const previewUpload = ref<AdminUpload | null>(null)
-const hoverUploadPreview = ref<UploadHoverPreview | null>(null)
-const uploadHoverEnabled = typeof window !== 'undefined'
-  && window.matchMedia('(hover: hover) and (pointer: fine)').matches
+
+const webhookEventsList = computed(() => webhookForm.value.events.split(',').map((v) => v.trim()).filter(Boolean))
+const enabledWebhookCount = computed(() => webhooks.value.filter((hook) => hook.enabled).length)
+const failedWebhookDeliveryCount = computed(() => {
+  const raw = dashboard.value?.failed_webhook_deliveries as unknown
+  if (Array.isArray(raw)) return raw.length
+  return typeof raw === 'number' ? raw : 0
+})
+const hasFailedWebhookDeliveries = computed(() => (
+  deliveries.value.some((delivery) => delivery.status === 'failed')
+  || failedWebhookDeliveryCount.value > 0
+))
+
+function tabCount(item: AdminTab): number | null {
+  if (item === 'Users') {
+    if (loadedScopes.value.has('users')) return users.value.length
+    return dashboard.value ? dashboard.value.user_count : null
+  }
+  if (item === 'Uploads') {
+    if (loadedScopes.value.has('uploads')) return uploads.value.length
+    return dashboard.value ? dashboard.value.upload_count : null
+  }
+  if (item === 'Webhooks') return loadedScopes.value.has('webhooks') ? webhooks.value.length : null
+  if (item === 'Audit') return loadedScopes.value.has('audit') ? audit.value.length : null
+  return null
+}
+
+function lastDeliveryForWebhook(webhookId: number): WebhookDelivery | null {
+  return deliveries.value.find((delivery) => delivery.webhook_id === webhookId) ?? null
+}
+
+function lastDeliverySummary(webhookId: number): { text: string; tone: 'delivered' | 'failed' | 'pending' | 'empty'; title?: string } {
+  const last = lastDeliveryForWebhook(webhookId)
+  if (!last) return { text: 'No deliveries yet', tone: 'empty' }
+  if (last.status === 'delivered') {
+    return {
+      text: `Last: Delivered (${last.status_code ?? 200})`,
+      tone: 'delivered',
+      title: ts(last.delivered_at ?? last.created_at),
+    }
+  }
+  if (last.status === 'failed') {
+    return {
+      text: `Last: Failed (${last.status_code ?? 'error'})`,
+      tone: 'failed',
+      title: last.error || ts(last.created_at),
+    }
+  }
+  return { text: 'Last: Pending', tone: 'pending', title: ts(last.created_at) }
+}
+
+function webhookEndpointLabel(webhookId: number | null): { label: string; title?: string } {
+  if (webhookId == null) return { label: '—' }
+  const hook = webhooks.value.find((item) => item.id === webhookId)
+  if (!hook) return { label: `Endpoint #${webhookId}` }
+  try {
+    const parsed = new URL(hook.url)
+    const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : ''
+    const shortPath = path.length > 20 ? `${path.slice(0, 17)}…` : path
+    return { label: `${parsed.host}${shortPath}`, title: hook.url }
+  } catch {
+    return { label: hook.url, title: hook.url }
+  }
+}
+
+function deliveryStatusVariant(status: string): StatusVariant {
+  if (status === 'delivered') return 'enabled'
+  if (status === 'failed') return 'error'
+  return 'warning'
+}
+
+function deliveryStatusLabel(status: string): string {
+  if (status === 'delivered') return 'Delivered'
+  if (status === 'failed') return 'Failed'
+  return 'Pending'
+}
+
+function deliveryResultText(delivery: WebhookDelivery): string {
+  if (delivery.error) return delivery.error
+  if (delivery.status_code !== null && delivery.status_code !== undefined) return `HTTP ${delivery.status_code}`
+  return '—'
+}
+
+function toggleFormEvent(eventValue: string, checked: boolean) {
+  const current = new Set(webhookEventsList.value)
+  if (checked) current.add(eventValue)
+  else current.delete(eventValue)
+  webhookForm.value.events = Array.from(current).join(',')
+}
+
+function toggleEditWebhookEvent(eventValue: string, checked: boolean) {
+  const current = new Set(editWebhookForm.value.events)
+  if (checked) current.add(eventValue)
+  else current.delete(eventValue)
+  editWebhookForm.value.events = Array.from(current)
+}
+
+function startEditWebhook(hook: AdminWebhook) {
+  editingWebhookId.value = hook.id
+  editWebhookForm.value = {
+    url: hook.url,
+    events: [...hook.events],
+    secret: '',
+    enabled: hook.enabled,
+  }
+}
+
+function cancelEditWebhook() {
+  editingWebhookId.value = null
+}
+
+async function createWebhook() {
+  const url = webhookForm.value.url.trim()
+  const events = [...webhookEventsList.value]
+  if (!url || !events.length || actionBusy.value) return
+  await runAction(async () => {
+    await adminCreateWebhook({
+      url,
+      events,
+      secret: webhookForm.value.secret.trim() || undefined,
+      enabled: webhookForm.value.enabled,
+    })
+    webhookForm.value = { url: '', events: DEFAULT_WEBHOOK_EVENTS, secret: '', enabled: true }
+  }, 'Webhook created', affectedScopes(['webhooks', 'overview', 'audit']))
+}
+
+async function saveWebhookEdit(id: number) {
+  const url = editWebhookForm.value.url.trim()
+  if (!url || !editWebhookForm.value.events.length || actionBusy.value) return
+  await runAction(async () => {
+    await adminUpdateWebhook(id, {
+      url,
+      events: [...editWebhookForm.value.events],
+      secret: editWebhookForm.value.secret.trim() || undefined,
+      enabled: editWebhookForm.value.enabled,
+    })
+    editingWebhookId.value = null
+  }, 'Webhook updated', affectedScopes(['webhooks', 'overview', 'audit']))
+}
+
 const previewUploadFile = computed<PasteFile | null>(() => {
   const upload = previewUpload.value
   if (!upload) return null
@@ -232,6 +453,7 @@ const previewUploadFile = computed<PasteFile | null>(() => {
     expires_at: upload.expires_at ? new Date(upload.expires_at * 1000).toISOString() : null,
   }
 })
+
 const pageByTab = ref<Record<string, number>>({
   Users: 1,
   Uploads: 1,
@@ -240,9 +462,6 @@ const pageByTab = ref<Record<string, number>>({
   Audit: 1,
 })
 
-
-const currentUser = getAuthUsername()
-const { refreshPublicSettings, appName } = usePublicSettings()
 const filteredUploads = computed(() => uploads.value.filter((upload) => {
   const ownerOk = !filterOwner.value || uploadOwner(upload) === filterOwner.value
   const text = filterText.value.trim().toLowerCase()
@@ -256,7 +475,15 @@ const filteredUploads = computed(() => uploads.value.filter((upload) => {
     || (filterExpired.value === 'expired' ? upload.expired : !upload.expired)
   return ownerOk && textOk && expiryOk
 }))
+
 const hasUploadFilters = computed(() => Boolean(filterText.value.trim() || filterOwner.value || filterExpired.value !== 'all'))
+
+function clearUploadFilters() {
+  filterText.value = ''
+  filterOwner.value = ''
+  filterExpired.value = 'all'
+}
+
 watch(filterText, () => {
   searchingUploads.value = true
   if (searchIndicatorTimer) clearTimeout(searchIndicatorTimer)
@@ -265,6 +492,7 @@ watch(filterText, () => {
     searchIndicatorTimer = null
   }, 240)
 })
+
 const ownerFilterOptions = computed<SelectOption[]>(() => {
   const owners = new Set(uploads.value.map((upload) => uploadOwner(upload)).filter(Boolean))
   return [
@@ -272,39 +500,133 @@ const ownerFilterOptions = computed<SelectOption[]>(() => {
     ...Array.from(owners).sort((left, right) => left.localeCompare(right)).map((owner) => ({ value: owner, label: owner })),
   ]
 })
+
 const expiryFilterOptions: SelectOption[] = [
   { value: 'all', label: 'All expiry states', hint: 'Active and expired' },
   { value: 'active', label: 'Active', hint: 'Still available' },
   { value: 'expired', label: 'Expired', hint: 'Ready to purge' },
 ]
+
+function isAuditFailed(status: string): boolean {
+  const normalized = status.trim().toLowerCase()
+  return normalized === 'failed' || normalized === 'error' || normalized === 'denied' || normalized === 'rejected'
+}
+
+function auditStatusVariant(status: string): StatusVariant {
+  if (isAuditFailed(status)) return 'error'
+  const normalized = status.trim().toLowerCase()
+  if (normalized === 'ok' || normalized === 'success' || normalized === 'succeeded' || normalized === 'allowed') return 'enabled'
+  return 'neutral'
+}
+
+function auditStatusLabel(status: string): string {
+  const normalized = status.trim().toLowerCase()
+  if (normalized === 'ok' || normalized === 'success' || normalized === 'succeeded') return 'Success'
+  if (isAuditFailed(status)) return 'Failed'
+  return status.charAt(0).toUpperCase() + status.slice(1)
+}
+
+const filteredAudit = computed(() => {
+  const q = auditSearch.value.trim().toLowerCase()
+  return audit.value.filter((entry) => {
+    const statusOk = auditStatusFilter.value === 'all'
+      || (auditStatusFilter.value === 'failed' ? isAuditFailed(entry.status) : !isAuditFailed(entry.status))
+    const textOk = !q
+      || (entry.actor ?? 'system').toLowerCase().includes(q)
+      || entry.action.toLowerCase().includes(q)
+      || (entry.target ?? '').toLowerCase().includes(q)
+      || (entry.reason ?? '').toLowerCase().includes(q)
+      || entry.status.toLowerCase().includes(q)
+    return statusOk && textOk
+  })
+})
+
+const hasAuditFilters = computed(() => Boolean(auditSearch.value.trim() || auditStatusFilter.value !== 'all'))
+
+function clearAuditFilters() {
+  auditSearch.value = ''
+  auditStatusFilter.value = 'all'
+}
+
 const pagedUsers = computed(() => paginate(users.value, 'Users'))
 const pagedUploads = computed(() => paginate(filteredUploads.value, 'Uploads', uploadsPageSize.value))
 const pagedWebhooks = computed(() => paginate(webhooks.value, 'Webhooks'))
 const pagedDeliveries = computed(() => paginate(deliveries.value, 'Deliveries'))
-const pagedAudit = computed(() => paginate(audit.value, 'Audit'))
+const pagedAudit = computed(() => paginate(filteredAudit.value, 'Audit'))
+
 const activeUserMenuUser = computed(() => users.value.find((user) => user.username === userRowMenuOpen.value) ?? null)
+const activeUploadMenuUpload = computed(() => pagedUploads.value.find((upload) => upload.path === uploadRowMenuOpen.value) ?? null)
+
 const usersPageCount = computed(() => pageCount(users.value.length))
 const uploadsPageCount = computed(() => pageCount(filteredUploads.value.length, uploadsPageSize.value))
 const webhooksPageCount = computed(() => pageCount(webhooks.value.length))
 const deliveriesPageCount = computed(() => pageCount(deliveries.value.length))
-const auditPageCount = computed(() => pageCount(audit.value.length))
+const auditPageCount = computed(() => pageCount(filteredAudit.value.length))
+
 const allPagedUploadsSelected = computed(
   () => pagedUploads.value.length > 0 && pagedUploads.value.every((upload) => selectedUploads.value.has(upload.path)),
+)
+const somePagedUploadsSelected = computed(
+  () => pagedUploads.value.some((upload) => selectedUploads.value.has(upload.path)),
 )
 const allFilteredUploadsSelected = computed(
   () => filteredUploads.value.length > 0 && filteredUploads.value.every((upload) => selectedUploads.value.has(upload.path)),
 )
+
 const latestUploadDate = computed(() => {
   const latest = uploads.value.reduce<number | null>((value, upload) => (
     upload.created_at && (!value || upload.created_at > value) ? upload.created_at : value
   ), null)
   return latest ? ts(latest) : 'No uploads'
 })
-const fileSizeLimitGb = computed({
-  get: () => settingsForm.value.file_size_limit_bytes === 0 ? 0 : Math.min(100, settingsForm.value.file_size_limit_bytes / (1024 ** 3)),
-  set: (value: number) => { settingsForm.value.file_size_limit_unlimited = false; settingsForm.value.file_size_limit_bytes = Math.round(value * 1024 ** 3) },
+
+const fileSizeIsUnlimited = computed(
+  () => settingsForm.value.file_size_limit_unlimited || settingsForm.value.file_size_limit_bytes === 0,
+)
+const fileSizeLimitMax = computed(() => (fileSizeLimitUnit.value === 'MB' ? 1024 : 100))
+const fileSizeLimitValue = computed({
+  get: () => {
+    if (fileSizeIsUnlimited.value) return 0
+    if (fileSizeLimitUnit.value === 'MB') {
+      return Math.min(1024, Math.max(0, Math.round(settingsForm.value.file_size_limit_bytes / (1024 ** 2))))
+    }
+    return Math.min(100, Math.max(0, Number((settingsForm.value.file_size_limit_bytes / (1024 ** 3)).toFixed(2))))
+  },
+  set: (value: number) => {
+    const numeric = Number.isFinite(value) ? Math.max(0, value) : 0
+    if (numeric <= 0) {
+      settingsForm.value.file_size_limit_unlimited = true
+      settingsForm.value.file_size_limit_bytes = 0
+      return
+    }
+    const unitBytes = fileSizeLimitUnit.value === 'MB' ? 1024 ** 2 : 1024 ** 3
+    const clamped = Math.min(fileSizeLimitMax.value, numeric)
+    settingsForm.value.file_size_limit_unlimited = false
+    settingsForm.value.file_size_limit_bytes = Math.round(clamped * unitBytes)
+  },
 })
-const fileSizeLimitLabel = computed(() => settingsForm.value.file_size_limit_bytes === 0 ? 'Disabled' : formatGigabytes(settingsForm.value.file_size_limit_bytes))
+
+const fileSizeLimitLabel = computed(() => {
+  if (fileSizeIsUnlimited.value) return 'Unlimited'
+  if (settingsForm.value.file_size_limit_bytes < 1024 ** 3) {
+    return `${Math.max(1, Math.round(settingsForm.value.file_size_limit_bytes / (1024 ** 2)))} MB`
+  }
+  return formatGigabytes(settingsForm.value.file_size_limit_bytes)
+})
+
+function toggleFileSizeUnlimited() {
+  if (fileSizeIsUnlimited.value) {
+    settingsForm.value.file_size_limit_unlimited = false
+    settingsForm.value.file_size_limit_bytes = fileSizeLimitUnit.value === 'MB' ? 512 * 1024 ** 2 : 1024 ** 3
+  } else {
+    settingsForm.value.file_size_limit_unlimited = true
+    settingsForm.value.file_size_limit_bytes = 0
+  }
+}
+
+function setFileSizeUnit(unit: 'MB' | 'GB') {
+  fileSizeLimitUnit.value = unit
+}
 
 function pageCount(total: number, size = PAGE_SIZE): number {
   return Math.max(1, Math.ceil(total / size))
@@ -313,14 +635,8 @@ function pageCount(total: number, size = PAGE_SIZE): number {
 function pageFor(key: string, total: number, size = PAGE_SIZE): number {
   const max = pageCount(total, size)
   const current = pageByTab.value[key] ?? 1
-  if (current > max) {
-    pageByTab.value = { ...pageByTab.value, [key]: max }
-    return max
-  }
-  if (current < 1) {
-    pageByTab.value = { ...pageByTab.value, [key]: 1 }
-    return 1
-  }
+  if (current < 1) return 1
+  if (current > max) return max
   return current
 }
 
@@ -330,23 +646,21 @@ function paginate<T>(items: T[], key: string, size = PAGE_SIZE): T[] {
 }
 
 function setPage(key: string, next: number, total: number, size = PAGE_SIZE) {
-  const max = pageCount(total, size)
-  pageByTab.value = { ...pageByTab.value, [key]: Math.min(max, Math.max(1, next)) }
+  const clamped = Math.max(1, Math.min(pageCount(total, size), next))
+  pageByTab.value = { ...pageByTab.value, [key]: clamped }
 }
 
 function pageLabel(key: string, total: number, size = PAGE_SIZE): string {
-  if (total === 0) return 'No items'
+  if (total === 0) return '0 items'
   const page = pageFor(key, total, size)
-  if (key === "Users") return `${page} of ${pageCount(total, size)}`
   const start = (page - 1) * size + 1
   const end = Math.min(total, page * size)
-  return `${start}-${end} of ${total}`
+  return `Showing ${start}-${end} of ${total}`
 }
 
 function setUploadsPageSize(size: UploadPageSize) {
   uploadsPageSize.value = size
-  pageByTab.value = { ...pageByTab.value, Uploads: 1 }
-  uploadsActionsOpen.value = false
+  setPage('Uploads', 1, filteredUploads.value.length, size)
 }
 
 function uploadFileName(upload: AdminUpload): string {
@@ -367,8 +681,11 @@ function splitUploadDisplayName(upload: AdminUpload): { base: string; ext: strin
 }
 
 function isShareXUpload(upload: AdminUpload): boolean {
-  const source = (upload.source ?? '').trim().toLowerCase()
-  return source === 'sharex'
+  return (upload.source ?? '').trim().toLowerCase() === 'sharex'
+}
+
+function isEncryptedUpload(upload: AdminUpload): boolean {
+  return Boolean(upload.password_salt) || /\.rpenc(?:\.\d{6,})?$/i.test(uploadFileName(upload))
 }
 
 function uploadOwner(upload: AdminUpload): string {
@@ -398,7 +715,7 @@ async function copyUploadLink(upload: AdminUpload) {
 }
 
 function openUploadPreview(upload: AdminUpload) {
-  uploadRowMenuOpen.value = null
+  closeUploadRowMenu()
   hideUploadHover()
   previewUpload.value = upload
 }
@@ -409,21 +726,30 @@ function isImageUpload(upload: AdminUpload): boolean {
 }
 
 function uploadHoverPosition(event: MouseEvent): { x: number; y: number } {
-  // Keep the 232px preview card inside the viewport with a 16px outer gutter.
-  return {
-    x: Math.max(16, Math.min(event.clientX + 18, window.innerWidth - 266)),
-    y: event.clientY + 18,
-  }
+  const cardWidth = 232
+  const cardHeight = 220
+  const gutter = 16
+  const x = Math.max(gutter, Math.min(event.clientX + 18, window.innerWidth - cardWidth - gutter))
+  const preferredTop = event.clientY + 18
+  const y = preferredTop + cardHeight <= window.innerHeight - gutter
+    ? preferredTop
+    : Math.max(gutter, Math.min(event.clientY - cardHeight - 12, window.innerHeight - cardHeight - gutter))
+  return { x, y }
 }
 
 function showUploadHover(upload: AdminUpload, event: MouseEvent) {
   if (!uploadHoverEnabled || !isImageUpload(upload) || upload.size_bytes > HOVER_PREVIEW_MAX_BYTES) return
-  const { x, y } = uploadHoverPosition(event)
-  hoverUploadPreview.value = {
-    upload,
-    x,
-    y,
-  }
+  if (hoverShowTimer) clearTimeout(hoverShowTimer)
+  const coords = uploadHoverPosition(event)
+  hoverShowTimer = setTimeout(() => {
+    hoverShowTimer = null
+    hoverImageLoading.value = true
+    hoverUploadPreview.value = {
+      upload,
+      x: coords.x,
+      y: coords.y,
+    }
+  }, HOVER_PREVIEW_DELAY_MS)
 }
 
 function moveUploadHover(event: MouseEvent) {
@@ -434,7 +760,12 @@ function moveUploadHover(event: MouseEvent) {
 }
 
 function hideUploadHover() {
+  if (hoverShowTimer) {
+    clearTimeout(hoverShowTimer)
+    hoverShowTimer = null
+  }
   hoverUploadPreview.value = null
+  hoverImageLoading.value = false
 }
 
 function closeUploadPreview() {
@@ -447,7 +778,8 @@ function downloadPreviewUpload() {
 }
 
 function ts(value: number | string | null | undefined): string {
-  return formatTimestamp(value)
+  const formatted = formatTimestamp(value)
+  return formatted === 'N/A' ? '—' : formatted
 }
 
 function requestConfirmation(request: ConfirmationRequest) {
@@ -467,7 +799,7 @@ async function submitConfirmation() {
   if (!request || !confirmationAcknowledged.value || confirmationBusy.value) return
   confirmationBusy.value = true
   try {
-    await runAction(request.work, request.success)
+    await runAction(request.work, request.success, request.scopes)
     confirmationRequest.value = null
     confirmationAcknowledged.value = false
   } finally {
@@ -480,15 +812,11 @@ function showTokenDialog(username: string, token: string, options: { kind?: 'upl
   tokenCopied.value = false
 }
 
-function selectRegistrationExpiry(value: string) {
-  newRegistrationToken.value.ttl_seconds = value
-  registrationExpiryOpen.value = false
-}
-
-function closeRegistrationExpiryOnOutsidePointer(event: PointerEvent) {
-  if (!registrationExpiryOpen.value) return
-  const target = event.target as Node | null
-  if (registrationExpiryPicker.value && !registrationExpiryPicker.value.contains(target)) registrationExpiryOpen.value = false
+function registrationTokenStatusVariant(token: AdminRegistrationToken): StatusVariant {
+  if (token.status === 'available') return 'enabled'
+  if (token.status === 'expired') return 'warning'
+  if (token.status === 'revoked') return 'error'
+  return 'neutral'
 }
 
 function registrationTokenStatusLabel(token: AdminRegistrationToken): string {
@@ -496,10 +824,10 @@ function registrationTokenStatusLabel(token: AdminRegistrationToken): string {
 }
 
 function registrationTokenSummary(token: AdminRegistrationToken): string {
-  const created = `Created ${formatTimestamp(token.created_at)}`
+  const created = `Created ${ts(token.created_at)}`
   if (token.used_by) return `Used by ${token.used_by} · ${created}`
-  if (token.status === 'expired') return `Expired ${formatTimestamp(token.expires_at)} · ${created}`
-  if (token.expires_at) return `Expires ${formatTimestamp(token.expires_at)} · ${created}`
+  if (token.status === 'expired') return `Expired ${ts(token.expires_at)} · ${created}`
+  if (token.expires_at) return `Expires ${ts(token.expires_at)} · ${created}`
   return `No expiration · ${created}`
 }
 
@@ -508,10 +836,6 @@ async function loadRegistrationTokens() {
   registrationTokensLoading.value = true
   try {
     const next = await adminListRegistrationTokens()
-    // A background fetch (e.g. from mounting the Users tab) may still be in
-    // flight when a later one (e.g. after clearing history) resolves first.
-    // Only the newest response may update the visible list, or a stale list
-    // can reappear after the action that was supposed to change it.
     if (sequence !== registrationTokensSequence) return
     registrationTokens.value = next
   } catch (e: any) {
@@ -530,6 +854,7 @@ function requestRegistrationTokenRevoke(token: AdminRegistrationToken) {
     detail: token.label,
     confirmLabel: 'Revoke token',
     success: 'Registration token revoked',
+    scopes: affectedScopes(['users', 'audit']),
     work: () => adminRevokeRegistrationToken(token.token_ref),
   })
 }
@@ -541,6 +866,7 @@ function requestRegistrationTokenHistoryClear() {
     message: 'Used, expired, and revoked registration tokens will be removed from this list. Active tokens will stay available.',
     confirmLabel: 'Clear history',
     success: 'Registration token history cleared',
+    scopes: affectedScopes(['users', 'audit']),
     work: async () => {
       await adminClearRegistrationTokenHistory()
       await loadRegistrationTokens()
@@ -558,44 +884,63 @@ async function copyToken() {
   }
 }
 
-async function refreshAll(showLoading = true) {
+function affectedScopes(candidates: AdminScope[]): AdminScope[] {
+  const activeScope = tabToScope(tab.value)
+  return candidates.filter((scope) => scope === activeScope || loadedScopes.value.has(scope))
+}
+
+function applySnapshot(snapshot: Partial<AdminDataSnapshot>, options: { resetSettingsIfClean?: boolean } = {}) {
+  if (snapshot.dashboard !== undefined) {
+    dashboard.value = snapshot.dashboard
+    loadedScopes.value.add('overview')
+  }
+  if (snapshot.users !== undefined) {
+    users.value = snapshot.users
+    loadedScopes.value.add('users')
+  }
+  if (snapshot.uploads !== undefined) {
+    uploads.value = snapshot.uploads
+    selectedUploads.value = new Set([...selectedUploads.value].filter((path) => snapshot.uploads!.some((upload) => upload.path === path)))
+    loadedScopes.value.add('uploads')
+  }
+  if (snapshot.settings !== undefined) {
+    settings.value = snapshot.settings
+    loadedScopes.value.add('settings')
+    if (options.resetSettingsIfClean && !settingsDirty.value) {
+      const synced = createSettingsFormState(snapshot.settings)
+      settingsForm.value = synced
+      settingsBaseline.value = JSON.stringify(synced)
+      fileSizeLimitUnit.value = unitForBytes(synced.file_size_limit_bytes)
+    }
+  }
+  if (snapshot.webhooks !== undefined) {
+    webhooks.value = snapshot.webhooks
+    loadedScopes.value.add('webhooks')
+  }
+  if (snapshot.deliveries !== undefined) {
+    deliveries.value = snapshot.deliveries
+    loadedScopes.value.add('webhooks')
+  }
+  if (snapshot.audit !== undefined) {
+    audit.value = snapshot.audit
+    loadedScopes.value.add('audit')
+  }
+  void nextTick(updateAdminTabsScrollState)
+}
+
+async function loadScope(targetTab: AdminTab, options: { force?: boolean; showLoading?: boolean } = {}) {
+  const scope = tabToScope(targetTab)
   const sequence = ++refreshSequence
-  uploadsRefreshSequence++
-  if (showLoading) loading.value = true
+  if (scope === 'uploads') uploadsRefreshSequence++
+  if (options.showLoading && !loadedScopes.value.has(scope)) {
+    loading.value = true
+  }
   error.value = ''
   try {
-    const next = await loadAdminData(true)
-    // A page-load refresh may still be in flight when an admin action
-    // completes. Only the newest response may update the visible state;
-    // otherwise a stale uploads list can reappear after deletion.
+    const next = await loadAdminScope(scope, Boolean(options.force))
     if (sequence !== refreshSequence) return
-    dashboard.value = next.dashboard
-    users.value = next.users
-    uploads.value = next.uploads
-    selectedUploads.value = new Set([...selectedUploads.value].filter((path) => next.uploads.some((upload) => upload.path === path)))
-    settings.value = next.settings
-    webhooks.value = next.webhooks
-    deliveries.value = next.deliveries
-    audit.value = next.audit
-    settingsForm.value = {
-      app_name: next.settings.app_name ?? 'yaemipaste',
-      public_title: next.settings.public_title ?? 'yaemipaste',
-      base_api_url: next.settings.base_api_url ?? '',
-      registration_enabled: next.settings.registration_enabled !== 'false',
-      file_size_limit_bytes: Number(next.settings.file_size_limit_bytes ?? 0) || 0,
-      file_size_limit_unlimited: next.settings.file_size_limit_unlimited === 'true',
-      upload_access_mode: next.settings.upload_access_mode === 'public' ? 'public' : 'private',
-      passkeys_enabled: next.settings.passkeys_enabled === 'true',
-      turnstile_enabled: next.settings.turnstile_enabled === 'true',
-      turnstile_site_key: next.settings.turnstile_site_key ?? '',
-      // Secrets are intentionally write-only: never repopulate one from the API.
-      turnstile_secret_key: '',
-      accent_color: next.settings.accent_color ?? '',
-      logo_type: next.settings.logo_type ?? '',
-      logo_preset: next.settings.logo_preset ?? '',
-      branding_logo: next.settings.branding_logo ?? '',
-    }
-    if (tab.value === 'Users') await loadRegistrationTokens()
+    applySnapshot(next, { resetSettingsIfClean: true })
+    if (targetTab === 'Users') await loadRegistrationTokens()
   } catch (e: any) {
     if (sequence === refreshSequence) error.value = e.message ?? 'Could not load admin data'
   } finally {
@@ -603,20 +948,22 @@ async function refreshAll(showLoading = true) {
   }
 }
 
+function retryCurrentScope() {
+  void loadScope(tab.value, { force: true, showLoading: true })
+}
+
 async function refreshUploads() {
   const sequence = ++uploadsRefreshSequence
   try {
     const next = await adminUploads()
     if (sequence !== uploadsRefreshSequence) return
-    // Skip identical payloads: the 2s polling interval otherwise re-renders
-    // the table on every tick, which can swallow in-flight clicks and menus.
+    loadedScopes.value.add('uploads')
     if (sameUploadList(uploads.value, next)) return
     uploads.value = next
     selectedUploads.value = new Set([...selectedUploads.value].filter((path) => next.some((upload) => upload.path === path)))
     updateCachedAdminUploads(next)
+    void nextTick(updateAdminTabsScrollState)
   } catch (e) {
-    // Upload polling is best-effort. Keep the last known list visible while a
-    // transient request failure is retried on the next interval.
     console.error('Admin upload refresh failed', e)
   }
 }
@@ -637,20 +984,44 @@ function sameUploadList(a: AdminUpload[], b: AdminUpload[]): boolean {
   })
 }
 
+function discardSettings() {
+  const restored = JSON.parse(settingsBaseline.value) as typeof settingsForm.value
+  settingsForm.value = restored
+  fileSizeLimitUnit.value = unitForBytes(restored.file_size_limit_bytes)
+  applyAccent(normalizeHex(restored.accent_color) ?? null)
+  applyLogo(effectiveLogo(restored, null))
+}
 
 async function saveSettings() {
+  if (actionBusy.value) return
   await runAction(async () => {
     const updated = await adminUpdateSettings({
-      ...settingsForm.value,
+      app_name: settingsForm.value.app_name,
+      public_title: settingsForm.value.public_title,
+      base_api_url: settingsForm.value.base_api_url,
+      registration_enabled: settingsForm.value.registration_enabled,
+      file_size_limit_bytes: settingsForm.value.file_size_limit_bytes,
+      file_size_limit_unlimited: settingsForm.value.file_size_limit_unlimited,
+      upload_access_mode: settingsForm.value.upload_access_mode,
+      passkeys_enabled: settingsForm.value.passkeys_enabled,
+      turnstile_enabled: settingsForm.value.turnstile_enabled,
+      turnstile_site_key: settingsForm.value.turnstile_site_key,
       // An empty password field means retain the server-side secret.
       turnstile_secret_key: settingsForm.value.turnstile_secret_key.trim() || undefined,
+      accent_color: settingsForm.value.accent_color,
+      logo_type: settingsForm.value.logo_type,
+      logo_preset: settingsForm.value.logo_preset,
+      branding_logo: settingsForm.value.branding_logo,
     })
     settings.value = updated
     if (settingsForm.value.turnstile_enabled && !updated.turnstile_secret_configured) {
       throw new Error('Turnstile is enabled but no secret key was saved')
     }
+    const nextForm = createSettingsFormState(updated)
+    settingsForm.value = nextForm
+    settingsBaseline.value = JSON.stringify(nextForm)
     await refreshPublicSettings(true)
-  }, 'Settings updated')
+  }, 'Settings updated', affectedScopes(['settings', 'overview', 'audit']))
 }
 
 async function deleteUploadWithConfirmation(upload: AdminUpload) {
@@ -661,9 +1032,10 @@ async function deleteUploadWithConfirmation(upload: AdminUpload) {
     detail: uploadDisplayName(upload),
     confirmLabel: 'Delete upload',
     success: 'Upload deleted',
+    scopes: affectedScopes(['uploads', 'overview', 'users', 'audit']),
     work: async () => {
       await adminDeleteUpload(path)
-      uploads.value = uploads.value.filter((upload) => upload.path !== path)
+      uploads.value = uploads.value.filter((item) => item.path !== path)
     },
   })
 }
@@ -675,33 +1047,37 @@ async function deleteWebhookWithConfirmation(hook: AdminWebhook) {
     detail: hook.url,
     confirmLabel: 'Delete webhook',
     success: 'Webhook deleted',
-    work: () => adminDeleteWebhook(hook.id),
+    scopes: affectedScopes(['webhooks', 'overview', 'audit']),
+    work: async () => {
+      await adminDeleteWebhook(hook.id)
+      if (editingWebhookId.value === hook.id) editingWebhookId.value = null
+    },
   })
 }
 
-async function runAction(work: () => Promise<unknown>, success: string) {
+async function runAction(
+  work: () => Promise<unknown>,
+  success: string,
+  scopes: AdminScope[] = [tabToScope(tab.value)],
+) {
+  actionBusy.value = true
+  error.value = ''
   try {
     await work()
-    await refreshAll()
+    const uniqueScopes = Array.from(new Set(scopes))
+    if (uniqueScopes.length) {
+      const refreshed = await refreshAdminScopes(uniqueScopes, true)
+      applySnapshot(refreshed, { resetSettingsIfClean: false })
+    }
+    if (uniqueScopes.includes('users') && tab.value === 'Users') {
+      await loadRegistrationTokens()
+    }
     notifications.push(success, 'success')
   } catch (e: any) {
     notifications.push(e.message ?? 'Admin action failed', 'error')
+  } finally {
+    actionBusy.value = false
   }
-}
-
-function logout() {
-  authLogout()
-  router.push('/login')
-}
-
-const confirmLogout = ref(false)
-
-function requestLogout() {
-  confirmLogout.value = true
-}
-
-function cancelLogout() {
-  confirmLogout.value = false
 }
 
 async function createUser() {
@@ -715,7 +1091,7 @@ async function createUser() {
     })
     showTokenDialog(username, result.upload_token)
     newUser.value = { username: '', password: '', upload_token: '', is_admin: false }
-  }, 'User created')
+  }, 'User created', affectedScopes(['users', 'overview', 'audit']))
 }
 
 async function createRegistrationToken() {
@@ -726,10 +1102,11 @@ async function createRegistrationToken() {
     })
     showTokenDialog('single-use registration', result.token, { kind: 'registration', expiresAt: result.expires_at })
     newRegistrationToken.value = { label: '', ttl_seconds: '86400' }
-  }, 'Registration token created')
+  }, 'Registration token created', affectedScopes(['users', 'audit']))
 }
 
 async function submitCreateMode() {
+  if (actionBusy.value) return
   if (createMode.value === 'token') await createRegistrationToken()
   else await createUser()
 }
@@ -738,12 +1115,16 @@ async function rotateToken(username: string) {
   await runAction(async () => {
     const result = await adminRotateUserToken(username)
     showTokenDialog(username, result.upload_token)
-  }, 'Token rotated')
+  }, 'Token rotated', affectedScopes(['users', 'audit']))
+}
+
+function isCurrentUser(username: string): boolean {
+  return Boolean(currentUser) && username.trim().toLowerCase() === currentUser.trim().toLowerCase()
 }
 
 function rejectSelfAction(username: string): boolean {
-  if (username.trim().toLowerCase() !== currentUser.trim().toLowerCase()) return false
-  notifications.push('You cannot take action on your own account.', 'error')
+  if (!isCurrentUser(username)) return false
+  notifications.push('You cannot modify your own account.', 'error')
   return true
 }
 
@@ -752,7 +1133,7 @@ function updateUserFromMenu(user: AdminUser, payload: { suspended?: boolean; is_
     closeUserRowMenu(true)
     return
   }
-  void runAction(() => adminUpdateUser(user.username, payload), success)
+  void runAction(() => adminUpdateUser(user.username, payload), success, affectedScopes(['users', 'overview', 'audit']))
   closeUserRowMenu(true)
 }
 
@@ -794,6 +1175,7 @@ async function deleteAdminUploads(paths: string[], success: string) {
     detail: 'The files will no longer be available to users.',
     confirmLabel: 'Delete uploads',
     success,
+    scopes: affectedScopes(['uploads', 'overview', 'users', 'audit']),
     work: async () => {
       await adminBulkDeleteUploads(paths, 'PURGE UPLOADS')
       uploads.value = uploads.value.filter((upload) => !paths.includes(upload.path))
@@ -809,6 +1191,7 @@ function requestPurgeExpired() {
     message: 'Expired uploads will be permanently removed from storage.',
     confirmLabel: 'Purge expired',
     success: 'Expired uploads purged',
+    scopes: affectedScopes(['uploads', 'overview', 'users', 'audit']),
     work: async () => {
       await adminPurgeExpired('PURGE EXPIRED')
       uploads.value = uploads.value.filter((upload) => !upload.expired)
@@ -823,6 +1206,7 @@ function requestUserPurge(username: string) {
     detail: username,
     confirmLabel: 'Purge uploads',
     success: 'Uploads purged',
+    scopes: affectedScopes(['users', 'uploads', 'overview', 'audit']),
     work: async () => {
       await adminPurgeUserUploads(username, 'PURGE UPLOADS')
       uploads.value = uploads.value.filter((upload) => upload.owner !== username)
@@ -832,9 +1216,6 @@ function requestUserPurge(username: string) {
 
 function requestUserPurgeFromMenu(username: string) {
   if (!username) return
-  // Let the confirmation render before the teleported menu leaves. Doing the
-  // two state changes in one template expression can lose the dialog during
-  // the leave transition on slower/tablet browsers.
   requestUserPurge(username)
   void nextTick(() => closeUserRowMenu())
 }
@@ -847,6 +1228,7 @@ function requestUserDelete(username: string) {
     detail: username,
     confirmLabel: 'Delete user',
     success: 'User deleted',
+    scopes: affectedScopes(['users', 'uploads', 'overview', 'audit']),
     work: async () => {
       await adminDeleteUser(username, 'DELETE USER')
       users.value = users.value.filter((user) => user.username !== username)
@@ -855,22 +1237,15 @@ function requestUserDelete(username: string) {
   })
 }
 
-let lastVisibilityRefresh = 0
-const VISIBILITY_REFRESH_COOLDOWN_MS = 30_000
-
 function refreshAdminWhenVisible() {
-  // Do not replace unsaved settings, or the Turnstile widget and secret lose
-  // their backing form state when the administrator returns to this tab.
   if (document.visibilityState === 'hidden') {
     uploadsActionsOpen.value = false
-    uploadRowMenuOpen.value = null
+    closeUploadRowMenu()
     closeUserRowMenu()
     hideUploadHover()
     return
   }
-  // Alt-tabbing back and forth should not force a full refetch every time -
-  // once the panel is reasonably fresh, leave it alone until the cooldown
-  // passes.
+  if (!isOnline.value) return
   const now = Date.now()
   if (now - lastVisibilityRefresh < VISIBILITY_REFRESH_COOLDOWN_MS) return
   lastVisibilityRefresh = now
@@ -878,23 +1253,26 @@ function refreshAdminWhenVisible() {
     void refreshUploads()
     return
   }
-  if (tab.value !== 'Settings') void refreshAll(false)
+  if (tab.value !== 'Settings') void loadScope(tab.value, { force: true, showLoading: false })
 }
 
 function closeUploadMenusOnOutsidePointer(event: PointerEvent) {
   const target = event.target as Element | null
   if (!target?.closest('.admin-actions-menu')) uploadsActionsOpen.value = false
-  if (!target?.closest('.upload-row-menu')) uploadRowMenuOpen.value = null
-  if (userRowMenuOpen.value && !userRowMenuTrigger.value?.contains(target) && !userRowMenuPanel.value?.contains(target)) closeUserRowMenu()
+  if (uploadRowMenuOpen.value && !uploadRowMenuTrigger.value?.contains(target) && !uploadRowMenuPanel.value?.contains(target)) {
+    closeUploadRowMenu()
+  }
+  if (userRowMenuOpen.value && !userRowMenuTrigger.value?.contains(target) && !userRowMenuPanel.value?.contains(target)) {
+    closeUserRowMenu()
+  }
 }
 
 function closeAdminMenusOnUserScroll(event: Event) {
   if (performance.now() - lastAdminMenuOpen < 300) return
   const target = event.target as Element | null
-  if (target && target.closest('.admin-actions-menu-panel, .upload-row-menu-panel, .registration-expiry-menu, .user-row-menu-panel')) return
+  if (target && target.closest('.admin-actions-menu-panel, .upload-row-menu-panel, .user-row-menu-panel')) return
   uploadsActionsOpen.value = false
-  uploadRowMenuOpen.value = null
-  registrationExpiryOpen.value = false
+  closeUploadRowMenu()
   closeUserRowMenu()
 }
 
@@ -903,20 +1281,8 @@ function toggleUploadsActions() {
   if (uploadsActionsOpen.value) lastAdminMenuOpen = performance.now()
 }
 
-function toggleUploadRowMenu(path: string) {
-  uploadRowMenuOpen.value = uploadRowMenuOpen.value === path ? null : path
-  if (uploadRowMenuOpen.value === path) lastAdminMenuOpen = performance.now()
-}
-
-function toggleRegistrationExpiry() {
-  registrationExpiryOpen.value = !registrationExpiryOpen.value
-  if (registrationExpiryOpen.value) lastAdminMenuOpen = performance.now()
-}
-
-function positionUserRowMenu() {
-  const trigger = userRowMenuTrigger.value
-  const panel = userRowMenuPanel.value
-  if (!trigger || !panel) return
+function positionAnchoredMenu(trigger: HTMLElement | null, panel: HTMLElement | null, align: 'left' | 'right' = 'left'): Record<string, string> {
+  if (!trigger || !panel) return {}
   const gutter = 8
   const gap = 6
   const triggerBox = trigger.getBoundingClientRect()
@@ -926,15 +1292,41 @@ function positionUserRowMenu() {
   const minLeft = Math.max(gutter, (cardBox?.left ?? gutter) + gutter)
   const maxRight = Math.min(window.innerWidth - gutter, (cardBox?.right ?? window.innerWidth - gutter) - gutter)
   const maxLeft = Math.max(minLeft, maxRight - panelBox.width)
-  // Keep the dropdown's left edge in line with More when possible. If the
-  // card is narrower than the menu, clamp it to the card and viewport.
-  const left = Math.max(minLeft, Math.min(triggerBox.left, maxLeft))
+  const preferredLeft = align === 'right' ? triggerBox.right - panelBox.width : triggerBox.left
+  const left = Math.max(minLeft, Math.min(preferredLeft, maxLeft))
   const below = triggerBox.bottom + gap
   const above = triggerBox.top - panelBox.height - gap
   const top = below + panelBox.height <= window.innerHeight - gutter
     ? below
     : Math.max(gutter, Math.min(above, window.innerHeight - panelBox.height - gutter))
-  userRowMenuStyle.value = { left: `${left}px`, top: `${top}px` }
+  return { left: `${left}px`, top: `${top}px` }
+}
+
+function positionUploadRowMenu() {
+  uploadRowMenuStyle.value = positionAnchoredMenu(uploadRowMenuTrigger.value, uploadRowMenuPanel.value, 'right')
+}
+
+function closeUploadRowMenu(restoreFocus = false) {
+  uploadRowMenuOpen.value = null
+  if (restoreFocus) void nextTick(() => uploadRowMenuTrigger.value?.focus())
+}
+
+async function toggleUploadRowMenu(path: string, event: MouseEvent) {
+  if (uploadRowMenuOpen.value === path) {
+    closeUploadRowMenu(true)
+    return
+  }
+  closeUserRowMenu()
+  uploadRowMenuTrigger.value = event.currentTarget as HTMLButtonElement
+  uploadRowMenuOpen.value = path
+  lastAdminMenuOpen = performance.now()
+  await nextTick()
+  positionUploadRowMenu()
+  uploadRowMenuPanel.value?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
+}
+
+function positionUserRowMenu() {
+  userRowMenuStyle.value = positionAnchoredMenu(userRowMenuTrigger.value, userRowMenuPanel.value, 'left')
 }
 
 function closeUserRowMenu(restoreFocus = false) {
@@ -947,6 +1339,7 @@ async function toggleUserRowMenu(username: string, event: MouseEvent) {
     closeUserRowMenu(true)
     return
   }
+  closeUploadRowMenu()
   userRowMenuTrigger.value = event.currentTarget as HTMLButtonElement
   userRowMenuOpen.value = username
   lastAdminMenuOpen = performance.now()
@@ -955,47 +1348,57 @@ async function toggleUserRowMenu(username: string, event: MouseEvent) {
   userRowMenuPanel.value?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
 }
 
-function repositionUserRowMenu() {
+function repositionFloatingMenus() {
   if (userRowMenuOpen.value) positionUserRowMenu()
+  if (uploadRowMenuOpen.value) positionUploadRowMenu()
 }
 
 watch(tab, async (nextTab) => {
   closeUserRowMenu()
+  closeUploadRowMenu()
+  uploadsActionsOpen.value = false
+  error.value = ''
   await nextTick()
+  updateAdminTabsScrollState()
   if (nextTab === 'Users') usersTableScroll.value?.scrollTo({ left: 0 })
-  if (nextTab === 'Uploads') {
-    uploadsTableScroll.value?.scrollTo({ left: 0 })
-    void refreshUploads()
+  if (nextTab === 'Uploads') uploadsTableScroll.value?.scrollTo({ left: 0 })
+  const scope = tabToScope(nextTab)
+  if (!loadedScopes.value.has(scope)) {
+    await loadScope(nextTab, { force: false, showLoading: true })
+  } else {
+    if (nextTab === 'Users') void loadRegistrationTokens()
+    if (nextTab === 'Uploads') void refreshUploads()
   }
-  if (nextTab === 'Users') void loadRegistrationTokens()
 })
 
 watch(pagedUsers, (nextUsers) => {
   if (userRowMenuOpen.value && !nextUsers.some((user) => user.username === userRowMenuOpen.value)) closeUserRowMenu()
 })
 
+watch(pagedUploads, (nextUploads) => {
+  if (uploadRowMenuOpen.value && !nextUploads.some((upload) => upload.path === uploadRowMenuOpen.value)) closeUploadRowMenu()
+})
+
 onMounted(() => {
   void nextTick(updateAdminTabsScrollState)
   void refreshPublicSettings()
-  if (!initialAdminData) void refreshAll()
-  // refreshAll() is the only other place that loads registration tokens, and
-  // it's skipped above whenever prefetched data is already warm. Landing
-  // directly on /admin/users (a fresh route, e.g. browser back/forward) never
-  // fires the tab watcher below either, since tab starts at 'Users' rather
-  // than transitioning into it - so tokens would silently never load.
-  else if (tab.value === 'Users') void loadRegistrationTokens()
-  if (initialAdminData && tab.value === 'Uploads') void refreshUploads()
+  const activeScope = tabToScope(tab.value)
+  if (!loadedScopes.value.has(activeScope)) {
+    void loadScope(tab.value, { force: false, showLoading: true })
+  } else {
+    if (tab.value === 'Users') void loadRegistrationTokens()
+    if (tab.value === 'Uploads') void refreshUploads()
+  }
   uploadsRefreshTimer = setInterval(() => {
-    if (document.visibilityState === 'visible' && tab.value === 'Uploads') void refreshUploads()
+    if (document.visibilityState === 'visible' && isOnline.value && tab.value === 'Uploads') {
+      void refreshUploads()
+    }
   }, ADMIN_UPLOAD_REFRESH_MS)
-  // visibilitychange alone is enough to catch "the admin returned to this
-  // tab"; also listening on window focus made every alt-tab fire this twice.
   document.addEventListener('visibilitychange', refreshAdminWhenVisible)
   document.addEventListener('pointerdown', closeUploadMenusOnOutsidePointer)
-  document.addEventListener('pointerdown', closeRegistrationExpiryOnOutsidePointer)
   window.addEventListener('blur', hideUploadHover)
   window.addEventListener('scroll', hideUploadHover, true)
-  window.addEventListener('resize', repositionUserRowMenu)
+  window.addEventListener('resize', repositionFloatingMenus)
   window.addEventListener('resize', updateAdminTabsScrollState)
   window.addEventListener('wheel', closeAdminMenusOnUserScroll, { passive: true, capture: true })
   window.addEventListener('touchmove', closeAdminMenusOnUserScroll, { passive: true, capture: true })
@@ -1004,10 +1407,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', refreshAdminWhenVisible)
   document.removeEventListener('pointerdown', closeUploadMenusOnOutsidePointer)
-  document.removeEventListener('pointerdown', closeRegistrationExpiryOnOutsidePointer)
   window.removeEventListener('blur', hideUploadHover)
   window.removeEventListener('scroll', hideUploadHover, true)
-  window.removeEventListener('resize', repositionUserRowMenu)
+  window.removeEventListener('resize', repositionFloatingMenus)
   window.removeEventListener('resize', updateAdminTabsScrollState)
   window.removeEventListener('wheel', closeAdminMenusOnUserScroll, { capture: true })
   window.removeEventListener('touchmove', closeAdminMenusOnUserScroll, { capture: true })
@@ -1017,656 +1419,1251 @@ onBeforeUnmount(() => {
   }
   if (copiedUploadTimer) clearTimeout(copiedUploadTimer)
   if (searchIndicatorTimer) clearTimeout(searchIndicatorTimer)
+  if (hoverShowTimer) clearTimeout(hoverShowTimer)
 })
 </script>
 
 <template>
   <div class="admin-view-content">
     <section class="admin-layout">
-        <header class="admin-header">
-          <div>
-            <p class="eyebrow">Administrator</p>
-            <h1>Admin panel</h1>
-            <p class="subtle">Signed in as {{ currentUser }}</p>
-          </div>
-          <div class="header-actions">
-            <button class="btn-ghost" type="button" @click="requestLogout">Logout</button>
-          </div>
-        </header>
-
-        <div class="admin-tabs-wrap">
-          <div class="admin-tabs-row">
-            <button
-              v-if="adminTabsHasOverflow"
-              class="admin-tabs-scroll-button admin-tabs-scroll-button--left"
-              type="button"
-              aria-label="Scroll admin sections left"
-              aria-controls="admin-tabs-scroll"
-              :disabled="!adminTabsCanScrollLeft"
-              @click="scrollAdminTabs(-1)"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
-            </button>
-            <div id="admin-tabs-scroll" ref="adminTabsScroll" class="tabs admin-tabs" @scroll="updateAdminTabsScrollState">
-              <button v-for="item in tabs" :key="item" :class="{ active: tab === item }" type="button" @click="selectTab(item)">
-                {{ item }}
-              </button>
-            </div>
-            <button
-              v-if="adminTabsHasOverflow"
-              class="admin-tabs-scroll-button admin-tabs-scroll-button--right"
-              type="button"
-              aria-label="Scroll admin sections right"
-              aria-controls="admin-tabs-scroll"
-              :disabled="!adminTabsCanScrollRight"
-              @click="scrollAdminTabs(1)"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
-            </button>
-          </div>
-        </div>
-
-    <div class="admin-content-stage">
-    <Transition name="admin-content" mode="out-in">
-    <div :key="tab" class="admin-content-panel">
-    <div v-if="error" class="error-box">{{ error }}</div>
-    <div v-if="loading" class="info-box">Loading admin data…</div>
-
-    <section v-if="tab === 'Overview' && dashboard" class="admin-grid">
-      <div class="metric card">
-        <span>Total storage</span>
-        <strong>{{ formatBytes(dashboard.total_disk_usage_bytes) }}</strong>
-      </div>
-      <div class="metric card">
-        <span>Uploads</span>
-        <strong>{{ dashboard.upload_count }}</strong>
-      </div>
-      <div class="metric card">
-        <span>Users</span>
-        <strong>{{ dashboard.user_count }}</strong>
-      </div>
-      <div class="metric card">
-        <span>Admins</span>
-        <strong>{{ dashboard.admin_count }}</strong>
-      </div>
-      <div v-if="dashboard.warnings.length" class="card wide danger-card">
-        <h2>Warnings</h2>
-        <p v-for="warning in dashboard.warnings" :key="warning">{{ warning }}</p>
-      </div>
-      <div class="card wide">
-        <div class="card-heading">
-          <h2>Recent uploads</h2>
-          <button v-if="dashboard.recent_uploads.length > 6" class="btn-ghost btn-sm" type="button" @click="selectTab('Uploads')">View all uploads</button>
-        </div>
-        <div class="table-scroll">
-          <table class="file-table admin-table">
-            <tbody>
-              <tr v-for="upload in dashboard.recent_uploads.slice(0, 6)" :key="upload.path">
-                <td>{{ uploadDisplayName(upload) }}</td>
-                <td class="upload-owner-cell">
-                  <span>{{ uploadOwner(upload) }}</span>
-                  <span v-if="isShareXUpload(upload)" class="upload-sharex-badge" aria-label="Uploaded with ShareX" title="Captured and uploaded with ShareX">
-                    <img :src="sharexLogoUrl" alt="" aria-hidden="true" />
-                    ShareX
-                  </span>
-                </td>
-                <td>{{ formatBytes(upload.size_bytes) }}</td>
-                <td>{{ ts(upload.created_at) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p v-if="!dashboard.recent_uploads.length" class="empty-state">No uploads yet.</p>
-      </div>
-      <div class="card wide">
-        <div class="card-heading">
-          <h2>Recent admin actions</h2>
-          <button v-if="dashboard.recent_audit.length > 6" class="btn-ghost btn-sm" type="button" @click="selectTab('Audit')">View all activity</button>
-        </div>
-        <div class="table-scroll">
-          <table class="file-table admin-table">
-            <tbody>
-              <tr v-for="entry in dashboard.recent_audit.slice(0, 6)" :key="entry.id">
-                <td>{{ ts(entry.created_at) }}</td>
-                <td>{{ entry.actor ?? 'system' }}</td>
-                <td>{{ entry.action }}</td>
-                <td>{{ entry.status }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p v-if="!dashboard.recent_audit.length" class="empty-state">No administrative actions recorded yet.</p>
-      </div>
-    </section>
-
-    <section v-if="tab === 'Users'" class="stack">
-      <div class="card create-user-card">
-        <div class="card-heading">
-          <div>
-            <h2>Create user</h2>
-            <p class="subtle">Create an account or generate a single-use registration token.</p>
-          </div>
-        </div>
-        <div class="create-mode-tabs" role="tablist" aria-label="Create user or token">
-          <button class="btn-ghost" :class="{ active: createMode === 'user' }" type="button" role="tab" :aria-selected="createMode === 'user'" @click="createMode = 'user'">User</button>
-          <button class="btn-ghost" :class="{ active: createMode === 'token' }" type="button" role="tab" :aria-selected="createMode === 'token'" @click="createMode = 'token'">Token</button>
-        </div>
-        <form class="form-grid" @submit.prevent="submitCreateMode">
-          <Transition name="panel-fade" mode="out-in">
-            <div :key="createMode" class="create-mode-panel">
-              <template v-if="createMode === 'user'">
-                <input v-model="newUser.username" placeholder="username" aria-label="username" />
-                <input v-model="newUser.password" type="password" placeholder="password" aria-label="password" />
-                <input v-model="newUser.upload_token" type="password" placeholder="custom upload token (optional)" aria-label="custom upload token (optional)" />
-                <label class="inline-check"><input v-model="newUser.is_admin" type="checkbox" /> administrator</label>
-                <button class="btn-orange" type="submit">Create user</button>
-              </template>
-              <template v-else>
-                <label>
-                  Token label
-                  <input v-model="newRegistrationToken.label" placeholder="e.g. contractor invite" aria-label="Token label" />
-                </label>
-                <div ref="registrationExpiryPicker" class="registration-expiry-picker" :class="{ open: registrationExpiryOpen }">
-                  <button
-                    class="registration-expiry-trigger"
-                    type="button"
-                    aria-label="Token expiration"
-                    aria-haspopup="listbox"
-                    :aria-expanded="registrationExpiryOpen"
-                    aria-controls="registration-expiry-menu"
-                    @click="toggleRegistrationExpiry"
-                    @keydown.escape.prevent="registrationExpiryOpen = false"
-                  >
-                    <span><small>Expires</small><strong>{{ selectedRegistrationExpiry.label }}</strong></span>
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
-                  </button>
-                  <Transition name="dropdown-fade">
-                    <div v-if="registrationExpiryOpen" id="registration-expiry-menu" class="registration-expiry-menu" role="listbox" aria-label="Token expiration">
-                      <button
-                        v-for="option in registrationTokenExpiryOptions"
-                        :key="option.value"
-                        type="button"
-                        role="option"
-                        :aria-selected="option.value === newRegistrationToken.ttl_seconds"
-                        :class="{ selected: option.value === newRegistrationToken.ttl_seconds }"
-                        @click="selectRegistrationExpiry(option.value)"
-                      >
-                        {{ option.label }} <span v-if="option.value === newRegistrationToken.ttl_seconds" aria-hidden="true">✓</span>
-                      </button>
-                    </div>
-                  </Transition>
-                </div>
-                <p class="subtle token-help">This token can be used once to create one account.</p>
-                <button class="btn-orange" type="submit">Generate token</button>
-              </template>
-            </div>
-          </Transition>
-        </form>
-      </div>
-
-      <div class="card registration-token-list-card">
-        <div class="card-heading">
-          <div>
-            <h2>Registration tokens</h2>
-            <p class="subtle">Single-use invitations for creating accounts.</p>
-          </div>
-          <div class="registration-token-heading-actions">
-            <span class="registration-token-count"><strong>{{ activeRegistrationTokenCount }}</strong> active</span>
-            <button v-if="hasRegistrationTokenHistory" class="btn-ghost btn-sm" type="button" @click="requestRegistrationTokenHistoryClear">Clear history</button>
-          </div>
-        </div>
-        <div v-if="registrationTokensLoading" class="empty-state registration-token-empty">Loading tokens…</div>
-        <div v-else-if="registrationTokens.length" class="registration-token-list">
-          <article v-for="token in registrationTokens" :key="token.token_ref" class="registration-token-row" :class="`status-${token.status}`">
-            <div class="registration-token-mark" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="9" cy="8" r="3"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0M17 13v7M13.5 16.5h7"/></svg>
-            </div>
-            <div class="registration-token-main">
-              <strong>{{ token.label }}</strong>
-              <span>{{ registrationTokenSummary(token) }}</span>
-            </div>
-            <span class="registration-token-status" :class="token.status">{{ registrationTokenStatusLabel(token) }}</span>
-            <button v-if="token.status === 'available'" class="btn-ghost btn-sm" type="button" :aria-label="`Revoke ${token.label} token`" @click="requestRegistrationTokenRevoke(token)">Revoke</button>
-          </article>
-        </div>
-        <div v-else class="empty-state registration-token-empty">
-          <strong>No registration tokens yet</strong>
-          <span>Generate one above.</span>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Users</h2>
-        <div ref="usersTableScroll" class="table-scroll users-table-scroll">
-        <table class="file-table admin-table users-table">
-          <thead><tr><th scope="col">User</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Uploads</th><th scope="col">Storage</th><th scope="col">Actions</th></tr></thead>
-          <tbody>
-            <tr v-for="user in pagedUsers" :key="user.username">
-              <td class="user-name-cell" data-label="User"><span>{{ user.username }}</span><div class="subtle">{{ user.upload_token_preview ? 'token configured' : 'no token' }}</div></td>
-              <td data-label="Role">{{ user.is_admin ? 'admin' : 'user' }}</td>
-              <td data-label="Status">{{ user.suspended_at ? `suspended ${ts(user.suspended_at)}` : 'active' }}</td>
-              <td class="user-uploads-cell" data-label="Uploads">{{ user.upload_count }}</td>
-              <td data-label="Storage">{{ formatBytes(user.disk_usage_bytes) }}</td>
-              <td class="actions user-actions-cell">
-                <div class="user-actions">
-                  <button class="btn-ghost user-more" type="button" aria-label="More actions" :aria-controls="`user-actions-${user.username}`" :aria-expanded="userRowMenuOpen === user.username ? 'true' : 'false'" @click="toggleUserRowMenu(user.username, $event)"><span class="user-more-icon" aria-hidden="true">⋯</span><span class="user-more-label" aria-hidden="true">More</span></button>
-                  <button class="btn-red" type="button" @click="requestUserDelete(user.username)">Delete</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        </div>
-        <p v-if="!pagedUsers.length && !loading" class="empty-state">No users yet.</p>
-        <div class="pagination-bar" aria-label="User pagination">
-          <span>{{ pageLabel('Users', users.length) }}</span>
-          <div>
-            <button class="btn-ghost" type="button" :disabled="pageFor('Users', users.length) <= 1" @click="setPage('Users', pageFor('Users', users.length) - 1, users.length)">Previous</button>
-            <button class="btn-ghost" type="button" :disabled="pageFor('Users', users.length) >= usersPageCount" @click="setPage('Users', pageFor('Users', users.length) + 1, users.length)">Next</button>
-          </div>
-        </div>
-      </div>
-      <Teleport to="body">
-        <Transition name="dropdown-fade" @after-leave="userRowMenuStyle = {}">
-          <div v-if="activeUserMenuUser" :key="activeUserMenuUser.username" :id="`user-actions-${activeUserMenuUser.username}`" ref="userRowMenuPanel" class="user-row-menu-panel" :style="userRowMenuStyle" role="group" aria-label="User actions" @keydown.escape.prevent="closeUserRowMenu(true)">
-            <button class="menu-action" type="button" @click="updateUserFromMenu(activeUserMenuUser!, { suspended: !activeUserMenuUser!.suspended_at }, activeUserMenuUser!.suspended_at ? 'User unsuspended' : 'User suspended')">{{ activeUserMenuUser.suspended_at ? 'Unsuspend' : 'Suspend' }}</button>
-            <button class="menu-action" type="button" @click="updateUserFromMenu(activeUserMenuUser!, { is_admin: !activeUserMenuUser!.is_admin }, 'Role updated')">{{ activeUserMenuUser.is_admin ? 'Demote' : 'Promote' }}</button>
-            <button class="menu-action" type="button" @click="rotateToken(activeUserMenuUser!.username); closeUserRowMenu(true)">Rotate token</button>
-            <button
-              class="menu-action danger"
-              type="button"
-              :data-user-name="activeUserMenuUser?.username"
-              @click="requestUserPurgeFromMenu(($event.currentTarget as HTMLButtonElement).dataset.userName ?? '')"
-            >Purge uploads</button>
-          </div>
-        </Transition>
-      </Teleport>
-    </section>
-
-    <section v-if="tab === 'Uploads'" class="stack">
-      <div class="card">
-        <div class="upload-toolbar">
-          <div class="upload-toolbar-main">
-            <CustomSelect v-model="filterOwner" label="Owner" :options="ownerFilterOptions" />
-            <CustomSelect v-model="filterExpired" label="Expiry" :options="expiryFilterOptions" />
-            <label class="upload-search">
-              <input v-model="filterText" placeholder="" aria-label="Search uploads" />
-              <span v-if="!filterText" class="upload-search-placeholder" aria-hidden="true">Search <strong>{{ uploads.length }}</strong> uploads</span>
-              <svg v-if="searchingUploads" class="search-spinner" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8" stroke-opacity=".28"/><path d="M20 12a8 8 0 0 0-8-8"/></svg>
-              <button v-else-if="filterText" class="search-clear" type="button" aria-label="Clear search" title="Clear search" @click="filterText = ''">×</button>
-              <svg v-else aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-            </label>
-          </div>
-          <button class="btn-red" type="button" :disabled="!filteredUploads.length || loading" @click="deleteAdminUploads(filteredUploads.map((upload) => upload.path), 'All matching uploads deleted')">Delete all</button>
-        </div>
-        <div class="upload-list-toolbar">
-          <div class="upload-selection-bar" aria-label="Upload selection">
-          <label
-            class="select-all"
-            :class="{ 'selection-disabled': !pagedUploads.length || loading }"
-            :aria-disabled="!pagedUploads.length || loading ? 'true' : 'false'"
-          >
-            <input
-              type="checkbox"
-              :checked="allPagedUploadsSelected"
-              :disabled="!pagedUploads.length || loading"
-              aria-label="Select uploads on this page"
-              @change="toggleUploadPage(($event.target as HTMLInputElement).checked)"
-            />
-            <span>Select page</span>
-          </label>
-          <span class="selection-count">{{ selectedUploads.size }} selected</span>
-          <button
-            v-if="uploadsPageCount > 1 && allPagedUploadsSelected && !allFilteredUploadsSelected"
-            class="select-all-pages"
-            type="button"
-            :disabled="loading"
-            @click="selectAllFilteredUploads"
-          >
-            Select all {{ filteredUploads.length }} uploads
-          </button>
-            <span v-else-if="uploadsPageCount > 1 && allFilteredUploadsSelected" class="all-pages-selected">
-              All {{ filteredUploads.length }} uploads selected
-            </span>
-          <button v-if="selectedUploads.size" class="clear-selection" type="button" @click="clearUploadSelection">
-              Clear
-            </button>
-          </div>
-          <span class="upload-latest">Latest: {{ latestUploadDate }}</span>
-          <div class="upload-table-toolbar">
-          <div class="page-size-wrap">
-            <span class="page-size-label">Per page</span>
-            <div class="page-size-segment" role="group" aria-label="Uploads per page">
-              <button
-                v-for="size in UPLOAD_PAGE_SIZES"
-                :key="size"
-                class="page-size-btn"
-                :class="{ active: uploadsPageSize === size }"
-                :aria-pressed="uploadsPageSize === size ? 'true' : 'false'"
-                type="button"
-                @click="setUploadsPageSize(size)"
-              >
-                {{ size }}
-              </button>
-            </div>
-          </div>
-          <div class="admin-actions-menu">
-            <button
-              class="btn-ghost upload-actions-trigger"
-              type="button"
-              :disabled="!uploads.length || loading"
-              aria-haspopup="menu"
-              :aria-expanded="uploadsActionsOpen ? 'true' : 'false'"
-              @click="toggleUploadsActions"
-            >
-              Actions
-            </button>
-            <Transition name="dropdown-fade">
-              <div v-if="uploadsActionsOpen" class="admin-actions-menu-panel" role="menu">
-                <button class="menu-action" type="button" role="menuitem" :disabled="!selectedUploads.size" @click="deleteAdminUploads(Array.from(selectedUploads), 'Selected uploads deleted')">
-                  Delete selected
-                </button>
-                <button class="menu-action danger" type="button" role="menuitem" :disabled="!filteredUploads.length" @click="deleteAdminUploads(filteredUploads.map((upload) => upload.path), 'All matching uploads deleted')">
-                  Delete all
-                </button>
-                <button class="menu-action danger" type="button" role="menuitem" @click="requestPurgeExpired">
-                  Purge expired
-                </button>
-                <button class="menu-action" type="button" role="menuitem" :disabled="!selectedUploads.size" @click="clearUploadSelection(); uploadsActionsOpen = false">
-                  Clear selection
-                </button>
-              </div>
-            </Transition>
-          </div>
-          </div>
-        </div>
-        <div ref="uploadsTableScroll" class="table-scroll uploads-table-scroll">
-        <table class="file-table admin-table uploads-table">
-          <thead>
-            <tr>
-              <th scope="col" class="select-col" :class="{ 'selection-disabled': !pagedUploads.length || loading }">
-                <input
-                  type="checkbox"
-                  :checked="allPagedUploadsSelected"
-                  :disabled="!pagedUploads.length || loading"
-                  aria-label="Select uploads on this page"
-                  @change="toggleUploadPage(($event.target as HTMLInputElement).checked)"
-                />
-              </th>
-              <th scope="col">Name</th><th scope="col">Owner</th><th scope="col" class="upload-size">Size</th><th scope="col">Created</th><th scope="col" class="upload-expires">Expires</th><th scope="col"></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="upload in pagedUploads" :key="upload.path">
-              <td class="select-col"><input type="checkbox" :checked="selectedUploads.has(upload.path)" :aria-label="`Select ${upload.path}`" @change="toggleSelection(upload.path, ($event.target as HTMLInputElement).checked)" /></td>
-              <td class="upload-name-cell">
-                <span class="upload-file-icon" aria-hidden="true">
-                  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>
-                </span>
-                <button class="upload-name-link" type="button" :aria-label="uploadDisplayName(upload)" :title="uploadDisplayName(upload)" @click="openUploadPreview(upload)">
-                  <span class="upload-filename-base" @mouseenter="showUploadHover(upload, $event)" @mousemove="moveUploadHover" @mouseleave="hideUploadHover">{{ splitUploadDisplayName(upload).base }}</span>
-                  <span v-if="splitUploadDisplayName(upload).ext" class="upload-filename-ext">{{ splitUploadDisplayName(upload).ext }}</span>
-                </button>
-              </td>
-              <td class="upload-owner-cell" data-label="Owner">
-                <span>{{ uploadOwner(upload) }}</span>
-                <span v-if="isShareXUpload(upload)" class="upload-sharex-badge" aria-label="Uploaded with ShareX" title="Captured and uploaded with ShareX">
-                  <img :src="sharexLogoUrl" alt="" aria-hidden="true" />
-                  ShareX
-                </span>
-              </td>
-              <td class="upload-size" data-label="Size">{{ formatBytes(upload.size_bytes) }}</td>
-              <td data-label="Created">{{ ts(upload.created_at) }}</td>
-              <td class="upload-expires" data-label="Expires">{{ upload.expired ? 'Expired' : (upload.expires_at ? ts(upload.expires_at) : 'Never') }}</td>
-              <td class="upload-row-actions">
-                <a class="btn-ghost upload-action" :href="uploadDownloadUrl(upload)" aria-label="Download">
-                  <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                  <span>Download</span>
-                </a>
-                <button class="btn-orange upload-action" type="button" :aria-label="copiedUploadPath === upload.path ? 'Copied' : 'Copy preview link'" @click="copyUploadLink(upload)">
-                  <Transition name="copy-feedback" mode="out-in">
-                    <svg v-if="copiedUploadPath === upload.path" key="copied" class="copy-feedback-icon" aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>
-                    <svg v-else key="copy" aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                  </Transition>
-                  <span>{{ copiedUploadPath === upload.path ? 'Copied' : 'Copy' }}</span>
-                </button>
-                <div class="upload-row-menu">
-                  <button class="btn-ghost upload-more" type="button" aria-label="More" :aria-expanded="uploadRowMenuOpen === upload.path ? 'true' : 'false'" @click="toggleUploadRowMenu(upload.path)">⋯</button>
-                  <Transition name="dropdown-fade">
-                    <div v-if="uploadRowMenuOpen === upload.path" class="upload-row-menu-panel" role="menu">
-                      <button class="menu-action" type="button" role="menuitem" @click="openUploadPreview(upload)">Preview</button>
-                      <button class="menu-action danger" type="button" role="menuitem" @click="deleteUploadWithConfirmation(upload); uploadRowMenuOpen = null">Delete</button>
-                    </div>
-                  </Transition>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        </div>
-        <div v-if="!pagedUploads.length && !loading" class="upload-empty-state">
-          <template v-if="hasUploadFilters">
-            <strong>No matching files</strong>
-            <p>Try a different filename or clear the search field.</p>
-          </template>
-          <template v-else>
-            <strong>No uploads yet.</strong>
-            <p>Upload a file to get started.</p>
-          </template>
-        </div>
-        <div class="pagination-bar" aria-label="Upload pagination">
-          <span>{{ pageLabel('Uploads', filteredUploads.length, uploadsPageSize) }}</span>
-          <div>
-            <button class="btn-ghost" type="button" :disabled="pageFor('Uploads', filteredUploads.length, uploadsPageSize) <= 1" @click="setPage('Uploads', pageFor('Uploads', filteredUploads.length, uploadsPageSize) - 1, filteredUploads.length, uploadsPageSize)">Previous</button>
-            <button class="btn-ghost" type="button" :disabled="pageFor('Uploads', filteredUploads.length, uploadsPageSize) >= uploadsPageCount" @click="setPage('Uploads', pageFor('Uploads', filteredUploads.length, uploadsPageSize) + 1, filteredUploads.length, uploadsPageSize)">Next</button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <FilePreview
-      v-if="previewUpload && previewUploadFile"
-      :file="previewUploadFile"
-      :source-url="adminUploadContentUrl(previewUpload.path)"
-      :display-name="uploadDisplayName(previewUpload)"
-      :mime-type="previewUpload.content_type ?? undefined"
-      :password-salt="previewUpload.password_salt ?? undefined"
-      @close="closeUploadPreview"
-      @download="downloadPreviewUpload"
-    />
-
-    <div v-if="hoverUploadPreview" class="upload-hover-preview" :style="{ left: `${hoverUploadPreview.x}px`, top: `${hoverUploadPreview.y}px` }">
-      <img :src="fileUrl(uploadFileName(hoverUploadPreview.upload))" :alt="uploadDisplayName(hoverUploadPreview.upload)" />
-      <div class="upload-hover-name">{{ splitUploadDisplayName(hoverUploadPreview.upload).base }}</div>
-    </div>
-
-    <section v-if="tab === 'Settings'" class="settings-page">
-      <header class="settings-intro">
-        <p class="settings-eyebrow">Global settings</p>
-        <h2>Configure your service</h2>
-        <p class="subtle">Manage how your service appears and set limits for uploads and registrations.</p>
+      <header class="admin-header">
+        <h1>Admin panel</h1>
       </header>
 
-      <div class="settings-groups">
-      <section class="settings-group settings-group-branding">
-        <header class="settings-group-heading">
-          <div><h3>Identity</h3><p>How the service presents itself to visitors.</p></div>
-        </header>
-        <div class="settings-fields">
-          <label><span>App name</span><small>The internal name shown in navigation and account areas.</small><input v-model="settingsForm.app_name" /></label>
-          <label><span>Public title</span><small>The browser title and public-facing site name.</small><input v-model="settingsForm.public_title" /></label>
-          <label class="span-2"><span>Base API URL</span><small>Leave blank to use this deployment’s default API.</small><input v-model="settingsForm.base_api_url" placeholder="https://papi.example.com" /></label>
-          <div class="branding-field span-2">
-            <div class="branding-field-copy">
-              <span>Accent color</span>
-              <small>Recolors accent highlights across the site, in both light and dark themes.</small>
-            </div>
-            <button class="branding-accent-btn" type="button" data-testid="accent-open" @click="openAccentDialog">
-              <span class="accent-swatch" :style="{ background: currentAccent }"></span>
-              <code>{{ currentAccent }}</code>
-              <span class="branding-change">Change</span>
+      <div class="admin-tabs-wrap">
+        <div class="admin-tabs-row">
+          <button
+            v-if="adminTabsHasOverflow"
+            class="admin-tabs-scroll-button admin-tabs-scroll-button--left"
+            type="button"
+            aria-label="Scroll admin sections left"
+            aria-controls="admin-tabs-scroll"
+            :disabled="!adminTabsCanScrollLeft"
+            @click="scrollAdminTabs(-1)"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
+          </button>
+          <nav
+            id="admin-tabs-scroll"
+            ref="adminTabsScroll"
+            class="tabs admin-tabs"
+            aria-label="Admin sections"
+            @scroll="updateAdminTabsScrollState"
+          >
+            <button
+              v-for="item in tabs"
+              :key="item"
+              :class="{ active: tab === item }"
+              :aria-label="item"
+              :aria-current="tab === item ? 'page' : undefined"
+              type="button"
+              @click="selectTab(item)"
+            >
+              <span>{{ item }}</span>
+              <span
+                v-if="item === 'Webhooks' && hasFailedWebhookDeliveries"
+                class="tab-alert-dot"
+                aria-hidden="true"
+                title="Failed webhook deliveries"
+              ></span>
+              <span v-if="tabCount(item) !== null" class="tab-count" aria-hidden="true">{{ tabCount(item) }}</span>
             </button>
-          </div>
-          <div class="branding-field span-2">
-            <div class="branding-field-copy">
-              <span>Site logo</span>
-              <small>Shown in the sidebar and as the browser-tab favicon. Choose a preset icon or upload an image.</small>
-            </div>
-            <button class="branding-logo-btn" type="button" data-testid="logo-open" @click="openLogoDialog">
-              <span class="logo-swatch" aria-hidden="true">
-                <img v-if="currentLogo.type === 'upload' && currentLogo.dataUrl" :src="currentLogo.dataUrl" alt="" />
-                <svg v-else viewBox="0 0 24 24" v-html="presetInnerSvg(currentLogo.preset ?? 'trash')"></svg>
-              </span>
-              <span class="logo-swatch-label">{{ currentLogo.type === 'upload' ? 'Uploaded image' : (currentLogo.preset ?? 'Default') }}</span>
-              <span class="branding-change">Change</span>
-            </button>
-          </div>
+          </nav>
+          <button
+            v-if="adminTabsHasOverflow"
+            class="admin-tabs-scroll-button admin-tabs-scroll-button--right"
+            type="button"
+            aria-label="Scroll admin sections right"
+            aria-controls="admin-tabs-scroll"
+            :disabled="!adminTabsCanScrollRight"
+            @click="scrollAdminTabs(1)"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
+          </button>
         </div>
-      </section>
-
-      <section class="settings-group">
-        <header class="settings-group-heading">
-          <div><h3>Guardrails</h3><p>Set the boundaries for uploads and account access.</p></div>
-        </header>
-        <div class="settings-fields">
-          <div class="setting-slider span-2">
-            <div class="setting-slider-heading"><div><strong>File size limit</strong><small>Rejects any single upload larger than this amount. This applies to files and text pastes. Disabled means there is no application-level limit.</small></div><output>{{ fileSizeLimitLabel }}</output></div>
-            <input v-model.number="fileSizeLimitGb" type="range" min="0" max="100" step="1" aria-label="Maximum file size in gigabytes" />
-            <div class="range-labels"><span>Disabled</span><span>50 GB</span><span>100 GB</span></div>
-          </div>
-          <div class="upload-access-control span-2">
-            <div><strong>Anonymous uploads</strong><small>Private requires an account or token. Public lets anyone upload without signing in.</small></div>
-            <div class="upload-access-toggle" role="group" aria-label="Anonymous upload access">
-              <button :aria-pressed="settingsForm.upload_access_mode === 'private'" :class="{ selected: settingsForm.upload_access_mode === 'private' }" aria-label="Private uploads" type="button" @click="settingsForm.upload_access_mode = 'private'"><strong>Private</strong><small>Account or token required</small></button>
-              <button :aria-pressed="settingsForm.upload_access_mode === 'public'" :class="{ selected: settingsForm.upload_access_mode === 'public' }" aria-label="Public uploads" type="button" @click="settingsForm.upload_access_mode = 'public'"><strong>Public</strong><small>Anyone can upload</small></button>
-            </div>
-          </div>
-          <label class="inline-check span-2"><input v-model="settingsForm.registration_enabled" type="checkbox" /> <span><strong>Allow new registrations</strong><small>When disabled, visitors can still sign in but cannot create accounts.</small></span></label>
-          <label class="inline-check span-2"><input v-model="settingsForm.passkeys_enabled" type="checkbox" /> <span><strong>Enable passkeys</strong><small>Allow passkey registration and passwordless login for supported browsers.</small></span></label>
-          <label class="inline-check span-2"><input v-model="settingsForm.turnstile_enabled" type="checkbox" /> <span><strong>Enable Turnstile</strong><small>Require Cloudflare Turnstile verification before account login.</small></span></label>
-          <div v-if="settingsForm.turnstile_enabled" class="settings-fields span-2">
-            <label class="turnstile-key-field"><span>Turnstile site key</span><small>Public site key shown in the browser.</small><input v-model="settingsForm.turnstile_site_key" autocomplete="off" placeholder="Enter a new key to replace the existing one" /></label>
-            <label class="turnstile-key-field"><span>Turnstile secret key</span><small>Private server verification key. It is never displayed after saving.</small><input v-model="settingsForm.turnstile_secret_key" type="password" autocomplete="new-password" :placeholder="turnstileSecretPlaceholder" /></label>
-          </div>
-        </div>
-      </section>
       </div>
 
-      <div class="settings-footer">
-        <p>Changes apply to the public service after saving.</p>
-        <button class="btn-orange" type="button" @click="saveSettings">Save settings</button>
+      <div class="admin-content-stage">
+        <Transition name="admin-content" mode="out-in">
+          <div :key="tab" class="admin-content-panel">
+            <div v-if="error" class="error-box" role="alert">
+              <span>{{ error }}</span>
+              <button class="btn-ghost btn-sm" type="button" @click="retryCurrentScope">Retry</button>
+            </div>
+
+            <template v-if="tab === 'Overview' && loading && !dashboard">
+              <section class="admin-grid" role="status" aria-label="Loading overview">
+                <div v-for="n in 4" :key="n" class="metric card skeleton-card">
+                  <span class="skeleton skeleton-label"></span>
+                  <span class="skeleton skeleton-metric"></span>
+                </div>
+                <div class="card wide skeleton-card">
+                  <div class="skeleton skeleton-heading"></div>
+                  <div class="skeleton skeleton-row"></div>
+                  <div class="skeleton skeleton-row"></div>
+                  <div class="skeleton skeleton-row"></div>
+                </div>
+              </section>
+            </template>
+
+            <div v-else-if="loading && !loadedScopes.has(tabToScope(tab))" class="card skeleton-card" role="status" :aria-label="`Loading ${tab.toLowerCase()}`">
+              <div class="skeleton skeleton-heading"></div>
+              <div class="skeleton skeleton-row"></div>
+              <div class="skeleton skeleton-row"></div>
+              <div class="skeleton skeleton-row"></div>
+            </div>
+
+            <section v-if="tab === 'Overview' && dashboard" class="admin-grid">
+              <div class="metric card">
+                <span>Total storage</span>
+                <strong>{{ formatBytes(dashboard.total_disk_usage_bytes) }}</strong>
+              </div>
+              <div class="metric card">
+                <span>Uploads</span>
+                <strong>{{ dashboard.upload_count }}</strong>
+              </div>
+              <div class="metric card">
+                <span>Users</span>
+                <strong>{{ dashboard.user_count }}</strong>
+              </div>
+              <div class="metric card">
+                <span>Admins</span>
+                <strong>{{ dashboard.admin_count }}</strong>
+              </div>
+
+              <div v-if="dashboard.warnings.length" class="card wide danger-card" role="alert">
+                <h2>Warnings</h2>
+                <p v-for="warning in dashboard.warnings" :key="warning">{{ warning }}</p>
+              </div>
+
+              <div v-if="failedWebhookDeliveryCount > 0 || dashboard.suspended_user_count > 0" class="wide overview-alerts">
+                <div v-if="failedWebhookDeliveryCount > 0" class="card alert-banner is-error">
+                  <div>
+                    <strong>{{ failedWebhookDeliveryCount }} failed webhook {{ failedWebhookDeliveryCount === 1 ? 'delivery' : 'deliveries' }}</strong>
+                    <p class="subtle">Check recent webhook delivery errors and endpoint responses.</p>
+                  </div>
+                  <button class="btn-secondary btn-sm" type="button" @click="selectTab('Webhooks')">Inspect webhooks</button>
+                </div>
+                <div v-if="dashboard.suspended_user_count > 0" class="card alert-banner is-warning">
+                  <div>
+                    <strong>{{ dashboard.suspended_user_count }} suspended {{ dashboard.suspended_user_count === 1 ? 'account' : 'accounts' }}</strong>
+                    <p class="subtle">Suspended accounts cannot sign in or upload files.</p>
+                  </div>
+                  <button class="btn-secondary btn-sm" type="button" @click="selectTab('Users')">Manage users</button>
+                </div>
+              </div>
+
+              <div class="card wide">
+                <div class="card-heading">
+                  <h2>Recent uploads</h2>
+                  <button v-if="dashboard.recent_uploads.length > 6" class="btn-ghost btn-sm" type="button" @click="selectTab('Uploads')">View all uploads</button>
+                </div>
+                <div class="table-scroll">
+                  <table class="file-table admin-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">File</th>
+                        <th scope="col">Owner</th>
+                        <th scope="col">Size</th>
+                        <th scope="col">Created</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="upload in dashboard.recent_uploads.slice(0, 6)" :key="upload.path">
+                        <td>{{ uploadDisplayName(upload) }}</td>
+                        <td class="upload-owner-cell">
+                          <span>{{ uploadOwner(upload) }}</span>
+                          <ShareXBadge v-if="isShareXUpload(upload)" compact />
+                        </td>
+                        <td>{{ formatBytes(upload.size_bytes) }}</td>
+                        <td>{{ ts(upload.created_at) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p v-if="!dashboard.recent_uploads.length" class="empty-state">No uploads yet.</p>
+              </div>
+
+              <div class="card wide">
+                <div class="card-heading">
+                  <h2>Recent admin actions</h2>
+                  <button v-if="dashboard.recent_audit.length > 6" class="btn-ghost btn-sm" type="button" @click="selectTab('Audit')">View all activity</button>
+                </div>
+                <div class="table-scroll">
+                  <table class="file-table admin-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Time</th>
+                        <th scope="col">Actor</th>
+                        <th scope="col">Action</th>
+                        <th scope="col">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="entry in dashboard.recent_audit.slice(0, 6)" :key="entry.id">
+                        <td>{{ ts(entry.created_at) }}</td>
+                        <td>{{ entry.actor ?? 'system' }}</td>
+                        <td>{{ entry.action }}</td>
+                        <td><StatusBadge :variant="auditStatusVariant(entry.status)" :label="auditStatusLabel(entry.status)" /></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p v-if="!dashboard.recent_audit.length" class="empty-state">No administrative actions recorded yet.</p>
+              </div>
+            </section>
+
+            <section v-if="tab === 'Users'" class="stack">
+              <div class="card create-user-card">
+                <div class="card-heading">
+                  <div>
+                    <h2>Create user</h2>
+                    <p class="subtle">Create an account or generate a single-use registration token.</p>
+                  </div>
+                </div>
+                <div class="create-mode-tabs" role="tablist" aria-label="Create user or token">
+                  <button class="btn-ghost" :class="{ active: createMode === 'user' }" type="button" role="tab" :aria-selected="createMode === 'user'" @click="createMode = 'user'">User</button>
+                  <button class="btn-ghost" :class="{ active: createMode === 'token' }" type="button" role="tab" :aria-selected="createMode === 'token'" @click="createMode = 'token'">Token</button>
+                </div>
+                <form class="form-grid" @submit.prevent="submitCreateMode">
+                  <Transition name="panel-fade" mode="out-in">
+                    <div :key="createMode" class="create-mode-panel">
+                      <template v-if="createMode === 'user'">
+                        <div class="create-user-fields">
+                          <label class="field-group" for="create-user-username">
+                            <span>Username</span>
+                            <input
+                              id="create-user-username"
+                              v-model="newUser.username"
+                              autocomplete="off"
+                              placeholder="Enter username"
+                              required
+                            />
+                          </label>
+                          <label class="field-group" for="create-user-password">
+                            <span>Password</span>
+                            <input
+                              id="create-user-password"
+                              v-model="newUser.password"
+                              type="password"
+                              autocomplete="new-password"
+                              placeholder="Enter password"
+                              required
+                            />
+                          </label>
+                          <label class="field-group span-2" for="create-user-upload-token">
+                            <span>Custom upload token (optional)</span>
+                            <input
+                              id="create-user-upload-token"
+                              v-model="newUser.upload_token"
+                              type="password"
+                              autocomplete="off"
+                              placeholder="Leave blank to auto-generate a secure token"
+                            />
+                          </label>
+                        </div>
+                        <label class="inline-check">
+                          <input v-model="newUser.is_admin" type="checkbox" />
+                          <span>Grant administrator permissions</span>
+                        </label>
+                        <button class="btn-primary" type="submit" :disabled="actionBusy">
+                          {{ actionBusy ? 'Creating…' : 'Create user' }}
+                        </button>
+                      </template>
+                      <template v-else>
+                        <div class="create-token-fields">
+                          <label class="field-group" for="create-token-label">
+                            <span>Token label</span>
+                            <input
+                              id="create-token-label"
+                              v-model="newRegistrationToken.label"
+                              autocomplete="off"
+                              placeholder="e.g. contractor invite"
+                            />
+                          </label>
+                          <div class="field-group">
+                            <CustomSelect
+                              v-model="newRegistrationToken.ttl_seconds"
+                              label="Token expiration"
+                              :options="registrationTokenExpiryOptions"
+                            />
+                          </div>
+                        </div>
+                        <p class="subtle token-help">This token can be used once to create one account.</p>
+                        <button class="btn-primary" type="submit" :disabled="actionBusy">
+                          {{ actionBusy ? 'Generating…' : 'Generate token' }}
+                        </button>
+                      </template>
+                    </div>
+                  </Transition>
+                </form>
+              </div>
+
+              <div class="card registration-token-list-card">
+                <div class="card-heading">
+                  <div>
+                    <h2>Registration tokens</h2>
+                    <p class="subtle">Single-use invitations for creating accounts.</p>
+                  </div>
+                  <div class="registration-token-heading-actions">
+                    <span class="registration-token-count"><strong>{{ activeRegistrationTokenCount }}</strong> active</span>
+                    <button v-if="hasRegistrationTokenHistory" class="btn-ghost btn-sm" type="button" :disabled="actionBusy" @click="requestRegistrationTokenHistoryClear">Clear history</button>
+                  </div>
+                </div>
+                <div v-if="registrationTokensLoading" class="empty-state registration-token-empty" role="status">Loading tokens…</div>
+                <div v-else-if="registrationTokens.length" class="registration-token-list">
+                  <article v-for="token in registrationTokens" :key="token.token_ref" class="registration-token-row" :class="`status-${token.status}`">
+                    <div class="registration-token-mark" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="9" cy="8" r="3"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0M17 13v7M13.5 16.5h7"/></svg>
+                    </div>
+                    <div class="registration-token-main">
+                      <strong>{{ token.label }}</strong>
+                      <span>{{ registrationTokenSummary(token) }}</span>
+                    </div>
+                    <StatusBadge
+                      class="registration-token-badge"
+                      :variant="registrationTokenStatusVariant(token)"
+                      :label="registrationTokenStatusLabel(token)"
+                    />
+                    <button v-if="token.status === 'available'" class="btn-ghost btn-sm" type="button" :disabled="actionBusy" :aria-label="`Revoke ${token.label} token`" @click="requestRegistrationTokenRevoke(token)">Revoke</button>
+                  </article>
+                </div>
+                <div v-else class="empty-state registration-token-empty">
+                  <strong>No registration tokens yet</strong>
+                  <span>Generate one above.</span>
+                </div>
+              </div>
+
+              <div class="card">
+                <h2>Users</h2>
+                <div ref="usersTableScroll" class="table-scroll users-table-scroll">
+                  <table class="file-table admin-table users-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">User</th>
+                        <th scope="col">Role</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Uploads</th>
+                        <th scope="col">Storage</th>
+                        <th scope="col">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="user in pagedUsers" :key="user.username">
+                        <td class="user-name-cell" data-label="User">
+                          <div class="user-name-row">
+                            <span>{{ user.username }}</span>
+                            <StatusBadge v-if="isCurrentUser(user.username)" variant="neutral" label="You" />
+                          </div>
+                          <div class="subtle">{{ user.upload_token_preview ? 'token configured' : 'no token' }}</div>
+                        </td>
+                        <td data-label="Role">
+                          <StatusBadge :variant="user.is_admin ? 'enabled' : 'neutral'" :label="user.is_admin ? 'Admin' : 'Member'" />
+                        </td>
+                        <td data-label="Status">
+                          <StatusBadge
+                            :variant="user.suspended_at ? 'error' : 'enabled'"
+                            :label="user.suspended_at ? 'Suspended' : 'Active'"
+                            :title="user.suspended_at ? `Suspended ${ts(user.suspended_at)}` : undefined"
+                          />
+                        </td>
+                        <td class="user-uploads-cell" data-label="Uploads">{{ user.upload_count }}</td>
+                        <td data-label="Storage">{{ formatBytes(user.disk_usage_bytes) }}</td>
+                        <td class="actions user-actions-cell">
+                          <div class="user-actions">
+                            <button
+                              class="btn-ghost user-more"
+                              type="button"
+                              aria-label="More actions"
+                              :aria-controls="`user-actions-${user.username}`"
+                              :aria-expanded="userRowMenuOpen === user.username ? 'true' : 'false'"
+                              @click="toggleUserRowMenu(user.username, $event)"
+                            >
+                              <span class="user-more-icon" aria-hidden="true">⋯</span>
+                              <span class="user-more-label" aria-hidden="true">More</span>
+                            </button>
+                            <button
+                              class="btn-danger btn-sm"
+                              type="button"
+                              :disabled="isCurrentUser(user.username) || actionBusy"
+                              :title="isCurrentUser(user.username) ? 'You cannot modify your own account' : undefined"
+                              @click="requestUserDelete(user.username)"
+                            >Delete</button>
+                          </div>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p v-if="!pagedUsers.length && !loading" class="empty-state">No users yet.</p>
+                <div class="pagination-bar" aria-label="User pagination">
+                  <span>{{ pageLabel('Users', users.length) }}</span>
+                  <div>
+                    <button class="btn-ghost" type="button" :disabled="pageFor('Users', users.length) <= 1" @click="setPage('Users', pageFor('Users', users.length) - 1, users.length)">Previous</button>
+                    <button class="btn-ghost" type="button" :disabled="pageFor('Users', users.length) >= usersPageCount" @click="setPage('Users', pageFor('Users', users.length) + 1, users.length)">Next</button>
+                  </div>
+                </div>
+              </div>
+
+              <Teleport to="body">
+                <Transition name="dropdown-fade" @after-leave="userRowMenuStyle = {}">
+                  <div
+                    v-if="activeUserMenuUser"
+                    :key="activeUserMenuUser.username"
+                    :id="`user-actions-${activeUserMenuUser.username}`"
+                    ref="userRowMenuPanel"
+                    class="user-row-menu-panel"
+                    :style="userRowMenuStyle"
+                    role="group"
+                    aria-label="User actions"
+                    @keydown.escape.prevent="closeUserRowMenu(true)"
+                  >
+                    <button
+                      class="menu-action"
+                      type="button"
+                      :disabled="isCurrentUser(activeUserMenuUser.username) || actionBusy"
+                      :title="isCurrentUser(activeUserMenuUser.username) ? 'You cannot modify your own account' : undefined"
+                      @click="updateUserFromMenu(activeUserMenuUser!, { suspended: !activeUserMenuUser!.suspended_at }, activeUserMenuUser!.suspended_at ? 'User unsuspended' : 'User suspended')"
+                    >{{ activeUserMenuUser.suspended_at ? 'Unsuspend' : 'Suspend' }}</button>
+                    <button
+                      class="menu-action"
+                      type="button"
+                      :disabled="isCurrentUser(activeUserMenuUser.username) || actionBusy"
+                      :title="isCurrentUser(activeUserMenuUser.username) ? 'You cannot modify your own account' : undefined"
+                      @click="updateUserFromMenu(activeUserMenuUser!, { is_admin: !activeUserMenuUser!.is_admin }, 'Role updated')"
+                    >{{ activeUserMenuUser.is_admin ? 'Demote' : 'Promote' }}</button>
+                    <button
+                      class="menu-action"
+                      type="button"
+                      :disabled="actionBusy"
+                      @click="rotateToken(activeUserMenuUser!.username); closeUserRowMenu(true)"
+                    >Rotate token</button>
+                    <button
+                      class="menu-action danger"
+                      type="button"
+                      :disabled="actionBusy"
+                      :data-user-name="activeUserMenuUser?.username"
+                      @click="requestUserPurgeFromMenu(($event.currentTarget as HTMLButtonElement).dataset.userName ?? '')"
+                    >Purge uploads</button>
+                  </div>
+                </Transition>
+              </Teleport>
+            </section>
+
+            <section v-if="tab === 'Uploads'" class="stack">
+              <div class="card">
+                <div class="upload-toolbar">
+                  <div class="upload-toolbar-main">
+                    <CustomSelect v-model="filterOwner" label="Owner" :options="ownerFilterOptions" />
+                    <CustomSelect v-model="filterExpired" label="Expiry" :options="expiryFilterOptions" />
+                    <label class="upload-search">
+                      <input v-model="filterText" placeholder="" aria-label="Search uploads" />
+                      <span v-if="!filterText" class="upload-search-placeholder" aria-hidden="true">Search <strong>{{ uploads.length }}</strong> uploads</span>
+                      <svg v-if="searchingUploads" class="search-spinner" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8" stroke-opacity=".28"/><path d="M20 12a8 8 0 0 0-8-8"/></svg>
+                      <button v-else-if="filterText" class="search-clear" type="button" aria-label="Clear search" title="Clear search" @click="filterText = ''">×</button>
+                      <svg v-else aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="upload-list-toolbar">
+                  <div class="upload-selection-bar" aria-label="Upload selection">
+                    <span class="selection-count">{{ selectedUploads.size }} selected</span>
+                    <button
+                      v-if="uploadsPageCount > 1 && allPagedUploadsSelected && !allFilteredUploadsSelected"
+                      class="select-all-pages"
+                      type="button"
+                      :disabled="loading || actionBusy"
+                      @click="selectAllFilteredUploads"
+                    >
+                      Select all {{ filteredUploads.length }} uploads
+                    </button>
+                    <span v-else-if="uploadsPageCount > 1 && allFilteredUploadsSelected" class="all-pages-selected">
+                      All {{ filteredUploads.length }} uploads selected
+                    </span>
+                    <button
+                      v-if="selectedUploads.size"
+                      class="btn-danger btn-sm"
+                      type="button"
+                      :disabled="actionBusy"
+                      @click="deleteAdminUploads(Array.from(selectedUploads), 'Selected uploads deleted')"
+                    >
+                      Delete selected
+                    </button>
+                    <button v-if="selectedUploads.size" class="clear-selection" type="button" @click="clearUploadSelection">
+                      Clear
+                    </button>
+                  </div>
+                  <span class="upload-latest">Latest: {{ latestUploadDate }}</span>
+                  <div class="upload-table-toolbar">
+                    <div class="page-size-wrap">
+                      <span class="page-size-label">Per page</span>
+                      <div class="page-size-segment" role="group" aria-label="Uploads per page">
+                        <button
+                          v-for="size in UPLOAD_PAGE_SIZES"
+                          :key="size"
+                          class="page-size-btn"
+                          :class="{ active: uploadsPageSize === size }"
+                          :aria-pressed="uploadsPageSize === size ? 'true' : 'false'"
+                          type="button"
+                          @click="setUploadsPageSize(size)"
+                        >
+                          {{ size }}
+                        </button>
+                      </div>
+                    </div>
+                    <div class="admin-actions-menu">
+                      <button
+                        class="btn-ghost upload-actions-trigger"
+                        type="button"
+                        :disabled="!uploads.length || loading || actionBusy"
+                        aria-haspopup="menu"
+                        :aria-expanded="uploadsActionsOpen ? 'true' : 'false'"
+                        @click="toggleUploadsActions"
+                      >
+                        Actions
+                      </button>
+                      <Transition name="dropdown-fade">
+                        <div v-if="uploadsActionsOpen" class="admin-actions-menu-panel" role="menu">
+                          <button class="menu-action" type="button" role="menuitem" :disabled="!selectedUploads.size" @click="deleteAdminUploads(Array.from(selectedUploads), 'Selected uploads deleted')">
+                            Delete selected
+                          </button>
+                          <button class="menu-action danger" type="button" role="menuitem" :disabled="!filteredUploads.length" @click="deleteAdminUploads(filteredUploads.map((upload) => upload.path), 'All matching uploads deleted')">
+                            Delete all
+                          </button>
+                          <button class="menu-action danger" type="button" role="menuitem" @click="requestPurgeExpired">
+                            Purge expired
+                          </button>
+                          <button class="menu-action" type="button" role="menuitem" :disabled="!selectedUploads.size" @click="clearUploadSelection(); uploadsActionsOpen = false">
+                            Clear selection
+                          </button>
+                        </div>
+                      </Transition>
+                    </div>
+                  </div>
+                </div>
+
+                <div ref="uploadsTableScroll" class="table-scroll uploads-table-scroll">
+                  <table class="file-table admin-table uploads-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="select-col" :class="{ 'selection-disabled': !pagedUploads.length || loading }">
+                          <input
+                            type="checkbox"
+                            :checked="allPagedUploadsSelected"
+                            :indeterminate.prop="somePagedUploadsSelected && !allPagedUploadsSelected"
+                            :disabled="!pagedUploads.length || loading"
+                            aria-label="Select uploads on this page"
+                            @change="toggleUploadPage(($event.target as HTMLInputElement).checked)"
+                          />
+                        </th>
+                        <th scope="col">Name</th>
+                        <th scope="col">Owner</th>
+                        <th scope="col" class="upload-size">Size</th>
+                        <th scope="col">Created</th>
+                        <th scope="col" class="upload-expires">Expires</th>
+                        <th scope="col"><span class="sr-only">Actions</span></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="upload in pagedUploads" :key="upload.path">
+                        <td class="select-col"><input type="checkbox" :checked="selectedUploads.has(upload.path)" :aria-label="`Select ${upload.path}`" @change="toggleSelection(upload.path, ($event.target as HTMLInputElement).checked)" /></td>
+                        <td class="upload-name-cell">
+                          <span class="upload-file-icon" aria-hidden="true">
+                            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>
+                          </span>
+                          <button class="upload-name-link" type="button" :aria-label="uploadDisplayName(upload)" :title="uploadDisplayName(upload)" @click="openUploadPreview(upload)">
+                            <span class="upload-filename-base" @mouseenter="showUploadHover(upload, $event)" @mousemove="moveUploadHover" @mouseleave="hideUploadHover">{{ splitUploadDisplayName(upload).base }}</span>
+                            <span v-if="splitUploadDisplayName(upload).ext" class="upload-filename-ext">{{ splitUploadDisplayName(upload).ext }}</span>
+                          </button>
+                        </td>
+                        <td class="upload-owner-cell" data-label="Owner">
+                          <span>{{ uploadOwner(upload) }}</span>
+                          <ShareXBadge v-if="isShareXUpload(upload)" compact />
+                        </td>
+                        <td class="upload-size" data-label="Size">{{ formatBytes(upload.size_bytes) }}</td>
+                        <td data-label="Created">{{ ts(upload.created_at) }}</td>
+                        <td class="upload-expires" data-label="Expires">
+                          <StatusBadge v-if="upload.expired" variant="warning" label="Expired" />
+                          <span v-else>{{ upload.expires_at ? ts(upload.expires_at) : 'Never' }}</span>
+                        </td>
+                        <td class="upload-row-actions">
+                          <a class="btn-ghost upload-action" :href="uploadDownloadUrl(upload)" aria-label="Download">
+                            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                            <span>Download</span>
+                          </a>
+                          <button class="btn-ghost upload-action" type="button" :aria-label="copiedUploadPath === upload.path ? 'Copied' : 'Copy preview link'" @click="copyUploadLink(upload)">
+                            <Transition name="copy-feedback" mode="out-in">
+                              <svg v-if="copiedUploadPath === upload.path" key="copied" class="copy-feedback-icon" aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>
+                              <svg v-else key="copy" aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                            </Transition>
+                            <span>{{ copiedUploadPath === upload.path ? 'Copied' : 'Copy' }}</span>
+                          </button>
+                          <div class="upload-row-menu">
+                            <button
+                              class="btn-ghost upload-more"
+                              type="button"
+                              aria-label="More"
+                              :aria-controls="`upload-actions-${upload.path}`"
+                              :aria-expanded="uploadRowMenuOpen === upload.path ? 'true' : 'false'"
+                              @click="toggleUploadRowMenu(upload.path, $event)"
+                            >⋯</button>
+                          </div>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div v-if="!pagedUploads.length && !loading" class="upload-empty-state">
+                  <template v-if="hasUploadFilters">
+                    <strong>No matching files</strong>
+                    <p>Try a different filename or clear your active filters.</p>
+                    <button class="btn-secondary btn-sm" type="button" @click="clearUploadFilters">Clear filters</button>
+                  </template>
+                  <template v-else>
+                    <strong>No uploads yet.</strong>
+                    <p>Upload a file to get started.</p>
+                  </template>
+                </div>
+
+                <div class="pagination-bar" aria-label="Upload pagination">
+                  <span>{{ pageLabel('Uploads', filteredUploads.length, uploadsPageSize) }}</span>
+                  <div>
+                    <button class="btn-ghost" type="button" :disabled="pageFor('Uploads', filteredUploads.length, uploadsPageSize) <= 1" @click="setPage('Uploads', pageFor('Uploads', filteredUploads.length, uploadsPageSize) - 1, filteredUploads.length, uploadsPageSize)">Previous</button>
+                    <button class="btn-ghost" type="button" :disabled="pageFor('Uploads', filteredUploads.length, uploadsPageSize) >= uploadsPageCount" @click="setPage('Uploads', pageFor('Uploads', filteredUploads.length, uploadsPageSize) + 1, filteredUploads.length, uploadsPageSize)">Next</button>
+                  </div>
+                </div>
+              </div>
+
+              <Teleport to="body">
+                <Transition name="dropdown-fade" @after-leave="uploadRowMenuStyle = {}">
+                  <div
+                    v-if="activeUploadMenuUpload"
+                    :id="`upload-actions-${activeUploadMenuUpload.path}`"
+                    ref="uploadRowMenuPanel"
+                    class="upload-row-menu-panel"
+                    :style="uploadRowMenuStyle"
+                    role="menu"
+                    aria-label="Upload actions"
+                    @keydown.escape.prevent="closeUploadRowMenu(true)"
+                  >
+                    <button class="menu-action" type="button" role="menuitem" @click="openUploadPreview(activeUploadMenuUpload!)">Preview</button>
+                    <button class="menu-action danger" type="button" role="menuitem" @click="deleteUploadWithConfirmation(activeUploadMenuUpload!); closeUploadRowMenu()">Delete</button>
+                  </div>
+                </Transition>
+              </Teleport>
+            </section>
+
+            <FilePreview
+              v-if="previewUpload && previewUploadFile"
+              :file="previewUploadFile"
+              :source-url="adminUploadContentUrl(previewUpload.path)"
+              :display-name="uploadDisplayName(previewUpload)"
+              :mime-type="previewUpload.content_type ?? undefined"
+              :password-salt="previewUpload.password_salt ?? undefined"
+              @close="closeUploadPreview"
+              @download="downloadPreviewUpload"
+            />
+
+            <div v-if="hoverUploadPreview" class="upload-hover-preview" :style="{ left: `${hoverUploadPreview.x}px`, top: `${hoverUploadPreview.y}px` }">
+              <img
+                :src="fileUrl(uploadFileName(hoverUploadPreview.upload))"
+                :alt="uploadDisplayName(hoverUploadPreview.upload)"
+                @load="hoverImageLoading = false"
+                @error="hoverImageLoading = false"
+              />
+              <div v-if="hoverImageLoading" class="upload-hover-status">
+                {{ isEncryptedUpload(hoverUploadPreview.upload) ? 'Decrypting…' : 'Loading preview…' }}
+              </div>
+              <div class="upload-hover-name">{{ splitUploadDisplayName(hoverUploadPreview.upload).base }}</div>
+            </div>
+
+            <form v-if="tab === 'Settings'" class="settings-page" @submit.prevent="saveSettings">
+              <div class="settings-groups">
+                <section class="settings-group settings-group-branding">
+                  <header class="settings-group-heading">
+                    <div><h3>Identity</h3><p>How the service presents itself to visitors.</p></div>
+                  </header>
+                  <div class="settings-fields">
+                    <label><span>App name</span><small>The internal name shown in navigation and account areas.</small><input v-model="settingsForm.app_name" /></label>
+                    <label><span>Public title</span><small>The browser title and public-facing site name.</small><input v-model="settingsForm.public_title" /></label>
+                    <label class="span-2"><span>Base API URL</span><small>Leave blank to use this deployment’s default API.</small><input v-model="settingsForm.base_api_url" placeholder="https://papi.example.com" /></label>
+                    <div class="branding-field span-2">
+                      <div class="branding-field-copy">
+                        <span>Accent color</span>
+                        <small>Recolors accent highlights across the site, in both light and dark themes.</small>
+                      </div>
+                      <button class="branding-accent-btn" type="button" data-testid="accent-open" @click="openAccentDialog">
+                        <span class="accent-swatch" :style="{ background: currentAccent }"></span>
+                        <code>{{ currentAccent }}</code>
+                        <span class="branding-change">Change</span>
+                      </button>
+                    </div>
+                    <div class="branding-field span-2">
+                      <div class="branding-field-copy">
+                        <span>Site logo</span>
+                        <small>Shown in the sidebar and as the browser-tab favicon. Choose a preset icon or upload an image.</small>
+                      </div>
+                      <button class="branding-logo-btn" type="button" data-testid="logo-open" @click="openLogoDialog">
+                        <span class="logo-swatch" aria-hidden="true">
+                          <img v-if="currentLogo.type === 'upload' && currentLogo.dataUrl" :src="currentLogo.dataUrl" alt="" />
+                          <svg v-else viewBox="0 0 24 24" v-html="presetInnerSvg(currentLogo.preset ?? 'trash')"></svg>
+                        </span>
+                        <span class="logo-swatch-label">{{ currentLogo.type === 'upload' ? 'Uploaded image' : (currentLogo.preset ?? 'Default') }}</span>
+                        <span class="branding-change">Change</span>
+                      </button>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="settings-group">
+                  <header class="settings-group-heading">
+                    <div><h3>Uploads &amp; access</h3><p>Control upload limits, anonymous access, and account sign-in policies.</p></div>
+                  </header>
+                  <div class="settings-fields">
+                    <div class="setting-slider span-2">
+                      <div class="setting-slider-heading">
+                        <div>
+                          <strong>File size limit</strong>
+                          <small>Rejects any single upload larger than this amount across files and text pastes.</small>
+                        </div>
+                        <output :class="{ 'is-unlimited': fileSizeIsUnlimited }">{{ fileSizeLimitLabel }}</output>
+                      </div>
+                      <div class="file-limit-controls">
+                        <div class="file-limit-input-row">
+                          <input
+                            v-model.number="fileSizeLimitValue"
+                            type="number"
+                            min="0"
+                            :max="fileSizeLimitMax"
+                            step="1"
+                            aria-label="Maximum file size value"
+                          />
+                          <div class="unit-segment" role="group" aria-label="File size unit">
+                            <button
+                              type="button"
+                              :class="{ active: fileSizeLimitUnit === 'MB' }"
+                              :aria-pressed="fileSizeLimitUnit === 'MB' ? 'true' : 'false'"
+                              @click="setFileSizeUnit('MB')"
+                            >MB</button>
+                            <button
+                              type="button"
+                              :class="{ active: fileSizeLimitUnit === 'GB' }"
+                              :aria-pressed="fileSizeLimitUnit === 'GB' ? 'true' : 'false'"
+                              @click="setFileSizeUnit('GB')"
+                            >GB</button>
+                          </div>
+                        </div>
+                        <div class="file-limit-unlimited-control">
+                          <span id="limit-unlimited-label">Unlimited</span>
+                          <button
+                            type="button"
+                            class="toggle-switch"
+                            role="switch"
+                            :aria-checked="fileSizeIsUnlimited ? 'true' : 'false'"
+                            aria-labelledby="limit-unlimited-label"
+                            @click="toggleFileSizeUnlimited"
+                          >
+                            <span class="toggle-switch-thumb" aria-hidden="true"></span>
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        v-model.number="fileSizeLimitValue"
+                        type="range"
+                        min="0"
+                        :max="fileSizeLimitMax"
+                        step="1"
+                        :aria-label="fileSizeLimitUnit === 'MB' ? 'Maximum file size in megabytes' : 'Maximum file size in gigabytes'"
+                      />
+                      <div class="range-labels">
+                        <span>Unlimited</span>
+                        <span>{{ fileSizeLimitUnit === 'MB' ? '512 MB' : '50 GB' }}</span>
+                        <span>{{ fileSizeLimitUnit === 'MB' ? '1024 MB' : '100 GB' }}</span>
+                      </div>
+                    </div>
+
+                    <div class="upload-access-control span-2">
+                      <div><strong>Anonymous uploads</strong><small>Private requires an account or token. Public lets anyone upload without signing in.</small></div>
+                      <div class="upload-access-toggle" role="group" aria-label="Anonymous upload access">
+                        <button :aria-pressed="settingsForm.upload_access_mode === 'private'" :class="{ selected: settingsForm.upload_access_mode === 'private' }" aria-label="Private uploads" type="button" @click="settingsForm.upload_access_mode = 'private'">
+                          <strong>Private</strong>
+                          <span>Account or token required</span>
+                        </button>
+                        <button :aria-pressed="settingsForm.upload_access_mode === 'public'" :class="{ selected: settingsForm.upload_access_mode === 'public' }" aria-label="Public uploads" type="button" @click="settingsForm.upload_access_mode = 'public'">
+                          <strong>Public</strong>
+                          <span>Anyone can upload</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="setting-toggle-row span-2">
+                      <div class="setting-toggle-copy">
+                        <strong id="setting-registration-label">Allow new registrations</strong>
+                        <small>When disabled, visitors can still sign in but cannot create accounts.</small>
+                      </div>
+                      <div class="setting-toggle-control">
+                        <StatusBadge
+                          :variant="settingsForm.registration_enabled ? 'enabled' : 'disabled'"
+                          :label="settingsForm.registration_enabled ? 'Enabled' : 'Disabled'"
+                        />
+                        <button
+                          type="button"
+                          class="toggle-switch"
+                          role="switch"
+                          :aria-checked="settingsForm.registration_enabled ? 'true' : 'false'"
+                          aria-labelledby="setting-registration-label"
+                          @click="settingsForm.registration_enabled = !settingsForm.registration_enabled"
+                        >
+                          <span class="toggle-switch-thumb" aria-hidden="true"></span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="setting-toggle-row span-2">
+                      <div class="setting-toggle-copy">
+                        <strong id="setting-passkeys-label">Enable passkeys</strong>
+                        <small>Allow passkey registration and passwordless login for supported browsers.</small>
+                      </div>
+                      <div class="setting-toggle-control">
+                        <StatusBadge
+                          :variant="settingsForm.passkeys_enabled ? 'enabled' : 'disabled'"
+                          :label="settingsForm.passkeys_enabled ? 'Enabled' : 'Disabled'"
+                        />
+                        <button
+                          type="button"
+                          class="toggle-switch"
+                          role="switch"
+                          :aria-checked="settingsForm.passkeys_enabled ? 'true' : 'false'"
+                          aria-labelledby="setting-passkeys-label"
+                          @click="settingsForm.passkeys_enabled = !settingsForm.passkeys_enabled"
+                        >
+                          <span class="toggle-switch-thumb" aria-hidden="true"></span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="setting-toggle-row span-2">
+                      <div class="setting-toggle-copy">
+                        <strong id="setting-turnstile-label">Enable Turnstile</strong>
+                        <small>Require Cloudflare Turnstile verification before account login.</small>
+                      </div>
+                      <div class="setting-toggle-control">
+                        <StatusBadge
+                          :variant="settingsForm.turnstile_enabled ? 'enabled' : 'disabled'"
+                          :label="settingsForm.turnstile_enabled ? 'Enabled' : 'Disabled'"
+                        />
+                        <button
+                          type="button"
+                          class="toggle-switch"
+                          role="switch"
+                          :aria-checked="settingsForm.turnstile_enabled ? 'true' : 'false'"
+                          aria-labelledby="setting-turnstile-label"
+                          @click="settingsForm.turnstile_enabled = !settingsForm.turnstile_enabled"
+                        >
+                          <span class="toggle-switch-thumb" aria-hidden="true"></span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div v-if="settingsForm.turnstile_enabled" class="settings-fields span-2">
+                      <label class="turnstile-key-field">
+                        <span>Turnstile site key</span>
+                        <small>Public site key shown in the browser.</small>
+                        <input v-model="settingsForm.turnstile_site_key" autocomplete="off" placeholder="0x4AAAAAAA..." />
+                      </label>
+                      <label class="turnstile-key-field">
+                        <span class="turnstile-secret-label-row">
+                          <span>Turnstile secret key</span>
+                          <StatusBadge v-if="settings.turnstile_secret_configured === 'true'" variant="enabled" label="Configured" />
+                        </span>
+                        <small>Private server verification key. It is never displayed after saving.</small>
+                        <input
+                          v-model="settingsForm.turnstile_secret_key"
+                          type="password"
+                          autocomplete="new-password"
+                          :placeholder="settings.turnstile_secret_configured === 'true' ? 'Enter a new secret key to replace the saved key' : 'Enter Cloudflare Turnstile secret key'"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <div class="settings-footer">
+                <div class="settings-footer-status">
+                  <StatusBadge v-if="settingsDirty" variant="warning" label="Unsaved changes" />
+                  <p>Changes apply to the public service after saving.</p>
+                </div>
+                <div class="settings-footer-actions">
+                  <button v-if="settingsDirty" class="btn-ghost" type="button" :disabled="actionBusy" @click="discardSettings">Discard</button>
+                  <button class="btn-primary" type="submit" :disabled="actionBusy">
+                    {{ actionBusy ? 'Saving…' : 'Save settings' }}
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            <AccentColorDialog
+              :open="accentDialogOpen"
+              :initial-hex="currentAccent"
+              @save="onAccentSave"
+              @cancel="onAccentCancel"
+            />
+            <LogoDialog
+              :open="logoDialogOpen"
+              :initial-logo="currentLogo"
+              @save="onLogoSave"
+              @cancel="onLogoCancel"
+            />
+
+            <section v-if="tab === 'Webhooks'" class="stack">
+              <form class="card form-grid webhook-create" @submit.prevent="createWebhook">
+                <h2>Create webhook</h2>
+                <p class="subtle">Choose which events should be delivered to this endpoint. You can test or disable it later.</p>
+                <label class="field-group" for="webhook-url">
+                  <span>Endpoint URL</span>
+                  <input
+                    id="webhook-url"
+                    v-model="webhookForm.url"
+                    type="url"
+                    placeholder="https://example.com/webhook"
+                    required
+                  />
+                </label>
+                <fieldset class="webhook-events-fieldset">
+                  <legend>Subscribed events</legend>
+                  <div class="webhook-events">
+                    <label v-for="event in webhookEventOptions" :key="event.value" class="event-option">
+                      <input
+                        :checked="webhookEventsList.includes(event.value)"
+                        type="checkbox"
+                        @change="toggleFormEvent(event.value, ($event.target as HTMLInputElement).checked)"
+                      />
+                      <span>
+                        <strong>{{ event.label }}</strong>
+                        <small>{{ event.description }}</small>
+                      </span>
+                    </label>
+                  </div>
+                </fieldset>
+                <label class="field-group" for="webhook-secret">
+                  <span>Signing secret (optional)</span>
+                  <input
+                    id="webhook-secret"
+                    v-model="webhookForm.secret"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="Optional HMAC signing secret"
+                  />
+                </label>
+                <div class="webhook-enable-row">
+                  <div class="setting-toggle-copy">
+                    <strong id="webhook-create-enabled-label">Enable immediately</strong>
+                    <small>Send selected events as soon as this endpoint is saved.</small>
+                  </div>
+                  <div class="setting-toggle-control">
+                    <StatusBadge
+                      :variant="webhookForm.enabled ? 'enabled' : 'disabled'"
+                      :label="webhookForm.enabled ? 'Enabled' : 'Disabled'"
+                    />
+                    <button
+                      type="button"
+                      class="toggle-switch"
+                      role="switch"
+                      :aria-checked="webhookForm.enabled ? 'true' : 'false'"
+                      aria-labelledby="webhook-create-enabled-label"
+                      @click="webhookForm.enabled = !webhookForm.enabled"
+                    >
+                      <span class="toggle-switch-thumb" aria-hidden="true"></span>
+                    </button>
+                  </div>
+                </div>
+                <button
+                  class="btn-primary"
+                  type="submit"
+                  :disabled="!webhookForm.url.trim() || !webhookEventsList.length || actionBusy"
+                >
+                  {{ actionBusy ? 'Creating…' : 'Create webhook' }}
+                </button>
+              </form>
+
+              <div class="card">
+                <div class="card-heading webhook-section-heading">
+                  <div>
+                    <h2>Endpoints</h2>
+                    <p class="subtle">Where {{ appName }} sends selected events.</p>
+                  </div>
+                  <span class="subtle">{{ enabledWebhookCount }} enabled · {{ webhooks.length - enabledWebhookCount }} disabled</span>
+                </div>
+                <div class="webhook-endpoint-list">
+                  <article
+                    v-for="hook in pagedWebhooks"
+                    :key="hook.id"
+                    class="webhook-endpoint"
+                    :class="hook.enabled ? 'is-enabled' : 'is-disabled'"
+                  >
+                    <div class="webhook-endpoint-row">
+                      <div class="webhook-endpoint-main">
+                        <div class="webhook-endpoint-topline">
+                          <StatusBadge
+                            :variant="hook.enabled ? 'enabled' : 'disabled'"
+                            :label="hook.enabled ? 'Enabled' : 'Disabled'"
+                          />
+                          <span v-if="!hook.enabled" class="webhook-paused-note">Paused — events will not be sent</span>
+                          <span class="webhook-signing" :class="hook.secret_configured ? 'is-signed' : 'is-unsigned'">
+                            {{ hook.secret_configured ? `Signed (${hook.secret_preview || 'configured'})` : 'Unsigned' }}
+                          </span>
+                          <span
+                            class="webhook-last-delivery"
+                            :class="`tone-${lastDeliverySummary(hook.id).tone}`"
+                            :title="lastDeliverySummary(hook.id).title"
+                          >
+                            {{ lastDeliverySummary(hook.id).text }}
+                          </span>
+                        </div>
+                        <code class="webhook-url" :title="hook.url">{{ hook.url }}</code>
+                        <div class="webhook-event-list" aria-label="Subscribed events">
+                          <span v-for="event in hook.events" :key="event" class="webhook-event-chip">{{ webhookEventLabel(event) }}</span>
+                        </div>
+                      </div>
+                      <div class="webhook-endpoint-meta">
+                        <div class="webhook-endpoint-actions">
+                          <button
+                            v-if="hook.enabled"
+                            class="btn-secondary btn-sm"
+                            type="button"
+                            :disabled="actionBusy"
+                            @click="runAction(() => adminTestWebhook(hook.id), 'Webhook test queued', affectedScopes(['webhooks', 'overview', 'audit']))"
+                          >Test</button>
+                          <button
+                            v-else
+                            class="btn-secondary btn-sm"
+                            type="button"
+                            disabled
+                            title="Enable this endpoint to send a test delivery"
+                          >Test</button>
+
+                          <button
+                            class="btn-ghost btn-sm"
+                            type="button"
+                            :disabled="actionBusy"
+                            @click="editingWebhookId === hook.id ? cancelEditWebhook() : startEditWebhook(hook)"
+                          >Edit</button>
+
+                          <button
+                            v-if="hook.enabled"
+                            class="btn-ghost btn-sm"
+                            type="button"
+                            :disabled="actionBusy"
+                            @click="runAction(() => adminUpdateWebhook(hook.id, { enabled: false }), 'Webhook updated', affectedScopes(['webhooks', 'audit']))"
+                          >Disable</button>
+                          <button
+                            v-else
+                            class="btn-secondary btn-sm"
+                            type="button"
+                            :disabled="actionBusy"
+                            @click="runAction(() => adminUpdateWebhook(hook.id, { enabled: true }), 'Webhook updated', affectedScopes(['webhooks', 'audit']))"
+                          >Enable</button>
+
+                          <button
+                            class="btn-danger btn-sm"
+                            type="button"
+                            :disabled="actionBusy"
+                            @click="deleteWebhookWithConfirmation(hook)"
+                          >Delete</button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <form v-if="editingWebhookId === hook.id" class="webhook-edit-drawer" @submit.prevent="saveWebhookEdit(hook.id)">
+                      <label class="field-group" :for="`edit-webhook-url-${hook.id}`">
+                        <span>Endpoint URL</span>
+                        <input
+                          :id="`edit-webhook-url-${hook.id}`"
+                          v-model="editWebhookForm.url"
+                          type="url"
+                          placeholder="https://example.com/webhook"
+                          required
+                        />
+                      </label>
+                      <fieldset class="webhook-events-fieldset">
+                        <legend>Subscribed events</legend>
+                        <div class="webhook-events">
+                          <label v-for="event in webhookEventOptions" :key="event.value" class="event-option">
+                            <input
+                              :checked="editWebhookForm.events.includes(event.value)"
+                              type="checkbox"
+                              @change="toggleEditWebhookEvent(event.value, ($event.target as HTMLInputElement).checked)"
+                            />
+                            <span>
+                              <strong>{{ event.label }}</strong>
+                              <small>{{ event.description }}</small>
+                            </span>
+                          </label>
+                        </div>
+                      </fieldset>
+                      <label class="field-group" :for="`edit-webhook-secret-${hook.id}`">
+                        <span>Signing secret (optional)</span>
+                        <input
+                          :id="`edit-webhook-secret-${hook.id}`"
+                          v-model="editWebhookForm.secret"
+                          type="password"
+                          autocomplete="new-password"
+                          placeholder="Leave blank to keep current secret"
+                        />
+                      </label>
+                      <div class="webhook-enable-row">
+                        <div class="setting-toggle-copy">
+                          <strong :id="`edit-webhook-enabled-${hook.id}`">Endpoint status</strong>
+                          <small>Control whether events are delivered to this URL.</small>
+                        </div>
+                        <div class="setting-toggle-control">
+                          <StatusBadge
+                            :variant="editWebhookForm.enabled ? 'enabled' : 'disabled'"
+                            :label="editWebhookForm.enabled ? 'Enabled' : 'Disabled'"
+                          />
+                          <button
+                            type="button"
+                            class="toggle-switch"
+                            role="switch"
+                            :aria-checked="editWebhookForm.enabled ? 'true' : 'false'"
+                            :aria-labelledby="`edit-webhook-enabled-${hook.id}`"
+                            @click="editWebhookForm.enabled = !editWebhookForm.enabled"
+                          >
+                            <span class="toggle-switch-thumb" aria-hidden="true"></span>
+                          </button>
+                        </div>
+                      </div>
+                      <div class="webhook-edit-actions">
+                        <button
+                          class="btn-primary btn-sm"
+                          type="submit"
+                          :disabled="!editWebhookForm.url.trim() || !editWebhookForm.events.length || actionBusy"
+                        >Save changes</button>
+                        <button class="btn-ghost btn-sm" type="button" :disabled="actionBusy" @click="cancelEditWebhook">Cancel</button>
+                      </div>
+                    </form>
+                  </article>
+                </div>
+                <p v-if="!pagedWebhooks.length && !loading" class="empty-state">No webhooks configured yet.</p>
+                <div class="pagination-bar" aria-label="Webhook pagination">
+                  <span>{{ pageLabel('Webhooks', webhooks.length) }}</span>
+                  <div>
+                    <button class="btn-ghost" type="button" :disabled="pageFor('Webhooks', webhooks.length) <= 1" @click="setPage('Webhooks', pageFor('Webhooks', webhooks.length) - 1, webhooks.length)">Previous</button>
+                    <button class="btn-ghost" type="button" :disabled="pageFor('Webhooks', webhooks.length) >= webhooksPageCount" @click="setPage('Webhooks', pageFor('Webhooks', webhooks.length) + 1, webhooks.length)">Next</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <h2>Recent deliveries</h2>
+                <div class="table-scroll">
+                  <table class="file-table admin-table webhook-deliveries-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Time</th>
+                        <th scope="col">Endpoint</th>
+                        <th scope="col">Event</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Result</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="delivery in pagedDeliveries" :key="delivery.id">
+                        <td data-label="Time">{{ ts(delivery.created_at) }}</td>
+                        <td data-label="Endpoint">
+                          <span class="delivery-endpoint" :title="webhookEndpointLabel(delivery.webhook_id).title">
+                            {{ webhookEndpointLabel(delivery.webhook_id).label }}
+                          </span>
+                        </td>
+                        <td data-label="Event">
+                          <span :title="delivery.event">{{ webhookEventLabel(delivery.event) }}</span>
+                        </td>
+                        <td data-label="Status">
+                          <StatusBadge
+                            :variant="deliveryStatusVariant(delivery.status)"
+                            :label="deliveryStatusLabel(delivery.status)"
+                          />
+                        </td>
+                        <td data-label="Result">{{ deliveryResultText(delivery) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p v-if="!deliveries.length && !loading" class="empty-state">No webhook deliveries recorded yet.</p>
+                <div class="pagination-bar" aria-label="Delivery pagination">
+                  <span>{{ pageLabel('Deliveries', deliveries.length) }}</span>
+                  <div>
+                    <button class="btn-ghost" type="button" :disabled="pageFor('Deliveries', deliveries.length) <= 1" @click="setPage('Deliveries', pageFor('Deliveries', deliveries.length) - 1, deliveries.length)">Previous</button>
+                    <button class="btn-ghost" type="button" :disabled="pageFor('Deliveries', deliveries.length) >= deliveriesPageCount" @click="setPage('Deliveries', pageFor('Deliveries', deliveries.length) + 1, deliveries.length)">Next</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section v-if="tab === 'Audit'" class="card">
+              <div class="card-heading audit-heading">
+                <h2>Audit log</h2>
+                <div class="audit-filters">
+                  <CustomSelect v-model="auditStatusFilter" label="Status" :options="auditStatusOptions" />
+                  <label class="upload-search audit-search">
+                    <input v-model="auditSearch" placeholder="" aria-label="Search audit log" />
+                    <span v-if="!auditSearch" class="upload-search-placeholder" aria-hidden="true">Search <strong>{{ audit.length }}</strong> entries</span>
+                    <button v-if="auditSearch" class="search-clear" type="button" aria-label="Clear search" title="Clear search" @click="auditSearch = ''">×</button>
+                    <svg v-else aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+                  </label>
+                </div>
+              </div>
+              <div class="table-scroll audit-table-scroll">
+                <table class="file-table admin-table audit-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Time</th>
+                      <th scope="col">Actor</th>
+                      <th scope="col">Action</th>
+                      <th scope="col">Target</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="entry in pagedAudit" :key="entry.id">
+                      <td data-label="Time">{{ ts(entry.created_at) }}</td>
+                      <td data-label="Actor">{{ entry.actor ?? 'system' }}</td>
+                      <td data-label="Action">{{ entry.action }}</td>
+                      <td data-label="Target">{{ entry.target ?? '—' }}</td>
+                      <td data-label="Status">
+                        <StatusBadge :variant="auditStatusVariant(entry.status)" :label="auditStatusLabel(entry.status)" />
+                      </td>
+                      <td data-label="Reason">{{ entry.reason ?? '—' }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-if="!pagedAudit.length && !loading" class="upload-empty-state">
+                <template v-if="hasAuditFilters">
+                  <strong>No matching audit entries</strong>
+                  <p>Try clearing the search query or status filter.</p>
+                  <button class="btn-secondary btn-sm" type="button" @click="clearAuditFilters">Clear filters</button>
+                </template>
+                <template v-else>
+                  <strong>No audit entries yet.</strong>
+                </template>
+              </div>
+              <div class="pagination-bar" aria-label="Audit pagination">
+                <span>{{ pageLabel('Audit', filteredAudit.length) }}</span>
+                <div>
+                  <button class="btn-ghost" type="button" :disabled="pageFor('Audit', filteredAudit.length) <= 1" @click="setPage('Audit', pageFor('Audit', filteredAudit.length) - 1, filteredAudit.length)">Previous</button>
+                  <button class="btn-ghost" type="button" :disabled="pageFor('Audit', filteredAudit.length) >= auditPageCount" @click="setPage('Audit', pageFor('Audit', filteredAudit.length) + 1, filteredAudit.length)">Next</button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </Transition>
       </div>
     </section>
-
-    <AccentColorDialog
-      :open="accentDialogOpen"
-      :initial-hex="currentAccent"
-      @save="onAccentSave"
-      @cancel="onAccentCancel"
-    />
-    <LogoDialog
-      :open="logoDialogOpen"
-      :initial-logo="currentLogo"
-      @save="onLogoSave"
-      @cancel="onLogoCancel"
-    />
-
-    <section v-if="tab === 'Webhooks'" class="stack">
-      <form class="card form-grid webhook-create" @submit.prevent="runAction(() => adminCreateWebhook({ url: webhookForm.url, events: webhookForm.events.split(',').map(v => v.trim()).filter(Boolean), secret: webhookForm.secret || undefined, enabled: webhookForm.enabled }), 'Webhook created')">
-        <h2>Create webhook</h2>
-        <p class="subtle">Choose which events should be delivered to this endpoint. You can test or disable it later.</p>
-        <input v-model="webhookForm.url" placeholder="https://example.com/webhook" />
-        <div class="webhook-events"><label v-for="event in webhookEventOptions" :key="event.value" class="event-option"><input :checked="webhookForm.events.split(',').includes(event.value)" type="checkbox" @change="($event.target as HTMLInputElement).checked ? webhookForm.events = [...new Set([...webhookForm.events.split(',').filter(Boolean), event.value])].join(',') : webhookForm.events = webhookForm.events.split(',').filter(value => value !== event.value).join(',')" /><span><strong>{{ event.label }}</strong><small>{{ event.description }}</small></span></label></div>
-        <input v-model="webhookForm.secret" type="password" placeholder="secret replacement (optional)" />
-        <label class="inline-check"><input v-model="webhookForm.enabled" type="checkbox" /> enabled</label>
-        <button class="btn-orange" type="submit">Create webhook</button>
-      </form>
-      <div class="card">
-        <div class="card-heading webhook-section-heading">
-          <div><h2>Endpoints</h2><p class="subtle">Where Yaemipaste sends selected events.</p></div>
-          <span class="subtle">{{ webhooks.length }} configured</span>
-        </div>
-        <div class="webhook-endpoint-list">
-          <article v-for="hook in pagedWebhooks" :key="hook.id" class="webhook-endpoint">
-            <div class="webhook-endpoint-main">
-              <div class="webhook-endpoint-topline">
-                <span class="status-badge" :class="hook.enabled ? 'status-enabled' : 'status-disabled'">
-                  <span class="status-dot" aria-hidden="true"></span>{{ hook.enabled ? 'Enabled' : 'Disabled' }}
-                </span>
-                <span class="webhook-kind">Webhook endpoint</span>
-              </div>
-              <code class="webhook-url" :title="hook.url">{{ hook.url }}</code>
-              <div class="webhook-event-list" aria-label="Subscribed events">
-                <span v-for="event in hook.events" :key="event" class="webhook-event-chip">{{ webhookEventLabel(event) }}</span>
-              </div>
-            </div>
-            <div class="webhook-endpoint-meta">
-              <div class="webhook-endpoint-actions">
-                <button class="btn-ghost" type="button" @click="runAction(() => adminUpdateWebhook(hook.id, { enabled: !hook.enabled }), 'Webhook updated')">{{ hook.enabled ? 'Disable' : 'Enable' }}</button>
-                <button class="btn-ghost" type="button" @click="runAction(() => adminTestWebhook(hook.id), 'Webhook test queued')">Test</button>
-                <button class="btn-red" type="button" @click="deleteWebhookWithConfirmation(hook)">Delete</button>
-              </div>
-            </div>
-          </article>
-        </div>
-        <p v-if="!pagedWebhooks.length && !loading" class="empty-state">No webhooks configured yet.</p>
-        <div class="pagination-bar" aria-label="Webhook pagination">
-          <span>{{ pageLabel('Webhooks', webhooks.length) }}</span>
-          <div>
-            <button class="btn-ghost" type="button" :disabled="pageFor('Webhooks', webhooks.length) <= 1" @click="setPage('Webhooks', pageFor('Webhooks', webhooks.length) - 1, webhooks.length)">Previous</button>
-            <button class="btn-ghost" type="button" :disabled="pageFor('Webhooks', webhooks.length) >= webhooksPageCount" @click="setPage('Webhooks', pageFor('Webhooks', webhooks.length) + 1, webhooks.length)">Next</button>
-          </div>
-        </div>
-      </div>
-      <div class="card">
-        <h2>Recent deliveries</h2>
-        <div class="table-scroll">
-         <table class="file-table admin-table webhook-deliveries-table">
-           <thead><tr><th scope="col">Time</th><th scope="col">Event</th><th scope="col">Status</th><th scope="col">Result</th></tr></thead>
-           <tbody>
-             <tr v-for="delivery in pagedDeliveries" :key="delivery.id">
-               <td data-label="Time">{{ ts(delivery.created_at) }}</td><td data-label="Event">{{ delivery.event }}</td><td data-label="Status">{{ delivery.status }}</td><td data-label="Result">{{ delivery.error ?? delivery.status_code ?? 'N/A' }}</td>
-            </tr>
-          </tbody>
-        </table>
-        </div>
-         <p v-if="!deliveries.length && !loading" class="empty-state">No webhook deliveries recorded yet.</p>
-         <div class="pagination-bar" aria-label="Delivery pagination">
-           <span>{{ pageLabel('Deliveries', deliveries.length) }}</span>
-           <div>
-             <button class="btn-ghost" type="button" :disabled="pageFor('Deliveries', deliveries.length) <= 1" @click="setPage('Deliveries', pageFor('Deliveries', deliveries.length) - 1, deliveries.length)">Previous</button>
-             <button class="btn-ghost" type="button" :disabled="pageFor('Deliveries', deliveries.length) >= deliveriesPageCount" @click="setPage('Deliveries', pageFor('Deliveries', deliveries.length) + 1, deliveries.length)">Next</button>
-           </div>
-         </div>
-      </div>
-    </section>
-
-    <section v-if="tab === 'Audit'" class="card">
-      <h2>Audit log</h2>
-      <div class="table-scroll audit-table-scroll">
-      <table class="file-table admin-table audit-table">
-        <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Status</th><th>Reason</th></tr></thead>
-        <tbody>
-          <tr v-for="entry in pagedAudit" :key="entry.id">
-            <td data-label="Time">{{ ts(entry.created_at) }}</td><td data-label="Actor">{{ entry.actor ?? 'system' }}</td><td data-label="Action">{{ entry.action }}</td><td data-label="Target">{{ entry.target ?? 'N/A' }}</td><td data-label="Status">{{ entry.status }}</td><td data-label="Reason">{{ entry.reason ?? 'N/A' }}</td>
-          </tr>
-        </tbody>
-      </table>
-      </div>
-      <p v-if="!pagedAudit.length && !loading" class="empty-state">No audit entries yet.</p>
-      <div class="pagination-bar" aria-label="Audit pagination">
-        <span>{{ pageLabel('Audit', audit.length) }}</span>
-        <div>
-          <button class="btn-ghost" type="button" :disabled="pageFor('Audit', audit.length) <= 1" @click="setPage('Audit', pageFor('Audit', audit.length) - 1, audit.length)">Previous</button>
-          <button class="btn-ghost" type="button" :disabled="pageFor('Audit', audit.length) >= auditPageCount" @click="setPage('Audit', pageFor('Audit', audit.length) + 1, audit.length)">Next</button>
-        </div>
-      </div>
-    </section>
-    </div>
-    </Transition>
-    </div>
-      </section>
-    </div>
 
     <ActionConfirmDialog
       v-if="confirmationRequest"
@@ -1681,32 +2678,27 @@ onBeforeUnmount(() => {
       @confirm="submitConfirmation"
     />
 
-    <LogoutConfirmDialog
-      :open="confirmLogout"
-      :app-name="appName"
-      @close="cancelLogout"
-      @confirm="logout"
-    />
-
-    <div v-if="tokenDialog" class="token-dialog-backdrop" @click.self="tokenDialog = null">
-      <div class="token-dialog" role="dialog" aria-modal="true" aria-labelledby="token-dialog-title">
-        <div class="token-dialog-header">
-          <div>
-            <p class="eyebrow">One-time credential</p>
-            <h2 id="token-dialog-title">{{ tokenDialog.kind === 'registration' ? 'Registration token ready' : 'Upload token ready' }}</h2>
+    <Teleport to="body">
+      <div v-if="tokenDialog" class="token-dialog-backdrop" @click.self="tokenDialog = null">
+        <div ref="tokenDialogRef" class="token-dialog" role="dialog" aria-modal="true" aria-labelledby="token-dialog-title">
+          <div class="token-dialog-header">
+            <div>
+              <p class="eyebrow">One-time credential</p>
+              <h2 id="token-dialog-title">{{ tokenDialog.kind === 'registration' ? 'Registration token ready' : 'Upload token ready' }}</h2>
+            </div>
+            <button class="btn-ghost icon-close" type="button" aria-label="Close token dialog" @click="tokenDialog = null">✕</button>
           </div>
-          <button class="btn-ghost icon-close" type="button" aria-label="Close token dialog" @click="tokenDialog = null">✕</button>
-        </div>
-        <p class="subtle">{{ tokenDialog.kind === 'registration' ? 'This single-use token can create one account.' : `Token for ${tokenDialog.username}.` }} Save it now; it will not be shown again.</p>
-        <p v-if="tokenDialog.expiresAt" class="subtle token-expiry">Expires {{ formatTimestamp(tokenDialog.expiresAt) }}</p>
-        <code class="token-value">{{ tokenDialog.token }}</code>
-        <div class="token-dialog-actions">
-          <button class="btn-ghost" type="button" @click="copyToken">{{ tokenCopied ? 'Copied' : 'Copy token' }}</button>
-          <button class="btn-primary" type="button" @click="tokenDialog = null">Done</button>
+          <p class="subtle">{{ tokenDialog.kind === 'registration' ? 'This single-use token can create one account.' : `Token for ${tokenDialog.username}.` }} Save it now; it will not be shown again.</p>
+          <p v-if="tokenDialog.expiresAt" class="subtle token-expiry">Expires {{ ts(tokenDialog.expiresAt) }}</p>
+          <code class="token-value">{{ tokenDialog.token }}</code>
+          <div class="token-dialog-actions">
+            <button class="btn-ghost" type="button" @click="copyToken">{{ tokenCopied ? 'Copied' : 'Copy token' }}</button>
+            <button class="btn-primary" type="button" @click="tokenDialog = null">Done</button>
+          </div>
         </div>
       </div>
-    </div>
-
+    </Teleport>
+  </div>
 </template>
 
 <style scoped>
@@ -1738,6 +2730,13 @@ onBeforeUnmount(() => {
   opacity: 0;
   transform: translateY(-4px);
 }
+@media (prefers-reduced-motion: reduce) {
+  .admin-content-enter-active,
+  .admin-content-leave-active {
+    transition: none;
+  }
+}
+
 .admin-layout {
   max-width: 1120px;
   width: 100%;
@@ -1756,107 +2755,12 @@ onBeforeUnmount(() => {
   background: transparent;
   box-shadow: none;
 }
-.header-actions, .actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-.user-actions {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-2);
-  min-width: 124px;
-}
-.user-actions-cell {
-  display: table-cell;
-  vertical-align: middle;
-  padding-right: var(--space-3);
-}
-.user-actions > .btn-red,
-.user-more {
-  min-height: 34px;
-}
-.user-actions > .btn-red {
-  min-width: 80px;
-}
-.user-more {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding-inline: var(--space-2);
-  min-width: 36px;
-  font-size: var(--fs-h2);
-  line-height: 1;
-}
-.user-more-label { display: none; }
-.user-row-menu-panel {
-  position: fixed;
-  z-index: 1000;
-  width: min(212px, calc(100vw - 16px));
-  max-height: calc(100dvh - 16px);
-  overflow-y: auto;
-  padding: 4px;
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-}
-.user-row-menu-panel .menu-action {
-  display: block;
-  width: 100%;
-  min-height: 40px;
-  padding: var(--space-2) var(--space-3);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text2);
-  text-align: left;
-  white-space: nowrap;
-}
-.user-row-menu-panel .menu-action:hover:not(:disabled) {
-  background: var(--surface2);
-  color: var(--text);
-}
-.user-row-menu-panel .menu-action.danger {
-  color: var(--red-h);
-}
-.user-actions .btn-red {
-  border-color: color-mix(in srgb, var(--red) 42%, var(--border));
-  background: color-mix(in srgb, var(--red) 7%, transparent);
-  color: var(--red-h);
-}
-.user-actions .btn-red:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--red) 72%, var(--border));
-  background: color-mix(in srgb, var(--red) 14%, transparent);
-  color: var(--red-h);
-}
-.eyebrow {
-  color: var(--accent);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  text-transform: none;
-  margin: 0;
-}
 .admin-header h1 {
-  font-size: var(--fs-display);
-  font-weight: 650;
-  letter-spacing: -0.025em;
-  margin: var(--space-1) 0 0;
+  margin: 0;
+  font-size: var(--fs-h1);
+  line-height: 1.2;
 }
-h1, h2 {
-  color: var(--text);
-  font-weight: 600;
-  line-height: var(--lh-tight);
-}
-h1 { font-size: var(--fs-h1); }
-h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
-.subtle {
-  color: var(--text2);
-  font-size: var(--fs-xs);
-  margin: var(--space-1) 0 0;
-}
+
 .admin-tabs-wrap {
   min-width: 0;
 }
@@ -1886,6 +2790,9 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
 .admin-tabs button {
   position: relative;
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   min-width: max-content;
   overflow: visible;
   white-space: nowrap;
@@ -1900,9 +2807,69 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   border-radius: var(--radius-full);
   background: var(--accent);
 }
-.admin-tabs-scroll-button {
-  display: none;
+.tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--surface2) 85%, transparent);
+  color: var(--text3);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
+.admin-tabs button.active .tab-count {
+  color: var(--text2);
+}
+.tab-alert-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--red);
+  flex: none;
+}
+.admin-tabs-scroll-button {
+  display: inline-flex;
+  flex: none;
+  width: 32px;
+  height: 40px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text3);
+  box-shadow: none;
+  transition: opacity var(--duration-fast) var(--ease-out), background var(--duration-base) var(--ease-out), color var(--duration-base) var(--ease-out);
+}
+.admin-tabs-scroll-button:not(:disabled):hover,
+.admin-tabs-scroll-button:not(:disabled):focus-visible {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--text);
+}
+.admin-tabs-scroll-button:not(:disabled):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: 2px;
+}
+.admin-tabs-scroll-button:disabled {
+  color: var(--text3);
+  opacity: 0.3;
+  cursor: default;
+}
+.admin-tabs-scroll-button svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .admin-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1924,6 +2891,59 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
 .wide {
   grid-column: 1 / -1;
 }
+.overview-alerts {
+  display: grid;
+  gap: var(--space-2);
+}
+.alert-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+}
+.alert-banner.is-error {
+  border-color: var(--error-border);
+  background: color-mix(in srgb, var(--danger-bg) 55%, var(--surface));
+}
+.alert-banner.is-warning {
+  border-color: var(--amber-border);
+  background: color-mix(in srgb, var(--amber-bg) 55%, var(--surface));
+}
+.alert-banner strong {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.skeleton-card {
+  display: grid;
+  gap: var(--space-3);
+}
+.skeleton {
+  border-radius: var(--radius-sm);
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--surface2) 70%, var(--bg)) 25%,
+    color-mix(in srgb, var(--surface2) 95%, var(--text3) 8%) 50%,
+    color-mix(in srgb, var(--surface2) 70%, var(--bg)) 75%
+  );
+  background-size: 200% 100%;
+  animation: admin-shimmer 1.4s ease-in-out infinite;
+}
+.skeleton-label { width: 52%; height: 12px; }
+.skeleton-metric { width: 70%; height: 28px; }
+.skeleton-heading { width: 180px; height: 20px; }
+.skeleton-row { width: 100%; height: 38px; }
+@keyframes admin-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none; }
+}
+
 .stack {
   display: grid;
   gap: var(--space-3);
@@ -1958,95 +2978,35 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   background: var(--surface2);
   color: var(--text);
 }
+.create-user-fields,
+.create-token-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+.field-group {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+}
+.field-group > span {
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
 .token-help {
   margin: 0;
 }
-.registration-expiry-picker {
-  position: relative;
-  width: min(100%, 190px);
-}
-.registration-expiry-trigger {
-  width: 100%;
-  min-height: 42px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: 7px 10px;
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-sm);
-  background: var(--surface2);
-  color: var(--text);
-  text-align: left;
-}
-.registration-expiry-trigger:hover,
-.registration-expiry-picker.open .registration-expiry-trigger {
-  border-color: var(--accent);
-  background: var(--surface3);
-}
-.registration-expiry-trigger span { display: grid; gap: 2px; }
-.registration-expiry-trigger small { color: var(--text2); font-size: 10px; line-height: 1; }
-.registration-expiry-trigger strong { font-size: var(--fs-sm); line-height: 1.2; }
-.registration-expiry-trigger svg {
-  width: 14px;
-  height: 14px;
-  flex: none;
-  fill: none;
-  stroke: var(--text2);
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 2;
-  transition: transform .15s ease;
-}
-.registration-expiry-picker.open .registration-expiry-trigger svg { transform: rotate(180deg); }
-.registration-expiry-menu {
-  position: absolute;
-  z-index: 20;
-  top: calc(100% + 6px);
-  left: 0;
-  width: max-content;
-  min-width: 100%;
-  display: grid;
-  gap: 2px;
-  padding: 4px;
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-}
-.registration-expiry-menu button {
-  min-height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  padding: 5px 8px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text2);
-  font-size: var(--fs-xs);
-  text-align: left;
-}
-.registration-expiry-menu button:hover,
-.registration-expiry-menu button.selected {
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
-  background: color-mix(in srgb, var(--accent) 12%, var(--surface2));
-  color: var(--text);
-}
-.registration-expiry-menu button span { color: var(--accent-h); }
+
 .registration-token-list-card { display: grid; gap: var(--space-3); }
 .registration-token-heading-actions {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
 .registration-token-count {
-  align-self: center;
   color: var(--text2);
   font-size: var(--fs-xs);
-  font-weight: 500;
-  white-space: nowrap;
 }
 .registration-token-count strong { color: var(--text); font-variant-numeric: tabular-nums; }
 .registration-token-list { display: grid; gap: var(--space-2); }
@@ -2058,74 +3018,97 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   padding: var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--surface2) 55%, transparent);
+  background: color-mix(in srgb, var(--surface2) 48%, transparent);
 }
 .registration-token-mark {
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  color: var(--text3);
-  font-size: 19px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  background: var(--surface2);
+  color: var(--text2);
 }
 .registration-token-mark svg { width: 19px; height: 19px; }
 .registration-token-main { min-width: 0; display: grid; gap: 3px; }
 .registration-token-main strong { overflow: hidden; color: var(--text); font-size: var(--fs-sm); text-overflow: ellipsis; white-space: nowrap; }
 .registration-token-main span { overflow: hidden; color: var(--text2); font-size: var(--fs-xs); text-overflow: ellipsis; white-space: nowrap; }
-.registration-token-status {
-  color: var(--green);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  white-space: nowrap;
-}
-.registration-token-status.expired,
-.registration-token-status.revoked,
-.registration-token-status.used { color: var(--text3); }
 .registration-token-row.status-expired,
 .registration-token-row.status-revoked { opacity: .78; }
 .registration-token-empty {
   display: grid;
-  gap: 3px;
-  justify-items: start;
-  padding: var(--space-4) var(--space-2);
+  gap: 2px;
 }
 .registration-token-empty strong { color: var(--text); font-size: var(--fs-sm); }
 .registration-token-empty span { color: var(--text2); }
-.form-grid label {
-  display: grid;
-  gap: var(--space-1);
-  color: var(--text2);
-  font-size: var(--fs-xs);
+
+.user-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }
-.settings-page {
-  width: 100%;
-  display: grid;
-  gap: clamp(var(--space-4), 3vw, var(--space-6));
+.user-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  min-width: 124px;
 }
-.settings-intro {
-  max-width: 720px;
-  padding: clamp(var(--space-4), 4vw, var(--space-6));
+.user-actions-cell {
+  display: table-cell;
+  vertical-align: middle;
+  padding-right: var(--space-3);
+}
+.user-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-inline: var(--space-2);
+  min-width: 36px;
+  min-height: 34px;
+  font-size: var(--fs-h2);
+  line-height: 1;
+}
+.user-more-label { display: none; }
+.user-row-menu-panel {
+  position: fixed;
+  z-index: 1000;
+  width: min(212px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  padding: 4px;
   border: 1px solid var(--border2);
-  border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
 }
-.settings-eyebrow {
-  margin-bottom: var(--space-2);
-  color: var(--accent);
-  font-size: var(--fs-xs);
-  font-weight: 700;
-  letter-spacing: 0.01em;
-  text-transform: none;
-}
-.settings-intro h2 {
-  margin-bottom: var(--space-2);
-  font-size: clamp(24px, 3vw, 34px);
-  letter-spacing: -0.035em;
-}
-.settings-intro .subtle {
-  max-width: 60ch;
+.user-row-menu-panel .menu-action {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--text2);
-  line-height: var(--lh-body);
+  text-align: left;
+}
+.user-row-menu-panel .menu-action:hover:not(:disabled) {
+  background: var(--surface2);
+  color: var(--text);
+}
+.user-row-menu-panel .menu-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.user-row-menu-panel .menu-action.danger:hover:not(:disabled) {
+  color: var(--red-h);
+}
+
+.settings-page {
+  width: min(100%, 980px);
 }
 .settings-groups {
   display: grid;
@@ -2159,27 +3142,44 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
 .settings-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-4) var(--space-3);
+  gap: var(--space-5) var(--space-4);
 }
-.settings-fields label,
-.settings-fields .inline-check {
+.settings-fields label {
   margin: 0;
 }
-.settings-fields label > span,
+.settings-fields label > span {
+  display: block;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
 .settings-fields label > small,
-.inline-check small,
 .setting-slider small,
 .event-option small {
   display: block;
-}
-.settings-fields label > small,
-.inline-check small,
-.setting-slider small,
-.event-option small {
   margin-top: 4px;
+  max-width: 42ch;
   color: var(--text3);
   font-size: var(--fs-xs);
   font-weight: 400;
+  line-height: 1.45;
+}
+.settings-fields input:not([type="checkbox"]):not([type="range"]) {
+  width: 100%;
+  min-height: 40px;
+  margin-top: var(--space-2);
+  background: color-mix(in srgb, var(--bg2) 78%, var(--surface));
+}
+.turnstile-key-field {
+  display: grid;
+  grid-template-rows: auto minmax(calc(1.45em * 2), auto) auto;
+  align-content: start;
+}
+.turnstile-secret-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
 }
 .setting-slider-heading {
   display: flex;
@@ -2193,14 +3193,77 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
 }
 .setting-slider output {
   flex: 0 0 auto;
-  min-width: 5ch;
-  color: var(--accent);
+  min-width: 6ch;
+  color: var(--text);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   text-align: right;
   white-space: nowrap;
 }
-.setting-slider input[type="range"] { width: 100%; margin-top: var(--space-4); accent-color: var(--accent); }
-.range-labels { display: flex; justify-content: space-between; color: var(--text3); font-size: var(--fs-xs); }
+.setting-slider output.is-unlimited {
+  color: var(--text2);
+}
+.file-limit-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+.file-limit-input-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.file-limit-input-row input[type="number"] {
+  width: 104px !important;
+  min-height: 36px !important;
+  margin-top: 0 !important;
+  font-variant-numeric: tabular-nums;
+}
+.unit-segment {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+.unit-segment button {
+  min-width: 40px;
+  min-height: 30px;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+.unit-segment button.active {
+  background: var(--surface2);
+  color: var(--text);
+}
+.file-limit-unlimited-control {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+}
+.setting-slider input[type="range"] {
+  width: 100%;
+  margin-top: var(--space-3);
+  accent-color: var(--accent);
+}
+.range-labels {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text3);
+  font-size: var(--fs-xs);
+}
+
 .upload-access-control {
   display: grid;
   gap: var(--space-2);
@@ -2223,148 +3286,131 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   background: color-mix(in srgb, var(--surface2) 62%, var(--bg));
 }
 .upload-access-toggle button {
-  min-height: 34px;
-  padding: 6px var(--space-3);
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  min-height: 36px;
+  padding: var(--space-2) var(--space-3);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--text3);
+  color: var(--text2);
   text-align: left;
-  transition: background .16s ease, border-color .16s ease, box-shadow .16s ease, color .16s ease;
 }
-.upload-access-toggle button:hover { color: var(--text); background: color-mix(in srgb, var(--surface2) 72%, transparent); }
-.upload-access-toggle button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.upload-access-toggle button small { display: none; }
+.upload-access-toggle button span {
+  font-size: 11px;
+  color: var(--text3);
+}
+.upload-access-toggle button:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface2) 72%, transparent);
+}
+.upload-access-toggle button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .upload-access-toggle button.selected {
   border-color: var(--border2);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  background: var(--surface2);
   color: var(--text);
 }
-.upload-access-toggle button.selected strong { color: var(--text); }
-.webhook-create > .subtle { margin-top: calc(var(--space-2) * -1); }
-.webhook-events { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
-.event-option { display: flex; gap: var(--space-2); align-items: flex-start; padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); }
-.event-option strong { font-weight: 500; }
-.webhook-section-heading {
-  margin-bottom: var(--space-4);
+.upload-access-toggle button.selected strong {
+  color: var(--text);
 }
-.webhook-section-heading h2 {
-  margin-bottom: var(--space-1);
-}
-.webhook-endpoint-list {
-  display: grid;
-  gap: var(--space-2);
-}
-.webhook-endpoint {
+
+.setting-toggle-row,
+.webhook-enable-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: var(--space-4);
+  padding: var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--surface2) 48%, transparent);
+  background: color-mix(in srgb, var(--bg1) 70%, transparent);
 }
-.webhook-endpoint-main {
+.setting-toggle-copy {
   min-width: 0;
   display: grid;
-  gap: var(--space-2);
+  gap: 2px;
 }
-.webhook-endpoint-topline,
-.webhook-event-list,
-.webhook-endpoint-actions {
+.setting-toggle-copy strong {
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.setting-toggle-copy small {
+  color: var(--text3);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+.setting-toggle-control {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex: none;
+}
+
+.toggle-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 42px;
+  height: 24px;
+  padding: 2px;
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-full);
+  background: var(--bg2);
+  transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
+}
+.toggle-switch[aria-checked="true"] {
+  border-color: var(--green-border);
+  background: var(--green);
+}
+.toggle-switch-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--text);
+  transition: transform var(--duration-fast) var(--ease-out);
+}
+.toggle-switch[aria-checked="true"] .toggle-switch-thumb {
+  transform: translateX(18px);
+  background: #0c120d;
+}
+.toggle-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.settings-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-top: var(--space-4);
+  padding-top: var(--space-2);
+}
+.settings-footer-status {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
 }
-.status-badge,
-.webhook-signing,
-.webhook-kind,
-.webhook-event-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 24px;
-  padding: 3px 9px;
-  border-radius: var(--radius-full);
-  font-size: var(--fs-xs);
-  white-space: nowrap;
-}
-.status-enabled {
-  color: var(--green);
-  border: 1px solid color-mix(in srgb, var(--green) 52%, var(--border));
-  background: color-mix(in srgb, var(--green) 16%, var(--surface2));
-  font-weight: 600;
-}
-.status-disabled {
-  color: var(--text2);
-  background: color-mix(in srgb, var(--surface3) 72%, transparent);
-}
-.status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-.webhook-kind,
-.webhook-signing {
-  color: var(--text2);
-  background: color-mix(in srgb, var(--surface3) 52%, transparent);
-}
-.webhook-signing.is-signed { color: var(--accent); }
-.webhook-signing.is-unsigned { color: var(--text3); }
-.webhook-event-chip {
-  color: var(--text2);
-  border: 1px solid color-mix(in srgb, var(--border2) 70%, transparent);
-  background: transparent;
-}
-.webhook-url {
-  display: block;
-  max-width: min(680px, 62vw);
-  overflow: hidden;
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.webhook-endpoint-meta {
-  flex: none;
-  display: grid;
-  justify-items: end;
-  gap: var(--space-2);
-}
-.webhook-endpoint-actions button {
-  min-width: 68px;
-}
-.span-2 {
-  grid-column: 1 / -1;
-}
-.settings-footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-4);
-  padding-top: var(--space-2);
-}
 .settings-footer p {
-  margin-right: auto;
+  margin: 0;
   color: var(--text3);
   font-size: var(--fs-xs);
 }
-.settings-footer .btn-orange {
-  min-width: 160px;
-}
-.inline-check {
-  display: flex !important;
+.settings-footer-actions {
+  display: flex;
   align-items: center;
   gap: var(--space-2);
 }
-.inline-check.span-2 > span > strong {
-  font-weight: 500;
+.settings-footer .btn-primary {
+  min-width: 140px;
 }
+
 .branding-field {
   display: flex;
   align-items: center;
@@ -2373,12 +3419,10 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   padding: var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--surface2) 46%, transparent);
 }
 .branding-field-copy {
-  min-width: 0;
   display: grid;
-  gap: 4px;
+  gap: 2px;
 }
 .branding-field-copy > span {
   color: var(--text);
@@ -2386,42 +3430,32 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   font-weight: 600;
 }
 .branding-field-copy > small {
-  max-width: 46ch;
   color: var(--text3);
   font-size: var(--fs-xs);
-  font-weight: 400;
-  line-height: 1.45;
 }
 .branding-accent-btn,
 .branding-logo-btn {
-  flex: none;
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  min-height: 38px;
-  padding: 6px 10px;
-  color: var(--text);
+  padding: 6px var(--space-3);
   border: 1px solid var(--border2);
-  border-radius: var(--radius-sm);
-  background: var(--bg1);
-  cursor: pointer;
-  transition: border-color var(--duration-fast) var(--ease-out), background var(--duration-fast) var(--ease-out);
+  border-radius: var(--radius-md);
+  background: var(--bg2);
+  color: var(--text);
 }
 .branding-accent-btn:hover,
 .branding-logo-btn:hover {
-  border-color: var(--text3);
-  background: var(--bg2);
+  border-color: var(--accent);
 }
 .accent-swatch {
-  width: 22px;
-  height: 22px;
-  flex: none;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid var(--border2);
 }
 .branding-accent-btn code {
   color: var(--text2);
-  font-family: var(--font-mono);
   font-size: var(--fs-xs);
 }
 .branding-change {
@@ -2462,86 +3496,246 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   font-weight: 500;
   text-transform: capitalize;
 }
-@media (max-width: 600px) {
-  .branding-field {
-    flex-direction: column;
-    align-items: stretch;
-    gap: var(--space-2);
-  }
-  .branding-accent-btn,
-  .branding-logo-btn {
-    width: 100%;
-    justify-content: space-between;
-  }
+
+.webhook-create > .subtle {
+  margin-top: calc(var(--space-2) * -1);
 }
+.webhook-events-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+.webhook-events-fieldset legend {
+  padding: 0;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+.webhook-events {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+.event-option {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.event-option strong {
+  font-weight: 500;
+}
+.webhook-section-heading {
+  margin-bottom: var(--space-4);
+}
+.webhook-section-heading h2 {
+  margin-bottom: var(--space-1);
+}
+.webhook-endpoint-list {
+  display: grid;
+  gap: var(--space-3);
+}
+.webhook-endpoint {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+}
+.webhook-endpoint.is-enabled {
+  background: var(--bg1);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--green);
+}
+.webhook-endpoint.is-disabled {
+  background: var(--bg);
+  border: 1px dashed var(--border2);
+  border-left: 3px solid var(--border2);
+}
+.webhook-endpoint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+.webhook-endpoint-main {
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+.webhook-endpoint-topline,
+.webhook-event-list,
+.webhook-endpoint-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.webhook-paused-note {
+  color: var(--text2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.webhook-signing,
+.webhook-event-chip,
+.webhook-last-delivery {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 3px 9px;
+  border-radius: var(--radius-full);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.webhook-signing {
+  color: var(--text2);
+  background: color-mix(in srgb, var(--surface2) 72%, transparent);
+}
+.webhook-signing.is-signed { color: var(--accent); }
+.webhook-signing.is-unsigned { color: var(--text3); }
+.webhook-last-delivery {
+  color: var(--text2);
+  background: color-mix(in srgb, var(--surface2) 55%, transparent);
+}
+.webhook-last-delivery.tone-delivered { color: var(--green); }
+.webhook-last-delivery.tone-failed { color: var(--red); }
+.webhook-last-delivery.tone-pending { color: var(--amber); }
+.webhook-last-delivery.tone-empty { color: var(--text3); }
+
+.webhook-event-chip {
+  color: var(--text2);
+  border: 1px solid color-mix(in srgb, var(--border2) 70%, transparent);
+  background: transparent;
+}
+.webhook-endpoint.is-disabled .webhook-event-chip {
+  border-style: dashed;
+  color: var(--text3);
+}
+.webhook-url {
+  display: block;
+  max-width: min(640px, 60vw);
+  overflow: hidden;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.webhook-endpoint.is-disabled .webhook-url {
+  color: var(--text2);
+}
+.webhook-endpoint-meta {
+  flex: none;
+  display: grid;
+  justify-items: end;
+  gap: var(--space-2);
+}
+.webhook-edit-drawer {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+.webhook-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.delivery-endpoint {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text2);
+}
+
+.span-2 {
+  grid-column: 1 / -1;
+}
+.inline-check {
+  display: flex !important;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 .upload-toolbar {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: var(--space-3);
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
   margin-bottom: var(--space-3);
-  padding-bottom: var(--space-3);
-  border-bottom: 1px solid var(--border);
 }
 .upload-toolbar-main {
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-3);
-  flex: 1 1 auto;
+  gap: var(--space-2);
   min-width: 0;
 }
 .upload-search {
   position: relative;
+  flex: 1 1 220px;
+  min-width: 180px;
   display: flex;
-  align-self: center;
-  flex: 1 1 auto;
-  min-width: 200px;
-  height: 48px;
-  min-height: 48px;
+  align-items: center;
 }
 .upload-search input {
   width: 100%;
-  height: 100%;
-  min-height: 48px;
-  padding-right: 38px;
+  min-height: 38px;
+  padding-right: 34px;
 }
 .upload-search-placeholder {
   position: absolute;
-  top: 50%;
-  left: 11px;
-  right: 38px;
-  overflow: hidden;
+  left: 12px;
   color: var(--text3);
+  font-size: var(--fs-sm);
   pointer-events: none;
-  text-overflow: ellipsis;
-  transform: translateY(-50%);
-  white-space: nowrap;
-  transition: opacity var(--duration-fast) var(--ease-out);
 }
 .upload-search-placeholder strong {
   color: var(--text2);
-  font-weight: 700;
+  font-weight: 600;
 }
 .upload-search input:focus + .upload-search-placeholder {
-  opacity: 0;
+  opacity: 0.4;
 }
-.upload-search svg {
+.upload-search svg,
+.upload-search .search-clear {
   position: absolute;
-  top: 50%;
-  right: var(--space-3);
+  right: 10px;
   color: var(--text3);
-  pointer-events: none;
-  transform: translateY(-50%);
 }
+.upload-search .search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: 16px;
+}
+.upload-search .search-clear:hover {
+  color: var(--text);
+}
+.search-spinner {
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
 .upload-list-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: var(--space-2);
-  margin-bottom: var(--space-2);
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
   padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--border);
 }
@@ -2555,13 +3749,6 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
-}
-.upload-selection-bar .select-all {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--text2);
-  font-size: var(--fs-sm);
 }
 .upload-selection-bar .selection-count {
   color: var(--text2);
@@ -2592,68 +3779,46 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
 .clear-selection:hover:not(:disabled) {
   color: var(--text);
 }
-.filter-text {
-  flex: 1 1 220px;
-  min-height: 44px;
-}
-.filter-actions {
-  display: flex;
-  gap: var(--space-2);
-  margin-left: auto;
-}
+
 .admin-table {
-  min-width: 720px;
-  font-size: var(--fs-body);
+  width: 100%;
+  border-collapse: collapse;
 }
 .admin-table tbody tr {
-  transition: none;
+  transition: background var(--duration-fast) var(--ease-out);
 }
 .admin-table tbody tr:hover td {
-  background: color-mix(in srgb, var(--bg2) 42%, transparent);
+  background: color-mix(in srgb, var(--surface2) 48%, transparent);
 }
 .admin-table tbody tr:has(input[type="checkbox"]:checked) td {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 .card {
-  min-width: 0;
-  border-radius: var(--radius-md);
-  padding: var(--space-5);
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
-  box-shadow: var(--shadow-sm);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
 }
 .card-heading {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
   align-items: center;
   justify-content: space-between;
-  margin-bottom: var(--space-2);
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-3);
 }
 .card-heading h2 {
-  margin-bottom: 0;
-}
-.btn-sm {
-  min-height: 32px;
-  padding: var(--space-1) var(--space-3);
-  font-size: var(--fs-xs);
+  margin: 0;
+  font-size: var(--fs-h2);
 }
 .table-scroll {
   overflow-x: auto;
-}
-/* The uploads table re-renders on a 2s polling interval and on row action
-   menus. Scroll anchoring would adjust scrollLeft/scrollTop on those DOM
-   changes and fire scroll events, which the menu/close-on-scroll handlers
-   treat as user scrolling (closing the row menu mid-interaction). */
-.uploads-table-scroll,
-.users-table-scroll,
-.audit-table-scroll {
-  overflow-anchor: none;
+  max-width: 100%;
 }
 .upload-table-toolbar {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
-  min-height: 34px;
+  gap: var(--space-2);
 }
 .upload-table-toolbar .page-size-wrap {
   display: inline-flex;
@@ -2661,51 +3826,48 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   gap: var(--space-2);
 }
 .upload-table-toolbar .page-size-label {
-  color: var(--text2);
+  color: var(--text3);
   font-size: var(--fs-xs);
 }
 .page-size-segment {
   display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
+  padding: 2px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-sm);
   background: var(--bg);
 }
 .page-size-btn {
   min-width: 34px;
   min-height: 28px;
-  padding: var(--space-1) var(--space-2);
+  padding: 2px 8px;
   border: 0;
-  border-radius: var(--radius-full);
+  border-radius: 4px;
   background: transparent;
   color: var(--text2);
   font-size: var(--fs-xs);
 }
-.page-size-btn.active,
-.page-size-btn:hover:not(:disabled) {
-  background: var(--bg2);
+.page-size-btn.active {
+  background: var(--surface2);
   color: var(--text);
+  font-weight: 600;
 }
 .admin-actions-menu {
   position: relative;
 }
 .upload-actions-trigger {
   min-height: 34px;
-  padding-inline: var(--space-3);
 }
 .admin-actions-menu-panel {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  z-index: 8;
-  width: 190px;
+  z-index: 20;
+  min-width: 180px;
   padding: 4px;
   border: 1px solid var(--border2);
   border-radius: var(--radius-md);
   background: var(--surface);
-  box-shadow: 0 14px 32px var(--shadow);
+  box-shadow: var(--shadow-md);
 }
 .admin-actions-menu-panel .menu-action {
   display: block;
@@ -2724,189 +3886,93 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
 .admin-actions-menu-panel .menu-action.danger:hover:not(:disabled) {
   color: var(--red-h);
 }
-@media (max-width: 600px) {
-  .uploads-table-scroll {
-    overflow-x: visible;
-    box-shadow: none;
-  }
-  .upload-toolbar,
-  .upload-toolbar-main {
-    align-items: stretch;
-  }
-  .upload-search,
-  .upload-search input,
-  .upload-toolbar > .btn-red {
-    width: 100%;
-  }
-  .upload-list-toolbar {
-    align-items: stretch;
-  }
-  .upload-table-toolbar {
-    justify-content: space-between;
-  }
-  .upload-latest {
-    order: 3;
-    width: 100%;
-    margin-left: 0;
-  }
-  .upload-table-toolbar .page-size-label {
-    display: none;
-  }
-  .upload-table-toolbar .page-size-segment {
-    height: 34px;
-    min-height: 34px;
-    padding: 2px;
-  }
-  .upload-table-toolbar .page-size-btn {
-    width: 34px;
-    min-width: 34px;
-    height: 28px;
-    min-height: 28px !important;
-    margin: 0;
-    padding: 2px 6px;
-    line-height: 1;
-  }
-  .admin-actions-menu-panel {
-    right: 0;
-  }
+.admin-actions-menu-panel .menu-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
+
 .error-box {
-  border: 1px solid var(--error-border);
-  background: var(--danger-bg);
-  color: var(--red-h);
-  border-radius: var(--radius-sm);
-  padding: var(--space-2) var(--space-3);
-  margin-bottom: var(--space-3);
-  font-size: var(--fs-body);
-}
-:root[data-theme="light"] .error-box {
-  color: var(--red);
-}
-.info-box {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  justify-content: space-between;
+  gap: var(--space-3);
   margin-bottom: var(--space-3);
   padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--border);
+  border: 1px solid var(--error-border);
   border-radius: var(--radius-md);
-  color: var(--text2);
-  font-size: var(--fs-body);
-  background: color-mix(in srgb, var(--surface) 86%, transparent);
-}
-.info-box::before {
-  content: '';
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent);
-  animation: adminLoadingPulse 1.1s ease-in-out infinite;
-}
-@keyframes adminLoadingPulse {
-  0%, 100% { opacity: 0.3; transform: scale(0.85); }
-  50% { opacity: 1; transform: scale(1); }
+  background: var(--danger-bg);
+  color: var(--red-h);
 }
 .danger-card {
-  position: relative;
   border-color: var(--error-border);
+  background: color-mix(in srgb, var(--danger-bg) 50%, var(--surface));
 }
 .danger-card p + p {
   margin-top: var(--space-1);
 }
-.admin-layout input:not([type="checkbox"]) {
-  transition: border-color var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out);
-}
-.admin-layout input:not([type="checkbox"]):hover:not(:disabled) {
-  border-color: var(--text3);
-}
-.admin-layout input:not([type="checkbox"]):active:not(:disabled) {
-  transform: none;
-}
-.admin-layout input[type="checkbox"] {
-  cursor: pointer;
-}
-.admin-layout .upload-selection-bar .select-all input[type="checkbox"]:disabled,
-.admin-layout .admin-table th.select-col input[type="checkbox"]:disabled {
-  border-color: color-mix(in srgb, var(--text3) 82%, var(--border2));
-  background: color-mix(in srgb, var(--text3) 28%, var(--surface2));
-  color: var(--text3);
-  opacity: 1;
-  cursor: not-allowed;
-}
+
 .admin-layout .selection-disabled {
-  pointer-events: none;
-}
-.admin-layout button:not(:disabled) {
-  transition: transform var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
-}
-.admin-layout button:not(:disabled):hover {
-  transform: none;
-}
-.admin-layout button:not(:disabled):active {
-  transform: none;
+  opacity: 0.45;
 }
 .empty-state {
-  padding: var(--space-4) 0 0;
+  margin: var(--space-4) 0;
   color: var(--text3);
-  font-size: var(--fs-body);
   text-align: center;
 }
 .upload-empty-state {
-  margin-top: var(--space-2);
+  display: grid;
+  justify-items: center;
+  gap: var(--space-2);
   padding: var(--space-6) var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--bg);
   text-align: center;
 }
 .upload-empty-state strong {
-  display: block;
-  margin-bottom: var(--space-2);
   color: var(--text);
-  font-size: var(--fs-h1);
-  font-weight: 600;
+  font-size: var(--fs-md);
 }
 .upload-empty-state p {
+  margin: 0;
   color: var(--text2);
-  font-size: var(--fs-h2);
-  line-height: var(--lh-body);
+  font-size: var(--fs-sm);
 }
 .pagination-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
+  flex-wrap: wrap;
   margin-top: var(--space-3);
   padding-top: var(--space-3);
   border-top: 1px solid var(--border);
   color: var(--text2);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-xs);
 }
 .pagination-bar > div {
   display: flex;
   gap: var(--space-2);
 }
 .pagination-bar button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+  opacity: 0.4;
 }
+
 .token-dialog-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 300;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  z-index: 950;
+  display: grid;
+  place-items: center;
   padding: var(--space-4);
-  background: var(--modal-bg);
+  background: color-mix(in srgb, #000 58%, transparent);
 }
 .token-dialog {
-  width: min(520px, calc(100vw - 24px));
+  width: min(460px, 100%);
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-5);
   border: 1px solid var(--border2);
   border-radius: var(--radius-lg);
   background: var(--surface);
-  padding: var(--space-5);
-  box-shadow: 0 24px 64px color-mix(in srgb, var(--shadow) 90%, transparent);
+  box-shadow: var(--shadow-lg);
 }
 .token-dialog-header {
   display: flex;
@@ -2915,244 +3981,79 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   gap: var(--space-3);
 }
 .token-dialog-header h2 {
-  margin-bottom: var(--space-1);
+  margin: 4px 0 0;
+  font-size: var(--fs-h2);
+}
+.eyebrow {
+  margin: 0;
+  color: var(--text3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
 }
 .token-value {
-  display: block;
-  margin-top: var(--space-4);
   padding: var(--space-3);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--bg);
-  color: var(--accent-h);
+  color: var(--text);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
-  line-height: var(--lh-body);
-  overflow-wrap: anywhere;
-  user-select: all;
+  word-break: break-all;
 }
 .token-dialog-actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--space-2);
-  margin-top: var(--space-4);
 }
 .token-expiry {
-  margin-top: var(--space-2);
+  margin: 0;
 }
-@media (max-width: 760px) {
-  .admin-header {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-  .admin-header .header-actions {
-    width: 100%;
-  }
-  .admin-header .header-actions .btn-ghost {
-    width: 100%;
-  }
-  .admin-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tabs button { padding: var(--space-2) var(--space-4); }
-  .webhook-endpoint {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .webhook-url {
-    max-width: 100%;
-  }
-  .webhook-endpoint-meta {
-    justify-items: stretch;
-  }
-  .webhook-endpoint-actions {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-  .webhook-endpoint-actions button {
-    width: 100%;
-  }
-  .registration-token-row {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-  .registration-token-heading-actions {
-    align-items: flex-end;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
-  .registration-token-status {
-    grid-column: 2;
-  }
-  .registration-token-row > button {
-    grid-column: 1 / -1;
-    width: 100%;
-  }
-}
-@media (max-width: 600px) {
-  .filter-text,
-  .filter-actions {
-    width: 100%;
-    margin-left: 0;
-  }
-  .filter-actions button {
-    flex: 1;
-  }
-  .settings-fields {
-    grid-template-columns: 1fr;
-  }
-  .admin-tabs {
-    flex: 1 1 auto;
-    min-width: 0;
-    width: 100%;
-  }
-  .admin-tabs-row {
-    display: grid;
-    grid-template-columns: 32px minmax(0, 1fr) 32px;
-    align-items: center;
-    gap: 8px;
-  }
-  .admin-tabs-scroll-button {
-    display: inline-flex;
-    width: 32px;
-    height: 40px;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--text3);
-    box-shadow: none;
-    transition: opacity var(--duration-fast) var(--ease-out), background var(--duration-base) var(--ease-out), color var(--duration-base) var(--ease-out);
-  }
-  .admin-tabs-scroll-button:not(:disabled):hover,
-  .admin-tabs-scroll-button:not(:disabled):focus-visible {
-    background: color-mix(in srgb, var(--accent) 10%, transparent);
-    color: var(--text);
-  }
-  .admin-tabs-scroll-button:not(:disabled):focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
-    outline-offset: 2px;
-  }
-  .admin-tabs-scroll-button:disabled {
-    color: var(--text3);
-    opacity: 0.3;
-    cursor: default;
-  }
-  .admin-tabs-scroll-button svg {
-    width: 15px;
-    height: 15px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-  }
-  .admin-tabs {
-    grid-column: 2;
-    min-width: 0;
-    justify-self: stretch;
-    width: 100%;
-    scroll-padding-inline: 12px;
-    scroll-snap-type: x proximity;
-    touch-action: pan-x;
-    -webkit-overflow-scrolling: touch;
-  }
-  .admin-tabs-scroll-button--left { grid-column: 1; }
-  .admin-tabs-scroll-button--right { grid-column: 3; }
-  .admin-tabs button { scroll-snap-align: center; }
-  .admin-tabs button.active::after {
-    top: 0;
-    bottom: auto;
-  }
-  .header-actions {
-    width: 100%;
-  }
-  .header-actions button {
-    flex: 1;
-  }
-  .admin-layout button,
-  .admin-layout select,
-  .admin-layout input:not([type="checkbox"]) {
-    min-height: 40px;
-  }
-  .registration-expiry-picker {
-    width: 100%;
-  }
-  .admin-layout input[type="checkbox"] {
-    width: 18px;
-    height: 18px;
-  }
-}
+
 .admin-table td,
 .admin-table th {
-  padding: 8px 10px;
+  vertical-align: middle;
 }
 .upload-name-cell {
-  min-width: 220px;
-  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 180px;
 }
 .upload-file-icon,
 .upload-name-link {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.upload-file-icon {
+  flex: none;
+  color: var(--text3);
+}
+.upload-name-link {
+  padding: 0;
   border: 0;
   background: transparent;
   color: var(--text);
-  vertical-align: middle;
-}
-.upload-file-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  margin-right: var(--space-2);
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-sm);
-  box-sizing: border-box;
-  color: var(--text2);
-  vertical-align: middle;
-}
-.upload-name-link {
-  display: inline-flex;
-  align-items: baseline;
-  padding: 0;
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
   font-weight: 500;
   text-align: left;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 280px;
 }
 .upload-name-link:hover .upload-filename-base { color: var(--accent); }
 .upload-filename-base {
-  max-width: min(38vw, 300px);
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .upload-filename-ext {
-  flex-shrink: 0;
-  color: var(--text2) !important;
-  white-space: nowrap;
+  flex: none;
+  color: var(--text3);
 }
 .upload-owner-cell {
-  white-space: nowrap;
-}
-.upload-sharex-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  margin-left: var(--space-2);
-  padding: 3px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-full);
-  background: var(--bg1);
-  color: var(--text2);
-  font-size: var(--fs-xs);
-  line-height: 1;
-}
-.upload-sharex-badge img {
-  width: 14px;
-  height: 14px;
-  object-fit: contain;
+  gap: var(--space-2);
 }
 .upload-hover-preview {
   position: fixed;
@@ -3175,6 +4076,11 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   background: var(--bg);
   object-fit: contain;
 }
+.upload-hover-status {
+  margin-top: var(--space-2);
+  color: var(--text3);
+  font-size: var(--fs-xs);
+}
 .upload-hover-name {
   overflow: hidden;
   margin-top: var(--space-2);
@@ -3184,7 +4090,7 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   white-space: nowrap;
 }
 .upload-row-actions {
-  min-width: 270px;
+  min-width: 260px;
   text-align: right;
   white-space: nowrap;
 }
@@ -3194,14 +4100,14 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-width: 86px;
+  min-width: 82px;
   min-height: 34px;
   margin-left: var(--space-2);
   border-radius: var(--radius-sm);
   text-decoration: none;
 }
 .upload-row-actions > .upload-action:first-child {
-  min-width: 120px;
+  min-width: 112px;
   padding-inline: var(--space-3);
 }
 .upload-row-menu {
@@ -3215,21 +4121,20 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   line-height: 1;
 }
 .upload-row-menu-panel {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 12;
-  width: 156px;
+  position: fixed;
+  z-index: 1000;
+  width: min(176px, calc(100vw - 16px));
   padding: 4px;
   border: 1px solid var(--border2);
   border-radius: var(--radius-md);
   background: var(--surface);
-  box-shadow: 0 14px 32px var(--shadow);
+  box-shadow: var(--shadow-md);
   text-align: left;
 }
 .upload-row-menu-panel .menu-action {
   display: block;
   width: 100%;
+  min-height: 38px;
   padding: var(--space-2) var(--space-3);
   border: 0;
   border-radius: var(--radius-sm);
@@ -3245,24 +4150,140 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
 .upload-row-menu-panel .menu-action.danger:hover:not(:disabled) {
   color: var(--red-h);
 }
-@media (max-width: 820px) {
-  .upload-row-actions {
-    min-width: 118px;
-    width: 118px;
-  }
-  .upload-action,
-  .upload-more {
-    width: 30px;
-    min-width: 30px;
-    min-height: 30px;
-    margin-left: var(--space-1);
-    padding: 3px !important;
-  }
-  .upload-action span { display: none; }
-  .upload-action svg { width: 14px; height: 14px; }
-  .upload-name-cell { min-width: 190px; }
+
+.audit-heading {
+  align-items: center;
 }
+.audit-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.audit-search {
+  min-width: 220px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 760px) {
+  .admin-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tabs button { padding: var(--space-2) var(--space-4); }
+  .webhook-endpoint-row {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .webhook-url {
+    max-width: 100%;
+  }
+  .webhook-endpoint-meta {
+    justify-items: stretch;
+  }
+  .webhook-endpoint-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .webhook-endpoint-actions button {
+    width: 100%;
+  }
+  .registration-token-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .registration-token-heading-actions {
+    align-items: flex-end;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .registration-token-badge {
+    grid-column: 2;
+    justify-self: start;
+  }
+  .registration-token-row > button {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+}
+
+@media (max-width: 700px) {
+  .settings-group {
+    grid-template-columns: 1fr;
+    gap: var(--space-4);
+  }
+  .settings-footer {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .settings-footer-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .settings-footer .btn-primary {
+    flex: 1;
+  }
+}
+
+@media (min-width: 701px) {
+  .settings-group-branding .settings-fields label > small {
+    min-height: calc(1.45em * 2);
+  }
+  .settings-group-branding .settings-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 600px) {
+  .create-user-fields,
+  .create-token-fields,
+  .webhook-events,
+  .settings-fields {
+    grid-template-columns: 1fr;
+  }
+  .setting-toggle-row,
+  .webhook-enable-row,
+  .branding-field {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .setting-toggle-control {
+    justify-content: space-between;
+  }
+  .branding-accent-btn,
+  .branding-logo-btn {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .admin-tabs-row {
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr) 32px;
+    align-items: center;
+    gap: 8px;
+  }
+  .admin-tabs {
+    grid-column: 2;
+    width: 100%;
+    scroll-padding-inline: 12px;
+    scroll-snap-type: x proximity;
+    touch-action: pan-x;
+    -webkit-overflow-scrolling: touch;
+  }
+  .admin-tabs-scroll-button--left { grid-column: 1; }
+  .admin-tabs-scroll-button--right { grid-column: 3; }
+  .admin-tabs button { scroll-snap-align: center; }
+  .admin-tabs button.active::after {
+    top: 0;
+    bottom: auto;
+  }
+
   .admin-table tbody tr:hover:not(:has(input[type="checkbox"]:checked)) td {
     background: transparent;
   }
@@ -3272,13 +4293,47 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   .webhook-endpoint {
     padding: var(--space-3);
   }
-  .webhook-endpoint-actions {
-    grid-template-columns: 1fr;
+
+  .uploads-table-scroll,
+  .users-table-scroll {
+    overflow-x: visible;
+    box-shadow: none;
   }
-  .uploads-table {
+  .upload-toolbar,
+  .upload-toolbar-main,
+  .upload-list-toolbar {
+    align-items: stretch;
+  }
+  .upload-search,
+  .upload-search input,
+  .audit-filters,
+  .audit-search {
+    width: 100%;
+  }
+  .upload-table-toolbar {
+    justify-content: space-between;
+    width: 100%;
+  }
+  .upload-latest {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+  }
+  .upload-table-toolbar .page-size-label {
+    display: none;
+  }
+  .admin-actions-menu-panel {
+    right: 0;
+  }
+
+  .uploads-table,
+  .users-table,
+  .webhook-deliveries-table {
     min-width: 0;
   }
-  .uploads-table thead {
+  .uploads-table thead,
+  .users-table thead,
+  .webhook-deliveries-table thead {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -3289,14 +4344,50 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   .uploads-table,
   .uploads-table tbody,
   .uploads-table tr,
-  .uploads-table td {
+  .uploads-table td,
+  .users-table,
+  .users-table tbody,
+  .users-table tr,
+  .users-table td,
+  .webhook-deliveries-table,
+  .webhook-deliveries-table tbody,
+  .webhook-deliveries-table tr,
+  .webhook-deliveries-table td {
     display: block;
     width: 100%;
   }
-  .uploads-table tbody {
+  .uploads-table tbody,
+  .users-table tbody,
+  .webhook-deliveries-table tbody {
     display: grid;
     gap: var(--space-2);
   }
+
+  .webhook-deliveries-table tbody tr {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+  }
+  .webhook-deliveries-table td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    font-size: var(--fs-xs);
+    color: var(--text2);
+  }
+  .webhook-deliveries-table td::before {
+    content: attr(data-label);
+    color: var(--text3);
+    flex: none;
+  }
+
   .uploads-table tbody tr {
     display: grid;
     grid-template-columns: 24px minmax(0, 1fr);
@@ -3337,6 +4428,7 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
   }
   .uploads-table td[data-label] {
     display: flex;
+    align-items: center;
     gap: var(--space-2);
     color: var(--text2);
     font-size: var(--fs-xs);
@@ -3370,41 +4462,8 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
     margin: 0;
     padding: 0 var(--space-2) !important;
   }
-  .uploads-table .upload-action span {
-    display: inline;
-  }
-  .uploads-table .upload-action svg {
-    flex: 0 0 14px;
-  }
-  .uploads-table .upload-owner-cell {
-    flex-wrap: wrap;
-  }
-  .users-table-scroll {
-    overflow-x: visible;
-    box-shadow: none;
-  }
-  .users-table {
-    min-width: 0;
-  }
-  .users-table thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  .users-table,
-  .users-table tbody,
-  .users-table tr,
-  .users-table td {
-    display: block;
-    width: 100%;
-  }
-  .users-table tbody {
-    display: grid;
-    gap: var(--space-2);
-  }
+  .uploads-table .upload-action span { display: inline; }
+
   .users-table tbody tr {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3435,13 +4494,10 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
     color: var(--text3);
     font-size: var(--fs-xs);
   }
-  .users-table .user-name-cell > span {
+  .users-table .user-name-cell > .user-name-row {
     color: var(--text);
     font-weight: 600;
     overflow-wrap: anywhere;
-  }
-  .users-table .user-uploads-cell {
-    display: none;
   }
   .users-table .user-actions-cell {
     display: block;
@@ -3457,7 +4513,7 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
     gap: var(--space-2);
   }
   .users-table .user-more,
-  .users-table .user-actions > .btn-red {
+  .users-table .user-actions > .btn-danger {
     width: 100%;
     min-width: 0;
     height: 40px;
@@ -3467,22 +4523,14 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
     align-items: center;
     justify-content: center;
   }
-  .users-table .user-more {
-    font-size: var(--fs-sm);
-  }
-  .users-table .user-more-icon {
-    display: none;
-  }
-  .users-table .user-more-label {
-    display: inline;
-  }
-  /* Keep every audit column available on phones, but contain the wide table
-     inside its own scroll viewport so it cannot widen the page. */
+  .users-table .user-more { font-size: var(--fs-sm); }
+  .users-table .user-more-icon { display: none; }
+  .users-table .user-more-label { display: inline; }
+
   .audit-table-scroll {
     display: block;
     box-sizing: border-box;
     min-width: 0;
-    min-inline-size: 0;
     width: 100%;
     max-width: 100%;
     overflow-x: scroll;
@@ -3496,73 +4544,8 @@ h2 { font-size: var(--fs-h2); margin-bottom: var(--space-2); }
     width: max-content;
   }
 }
+
 @media (max-width: 480px) {
   .admin-grid { grid-template-columns: minmax(0, 1fr); }
-}
-
-.settings-page {
-  width: min(100%, 980px);
-}
-.settings-fields {
-  gap: var(--space-5) var(--space-4);
-}
-.settings-fields label > span {
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: 600;
-}
-.settings-fields label > small {
-  max-width: 42ch;
-  line-height: 1.45;
-}
-.settings-fields input:not([type="checkbox"]) {
-  width: 100%;
-  min-height: 40px;
-  margin-top: var(--space-2);
-  background: color-mix(in srgb, var(--bg2) 78%, var(--surface));
-}
-.turnstile-key-field { display: grid; grid-template-rows: auto minmax(calc(1.45em * 2), auto) auto; align-content: start; }
-.settings-group-branding .settings-fields label:last-child {
-  grid-column: 1 / -1;
-}
-.settings-group-branding .settings-fields label:last-child input {
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-}
-@media (max-width: 700px) {
-  .settings-group {
-    grid-template-columns: 1fr;
-    gap: var(--space-4);
-  }
-  .settings-footer {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .settings-footer p {
-    margin-right: 0;
-  }
-  .settings-footer .btn-orange {
-    width: 100%;
-  }
-  .settings-group-branding .settings-fields label:last-child {
-    grid-column: 1 / -1;
-  }
-}
-
-@media (min-width: 701px) and (max-width: 900px) {
-  .settings-group-branding .settings-fields label > small {
-    min-height: calc(1.45em * 2);
-  }
-  .settings-group-branding .settings-fields {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@media (min-width: 901px) {
-  .settings-group-branding .settings-fields label > small {
-    min-height: calc(1.45em * 2);
-  }
-  .settings-group-branding .settings-fields {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 </style>

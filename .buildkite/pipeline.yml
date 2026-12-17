@@ -25,6 +25,7 @@ steps:
     key: "audit"
     command:
       - "npm ci"
+      - "npm --prefix backend/nestjs ci"
       - "npm run audit:deps"
     soft_fail:
       - exit_status: 1

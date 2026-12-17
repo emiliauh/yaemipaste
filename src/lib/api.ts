@@ -1,4 +1,6 @@
+import { reactive, readonly, ref } from 'vue'
 import {
+  clearDerivedKeyCache,
   encryptedShareUrl,
   encryptFile,
   encryptFileWithPassword,
@@ -13,14 +15,39 @@ import {
   type EncryptedMetadata,
 } from './e2ee'
 import { decodeLegacyOrModernFileToken, encodeFileTokenFromName, tokenNeedsFileResolution } from './fileTokens'
-import { isAuthEnabled } from './features'
 
-const DEFAULT_PASTE_API = normalizeApiBase(import.meta.env.VITE_PASTE_API ?? '/api')
-const AUTH_API = (import.meta.env.VITE_AUTH_API ?? '/auth').replace(/\/$/, '')
-const SHAREX_ENABLED = (import.meta.env.VITE_ENABLE_SHAREX ?? '1').trim() === '1'
-const PUBLIC_SITE_ORIGIN = (import.meta.env.VITE_PUBLIC_SITE_ORIGIN ?? '').trim().replace(/\/$/, '')
+function readEnvFlag(raw: unknown, fallback: boolean): boolean {
+  if (typeof raw !== 'string') return fallback
+  const normalized = raw.trim().toLowerCase()
+  if (!normalized) return fallback
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return false
+  return fallback
+}
+
+const AUTH_ENABLED = readEnvFlag(
+  typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_ENABLE_AUTH : undefined,
+  true,
+)
+
+function isAuthEnabled(): boolean {
+  return AUTH_ENABLED
+}
+
+const DEFAULT_PASTE_API = normalizeApiBase(
+  (typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_PASTE_API : undefined) ?? '/api',
+)
+const AUTH_API = (
+  (typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_AUTH_API : undefined) ?? '/auth'
+).replace(/\/$/, '')
+const SHAREX_ENABLED = (
+  (typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_ENABLE_SHAREX : undefined) ?? '1'
+).trim() === '1'
+const PUBLIC_SITE_ORIGIN = (
+  (typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_PUBLIC_SITE_ORIGIN : undefined) ?? ''
+).trim().replace(/\/$/, '')
 const FILE_RESOLVE_BASE = (() => {
-  const configured = import.meta.env.VITE_FILE_RESOLVE_BASE
+  const configured = typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_FILE_RESOLVE_BASE : undefined
   if (typeof configured !== 'string') return '/resolve'
   return configured.trim().replace(/\/$/, '')
 })()
@@ -28,7 +55,140 @@ const API_BASE_KEY = 'rp_api_base'
 const REMEMBER_ME_KEY = 'rp_remember_me'
 const AUTH_KEYS = ['rp_jwt', 'rp_token', 'rp_username', 'rp_is_admin'] as const
 const FILE_TOKEN_MAP_KEY = 'rp_file_token_map'
+const AVATAR_CACHE_KEY = 'yp_avatar'
+const DEFAULT_FETCH_TIMEOUT_MS = 20_000
+const DEFAULT_UPLOAD_TIMEOUT_MS = 30 * 60 * 1000
+const SESSION_ME_TTL_MS = 60_000
 let runtimePublicSettings: PublicAdminSettings | null = null
+
+export interface AuthMe {
+  username: string
+  is_admin: boolean
+  created_at?: number
+  avatar_color?: string | null
+  avatar_image?: string | null
+  paste_token?: string
+  [key: string]: unknown
+}
+
+export interface AuthState {
+  loggedIn: boolean
+  username: string
+  isAdmin: boolean
+  token: string
+  createdAt: number | null
+  avatarColor: string | null
+  avatarImage: string | null
+}
+
+const _authState = reactive<AuthState>({
+  loggedIn: false,
+  username: '',
+  isAdmin: false,
+  token: '',
+  createdAt: null,
+  avatarColor: null,
+  avatarImage: null,
+})
+
+export const authState: Readonly<AuthState> = readonly(_authState)
+
+export const isOnline = ref(typeof navigator !== 'undefined' ? navigator.onLine : true)
+
+const sessionClearHooks = new Set<() => void>()
+
+/** Registers a module cleanup callback invoked on logout / session invalidation. */
+export function registerSessionClearHook(hook: () => void): () => void {
+  sessionClearHooks.add(hook)
+  return () => {
+    sessionClearHooks.delete(hook)
+  }
+}
+
+let sessionMeCache: { data: AuthMe; fetchedAt: number } | null = null
+let sessionMeInflight: Promise<AuthMe> | null = null
+let sessionMeEpoch = 0
+let resolvedFileNamesCache: Record<string, string> | null = null
+
+function invalidateSessionMe() {
+  sessionMeEpoch += 1
+  sessionMeCache = null
+  sessionMeInflight = null
+}
+
+function syncAuthStateFromStorage() {
+  if (typeof localStorage === 'undefined' || typeof sessionStorage === 'undefined') {
+    _authState.loggedIn = !isAuthEnabled()
+    _authState.username = ''
+    _authState.isAdmin = false
+    _authState.token = ''
+    return
+  }
+  const token = readAuthValue('rp_token')
+  const jwt = readAuthValue('rp_jwt')
+  _authState.token = token
+  _authState.username = readAuthValue('rp_username')
+  _authState.isAdmin = readAuthValue('rp_is_admin') === '1'
+  _authState.loggedIn = !isAuthEnabled() || !!token || !!jwt
+}
+
+syncAuthStateFromStorage()
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (event) => {
+    if (!event.key || event.key === FILE_TOKEN_MAP_KEY) {
+      resolvedFileNamesCache = null
+    }
+    if (!event.key || (AUTH_KEYS as readonly string[]).includes(event.key)) {
+      invalidateSessionMe()
+      syncAuthStateFromStorage()
+    }
+  })
+  window.addEventListener('online', () => {
+    isOnline.value = true
+  })
+  window.addEventListener('offline', () => {
+    isOnline.value = false
+  })
+}
+
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return fetch(input, init)
+  }
+  const callerSignal = init.signal ?? undefined
+  if (callerSignal?.aborted) {
+    if (typeof callerSignal.throwIfAborted === 'function') callerSignal.throwIfAborted()
+    throw callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+  }
+
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
+    if (!callerSignal) {
+      return fetch(input, { ...init, signal: timeoutSignal })
+    }
+    if (typeof AbortSignal.any === 'function') {
+      return fetch(input, { ...init, signal: AbortSignal.any([callerSignal, timeoutSignal]) })
+    }
+  }
+
+  const controller = new AbortController()
+  const onCallerAbort = () => controller.abort(callerSignal?.reason)
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+  const timer = globalThis.setTimeout(() => {
+    controller.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+  }, timeoutMs)
+  try {
+    return await fetch(input, { ...init, signal: controller.signal })
+  } finally {
+    globalThis.clearTimeout(timer)
+    callerSignal?.removeEventListener('abort', onCallerAbort)
+  }
+}
 
 /**
  * Fired when the server has confirmed - via a 401 on a JWT/paste-token-guarded
@@ -84,10 +244,12 @@ function normalizeApiBase(value: string): string {
 }
 
 function isSafeApiBase(value: string): boolean {
-  if (!value.trim()) return true
-  if (value.startsWith('/')) return true
+  const trimmed = value.trim()
+  if (!trimmed) return true
+  if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) return false
+  if (trimmed.startsWith('/')) return true
   try {
-    const parsed = new URL(value)
+    const parsed = new URL(trimmed)
     if (!['http:', 'https:'].includes(parsed.protocol)) return false
     if (parsed.username || parsed.password) return false
     return !!parsed.host
@@ -196,14 +358,40 @@ async function readJson<T>(response: Response, fallback: string): Promise<T> {
 }
 
 function readAuthValue(key: (typeof AUTH_KEYS)[number]): string {
-  return localStorage.getItem(key) ?? sessionStorage.getItem(key) ?? ''
+  const fromLocal = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null
+  if (fromLocal != null) return fromLocal
+  const fromSession = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(key) : null
+  return fromSession ?? ''
 }
 
 function clearAuthTokens() {
   for (const key of AUTH_KEYS) {
-    localStorage.removeItem(key)
-    sessionStorage.removeItem(key)
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(key)
+    if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(key)
   }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(AVATAR_CACHE_KEY)
+    } catch {
+      // ignore storage failures
+    }
+  }
+  invalidateSessionMe()
+  clearDerivedKeyCache()
+  for (const hook of sessionClearHooks) {
+    try {
+      hook()
+    } catch {
+      // isolate cleanup hooks
+    }
+  }
+  _authState.loggedIn = !isAuthEnabled()
+  _authState.username = ''
+  _authState.isAdmin = false
+  _authState.token = ''
+  _authState.createdAt = null
+  _authState.avatarColor = null
+  _authState.avatarImage = null
 }
 
 /**
@@ -221,28 +409,44 @@ function handleConfirmedSessionInvalid(hadCredentials: boolean) {
 
 function writeAuthUsername(username: string) {
   const normalized = username.trim()
-  if (localStorage.getItem('rp_username') != null || localStorage.getItem('rp_token') != null || localStorage.getItem('rp_jwt') != null) {
+  if (
+    typeof localStorage !== 'undefined'
+    && (localStorage.getItem('rp_username') != null || localStorage.getItem('rp_token') != null || localStorage.getItem('rp_jwt') != null)
+  ) {
     if (normalized) localStorage.setItem('rp_username', normalized)
     else localStorage.removeItem('rp_username')
   }
-  if (sessionStorage.getItem('rp_username') != null || sessionStorage.getItem('rp_token') != null || sessionStorage.getItem('rp_jwt') != null) {
+  if (
+    typeof sessionStorage !== 'undefined'
+    && (sessionStorage.getItem('rp_username') != null || sessionStorage.getItem('rp_token') != null || sessionStorage.getItem('rp_jwt') != null)
+  ) {
     if (normalized) sessionStorage.setItem('rp_username', normalized)
     else sessionStorage.removeItem('rp_username')
   }
+  _authState.username = normalized
 }
 
-function readResolvedFileNames(): Record<string, string> {
-  if (typeof localStorage === 'undefined') return {}
+function ensureResolvedFileNamesCache(): Record<string, string> {
+  if (resolvedFileNamesCache !== null) return resolvedFileNamesCache
+  if (typeof localStorage === 'undefined') {
+    resolvedFileNamesCache = {}
+    return resolvedFileNamesCache
+  }
   try {
     const parsed = JSON.parse(localStorage.getItem(FILE_TOKEN_MAP_KEY) ?? '{}') as Record<string, unknown>
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      resolvedFileNamesCache = {}
+      return resolvedFileNamesCache
+    }
     const next: Record<string, string> = {}
     for (const [key, value] of Object.entries(parsed)) {
       if (typeof value === 'string' && value.trim()) next[key] = value
     }
-    return next
+    resolvedFileNamesCache = next
+    return resolvedFileNamesCache
   } catch {
-    return {}
+    resolvedFileNamesCache = {}
+    return resolvedFileNamesCache
   }
 }
 
@@ -251,21 +455,43 @@ function writeResolvedFileNames(entries: Record<string, string>) {
   localStorage.setItem(FILE_TOKEN_MAP_KEY, JSON.stringify(entries))
 }
 
+/** Clears the in-memory file token resolution cache (useful in tests). */
+export function clearResolvedFileNamesCache() {
+  resolvedFileNamesCache = null
+}
+
+/**
+ * Remembers multiple resolved file names in memory and writes to `localStorage`
+ * at most once for the entire batch if any entry changed.
+ */
+export function rememberResolvedFileNames(names: string[]) {
+  if (typeof localStorage === 'undefined' || !names.length) return
+  const entries = ensureResolvedFileNamesCache()
+  let dirty = false
+  for (const fileName of names) {
+    const token = decodeFileToken(encodeFileToken(fileName))
+    if (!token || entries[token] === fileName) continue
+    entries[token] = fileName
+    dirty = true
+  }
+  if (!dirty) return
+  const limited = Object.entries(entries)
+  if (limited.length > 200) {
+    resolvedFileNamesCache = Object.fromEntries(limited.slice(-200))
+  }
+  writeResolvedFileNames(resolvedFileNamesCache!)
+}
+
 export function rememberResolvedFileName(fileName: string) {
-  if (typeof localStorage === 'undefined') return
-  const token = decodeFileToken(encodeFileToken(fileName))
-  if (!token) return
-  const entries = readResolvedFileNames()
-  entries[token] = fileName
-  const limitedEntries = Object.entries(entries).slice(-200)
-  writeResolvedFileNames(Object.fromEntries(limitedEntries))
+  rememberResolvedFileNames([fileName])
 }
 
 function forgetResolvedFileName(fileName: string) {
   if (typeof localStorage === 'undefined') return
   const token = decodeFileToken(encodeFileToken(fileName))
   if (!token) return
-  const entries = readResolvedFileNames()
+  const entries = ensureResolvedFileNamesCache()
+  if (!(token in entries)) return
   delete entries[token]
   writeResolvedFileNames(entries)
 }
@@ -273,36 +499,64 @@ function forgetResolvedFileName(fileName: string) {
 function saveAuthSession(data: AuthSessionResponse, rememberMe = true) {
   clearAuthTokens()
   sessionInvalidationDispatched = false
-  const storage = rememberMe ? localStorage : sessionStorage
+  const storage = rememberMe || typeof sessionStorage === 'undefined' ? localStorage : sessionStorage
   storage.setItem('rp_jwt', data.access_token)
   storage.setItem('rp_token', data.paste_token)
   storage.setItem('rp_username', data.username)
   storage.setItem('rp_is_admin', data.is_admin ? '1' : '0')
-  localStorage.setItem(REMEMBER_ME_KEY, rememberMe ? '1' : '0')
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(REMEMBER_ME_KEY, rememberMe ? '1' : '0')
+  }
+  _authState.loggedIn = true
+  _authState.username = data.username
+  _authState.isAdmin = Boolean(data.is_admin)
+  _authState.token = data.paste_token
+}
+
+export function saveAuthToken(token: string, rememberMe = getRememberPreference()) {
+  const normalized = token.trim()
+  const storage = rememberMe || typeof sessionStorage === 'undefined' ? localStorage : sessionStorage
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem('rp_token')
+    localStorage.setItem(REMEMBER_ME_KEY, rememberMe ? '1' : '0')
+  }
+  if (typeof sessionStorage !== 'undefined') {
+    sessionStorage.removeItem('rp_token')
+  }
+  if (normalized) storage.setItem('rp_token', normalized)
+  _authState.token = normalized
+  _authState.loggedIn = !isAuthEnabled() || !!normalized || !!getJwt()
+  invalidateSessionMe()
 }
 
 export function getRememberPreference(): boolean {
+  if (typeof localStorage === 'undefined') return true
   return localStorage.getItem(REMEMBER_ME_KEY) !== '0'
 }
 
 export function setRememberPreference(rememberMe: boolean) {
+  if (typeof localStorage === 'undefined') return
   localStorage.setItem(REMEMBER_ME_KEY, rememberMe ? '1' : '0')
 }
 
 export function getAuthUsername(): string {
+  void _authState.username
   return readAuthValue('rp_username')
 }
 
 export function getAuthJwt(): string {
+  void _authState.loggedIn
   return getJwt()
 }
 
 export function isAuthAdmin(): boolean {
+  void _authState.isAdmin
   return readAuthValue('rp_is_admin') === '1'
 }
 
 export function hasAccountAuth(): boolean {
   if (!isAuthEnabled()) return false
+  void _authState.loggedIn
   return !!readAuthValue('rp_jwt')
 }
 
@@ -310,7 +564,7 @@ export function hasAccountAuth(): boolean {
 
 export async function authRegister(username: string, password: string, token: string) {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/register`, {
+  const r = await fetchWithTimeout(`${AUTH_API}/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password, token }),
@@ -325,7 +579,7 @@ export async function authLogin(
   options: { rememberMe?: boolean; turnstileToken?: string } = {},
 ) {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/login`, {
+  const r = await fetchWithTimeout(`${AUTH_API}/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -340,17 +594,68 @@ export async function authLogin(
   return data
 }
 
-export async function authMe() {
-  requireAuthEnabled()
-  const hadJwt = !!getJwt().trim()
-  const r = await fetch(`${AUTH_API}/me`, {
-    headers: jwtBearerHeader(),
-  })
-  if (!r.ok) {
-    if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
-    throw new Error(await responseDetail(r, 'Unauthorized'))
+function applySessionMe(data: AuthMe) {
+  const username = typeof data.username === 'string' ? data.username.trim() : ''
+  if (username) writeAuthUsername(username)
+  const isAdmin = data.is_admin === true
+  const hasSessionJwt = typeof sessionStorage !== 'undefined' && !!sessionStorage.getItem('rp_jwt')
+  const storage = hasSessionJwt ? sessionStorage : (typeof localStorage !== 'undefined' ? localStorage : null)
+  storage?.setItem('rp_is_admin', isAdmin ? '1' : '0')
+  _authState.loggedIn = true
+  _authState.isAdmin = isAdmin
+  _authState.createdAt = typeof data.created_at === 'number' ? data.created_at : null
+  _authState.avatarColor = typeof data.avatar_color === 'string' && data.avatar_color ? data.avatar_color : null
+  _authState.avatarImage = typeof data.avatar_image === 'string' && data.avatar_image ? data.avatar_image : null
+}
+
+function fetchSessionMePromise(force = false): Promise<AuthMe> {
+  if (!force && sessionMeCache && Date.now() - sessionMeCache.fetchedAt < SESSION_ME_TTL_MS) {
+    return Promise.resolve(sessionMeCache.data)
   }
-  return readJson(r, 'Could not load account details')
+  if (!force && sessionMeInflight) {
+    return sessionMeInflight
+  }
+  const epoch = sessionMeEpoch
+  const hadJwt = !!getJwt().trim()
+  const request = (async () => {
+    const r = await fetchWithTimeout(`${AUTH_API}/me`, {
+      headers: jwtBearerHeader(),
+    })
+    if (!r.ok) {
+      if (r.status === 401 && epoch === sessionMeEpoch) handleConfirmedSessionInvalid(hadJwt)
+      throw new Error(await responseDetail(r, 'Unauthorized'))
+    }
+    const data = await readJson<AuthMe>(r, 'Could not load account details')
+    if (epoch === sessionMeEpoch) {
+      sessionMeCache = { data, fetchedAt: Date.now() }
+      applySessionMe(data)
+    }
+    return data
+  })().finally(() => {
+    if (sessionMeInflight === request) {
+      sessionMeInflight = null
+    }
+  })
+  sessionMeInflight = request
+  return request
+}
+
+/**
+ * Deduplicates and caches `/auth/me` with a 60s TTL across boot checks,
+ * route guards, avatar sync, and account settings.
+ */
+export async function getSessionMe(options: { force?: boolean } = {}): Promise<AuthMe | null> {
+  if (!isAuthEnabled() || !hasAccountAuth()) return null
+  try {
+    return await fetchSessionMePromise(Boolean(options.force))
+  } catch {
+    return null
+  }
+}
+
+export async function authMe(): Promise<AuthMe> {
+  requireAuthEnabled()
+  return fetchSessionMePromise(false)
 }
 
 /**
@@ -369,25 +674,15 @@ export async function authMe() {
  * one, so this only needs to check hasAccountAuth().
  */
 export async function verifyStoredSession(): Promise<void> {
-  if (!isAuthEnabled() || !hasAccountAuth()) return
-  try {
-    await authMe()
-  } catch {
-    // authMe() already cleared the session and notified on a real 401.
-  }
+  await getSessionMe()
 }
 
 /** Refresh the cached role so admin changes are reflected without a relogin. */
 export async function refreshAuthAdmin(): Promise<boolean> {
   if (!hasAccountAuth()) return isAuthAdmin()
-  try {
-    const data = await authMe() as { is_admin?: unknown }
-    const storage = sessionStorage.getItem('rp_jwt') ? sessionStorage : localStorage
-    storage.setItem('rp_is_admin', data.is_admin === true ? '1' : '0')
-    return data.is_admin === true
-  } catch {
-    return isAuthAdmin()
-  }
+  const me = await getSessionMe()
+  if (!me) return isAuthAdmin()
+  return me.is_admin === true
 }
 
 export async function hydrateSessionIdentity(): Promise<string> {
@@ -395,20 +690,9 @@ export async function hydrateSessionIdentity(): Promise<string> {
   const current = getAuthUsername().trim()
   if (current) return current
 
-  const jwt = getJwt().trim()
-  if (!jwt) return current
-
-  try {
-    const me = await authMe() as { username?: unknown }
-    const username = typeof me.username === 'string' ? me.username.trim() : ''
-    if (username) {
-      writeAuthUsername(username)
-      return username
-    }
-  } catch {
-    // authMe() already handles a confirmed-dead session; nothing further to do here.
-  }
-  return current
+  const me = await getSessionMe()
+  const username = typeof me?.username === 'string' ? me.username.trim() : ''
+  return username || current
 }
 
 export function authLogout() {
@@ -417,13 +701,14 @@ export function authLogout() {
 
 export async function authChangePassword(currentPassword: string, nextPassword: string) {
   requireAuthEnabled()
+  const hadJwt = !!getJwt().trim()
   const payload = {
     old_password: currentPassword,
     new_password: nextPassword,
   }
   const endpoints = [`${AUTH_API}/password/change`, `${AUTH_API}/change-password`]
   for (const endpoint of endpoints) {
-    const r = await fetch(endpoint, {
+    const r = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         ...jwtBearerHeader(),
@@ -432,7 +717,11 @@ export async function authChangePassword(currentPassword: string, nextPassword: 
       body: JSON.stringify(payload),
     })
     if (r.status === 404) continue
-    if (!r.ok) throw new Error(await responseDetail(r, 'Could not change password'))
+    if (!r.ok) {
+      if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
+      throw new Error(await responseDetail(r, 'Could not change password'))
+    }
+    invalidateSessionMe()
     return
   }
   throw new Error('Password change endpoint is not available on this server')
@@ -440,14 +729,18 @@ export async function authChangePassword(currentPassword: string, nextPassword: 
 
 export async function authLogoutAllDevices() {
   requireAuthEnabled()
+  const hadJwt = !!getJwt().trim()
   const endpoints = [`${AUTH_API}/logout-all-devices`, `${AUTH_API}/sessions/logout-all`]
   for (const endpoint of endpoints) {
-    const r = await fetch(endpoint, {
+    const r = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: jwtBearerHeader(),
     })
     if (r.status === 404) continue
-    if (!r.ok) throw new Error(await responseDetail(r, 'Could not log out all devices'))
+    if (!r.ok) {
+      if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
+      throw new Error(await responseDetail(r, 'Could not log out all devices'))
+    }
     clearAuthTokens()
     return
   }
@@ -461,7 +754,8 @@ export interface AvatarPayload {
 
 export async function authUpdateAvatar(payload: AvatarPayload) {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/me/avatar`, {
+  const hadJwt = !!getJwt().trim()
+  const r = await fetchWithTimeout(`${AUTH_API}/me/avatar`, {
     method: 'PUT',
     headers: {
       ...jwtBearerHeader(),
@@ -469,7 +763,13 @@ export async function authUpdateAvatar(payload: AvatarPayload) {
     },
     body: JSON.stringify({ color: payload.color, image: payload.image }),
   })
-  if (!r.ok) throw new Error(await responseDetail(r, 'Could not save profile picture'))
+  if (!r.ok) {
+    if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
+    throw new Error(await responseDetail(r, 'Could not save profile picture'))
+  }
+  _authState.avatarColor = payload.color
+  _authState.avatarImage = payload.image
+  invalidateSessionMe()
   return readJson(r, 'Could not save profile picture')
 }
 
@@ -484,27 +784,36 @@ export interface PasskeySummary {
 
 export async function authPasskeysList(): Promise<PasskeySummary[]> {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/passkeys`, {
-    cache: 'no-store',
+  const hadJwt = !!getJwt().trim()
+  const r = await fetchWithTimeout(`${AUTH_API}/passkeys`, {
+    cache: 'no-cache',
     headers: jwtBearerHeader(),
   })
-  if (!r.ok) throw new Error(await responseDetail(r, 'Could not load passkeys'))
+  if (!r.ok) {
+    if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
+    throw new Error(await responseDetail(r, 'Could not load passkeys'))
+  }
   return readJson(r, 'Could not load passkeys')
 }
 
 export async function authPasskeyRegisterBegin() {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/passkeys/register/begin`, {
+  const hadJwt = !!getJwt().trim()
+  const r = await fetchWithTimeout(`${AUTH_API}/passkeys/register/begin`, {
     method: 'POST',
     headers: jwtBearerHeader(),
   })
-  if (!r.ok) throw new Error(await responseDetail(r, 'Could not start passkey registration'))
+  if (!r.ok) {
+    if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
+    throw new Error(await responseDetail(r, 'Could not start passkey registration'))
+  }
   return readJson(r, 'Could not start passkey registration')
 }
 
 export async function authPasskeyRegisterFinish(credential: unknown) {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/passkeys/register/finish`, {
+  const hadJwt = !!getJwt().trim()
+  const r = await fetchWithTimeout(`${AUTH_API}/passkeys/register/finish`, {
     method: 'POST',
     headers: {
       ...jwtBearerHeader(),
@@ -512,22 +821,30 @@ export async function authPasskeyRegisterFinish(credential: unknown) {
     },
     body: JSON.stringify({ credential }),
   })
-  if (!r.ok) throw new Error(await responseDetail(r, 'Could not register passkey'))
+  if (!r.ok) {
+    if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
+    throw new Error(await responseDetail(r, 'Could not register passkey'))
+  }
   return readJson(r, 'Could not register passkey')
 }
 
 export async function authPasskeyDelete(id: number) {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/passkeys/${id}`, {
+  const hadJwt = !!getJwt().trim()
+  const r = await fetchWithTimeout(`${AUTH_API}/passkeys/${id}`, {
     method: 'DELETE',
     headers: jwtBearerHeader(),
   })
-  if (!r.ok) throw new Error(await responseDetail(r, 'Could not delete passkey'))
+  if (!r.ok) {
+    if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
+    throw new Error(await responseDetail(r, 'Could not delete passkey'))
+  }
 }
 
 export async function authPasskeyRename(id: number, name: string) {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/passkeys/${id}`, {
+  const hadJwt = !!getJwt().trim()
+  const r = await fetchWithTimeout(`${AUTH_API}/passkeys/${id}`, {
     method: 'PATCH',
     headers: {
       ...jwtBearerHeader(),
@@ -535,12 +852,15 @@ export async function authPasskeyRename(id: number, name: string) {
     },
     body: JSON.stringify({ name }),
   })
-  if (!r.ok) throw new Error(await responseDetail(r, 'Could not rename passkey'))
+  if (!r.ok) {
+    if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
+    throw new Error(await responseDetail(r, 'Could not rename passkey'))
+  }
 }
 
 export async function authPasskeyLoginBegin(username: string) {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/passkeys/auth/begin`, {
+  const r = await fetchWithTimeout(`${AUTH_API}/passkeys/auth/begin`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username }),
@@ -551,7 +871,7 @@ export async function authPasskeyLoginBegin(username: string) {
 
 export async function authPasskeyLoginFinish(username: string, credential: unknown, rememberMe = getRememberPreference()) {
   requireAuthEnabled()
-  const r = await fetch(`${AUTH_API}/passkeys/auth/finish`, {
+  const r = await fetchWithTimeout(`${AUTH_API}/passkeys/auth/finish`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, credential }),
@@ -571,10 +891,14 @@ async function uploaderIdentity(): Promise<string> {
 export async function getShareXConfig(): Promise<Blob> {
   requireAuthEnabled()
   if (!SHAREX_ENABLED) throw new Error('ShareX integration is disabled for this deployment')
-  const r = await fetch(`${AUTH_API}/sharex`, {
+  const hadJwt = !!getJwt().trim()
+  const r = await fetchWithTimeout(`${AUTH_API}/sharex`, {
     headers: jwtBearerHeader(),
   })
-  if (!r.ok) throw new Error(await responseDetail(r, 'Failed to get ShareX config'))
+  if (!r.ok) {
+    if (r.status === 401) handleConfirmedSessionInvalid(hadJwt)
+    throw new Error(await responseDetail(r, 'Failed to get ShareX config'))
+  }
   const raw = await r.text()
   let parsed: Record<string, unknown>
   try {
@@ -648,6 +972,10 @@ export interface PasteFile {
   file_size: number
   expires_at: string | null
   created_at: string | null
+  display_name?: string | null
+  source?: string | null
+  mime_type?: string | null
+  password_salt?: string | null
 }
 
 interface RawPasteFile {
@@ -655,17 +983,20 @@ interface RawPasteFile {
   file_size: number
   expires_at_utc?: string | null
   creation_date_utc?: string | null
+  display_name?: string | null
+  source?: string | null
+  mime_type?: string | null
+  password_salt?: string | null
 }
 
 export async function listFiles(): Promise<PasteFile[]> {
-  // Authenticated list responses must never be reused after an admin purge.
-  // The request cache mode protects the browser; the nonce also prevents an
-  // intermediary from replaying an older authenticated response.
+  // Always revalidate authenticated list responses with the server while allowing
+  // ETag / 304 Not Modified revalidation.
   const hadToken = !!getToken().trim()
   const configuredBase = getPasteApiBase()
   const sameOriginBase = `${publicSiteOrigin()}/api`
-  const request = (base: string) => fetch(`${base}/list?cb=${Date.now().toString(36)}`, {
-    cache: 'no-store',
+  const request = (base: string) => fetchWithTimeout(`${base}/list`, {
+    cache: 'no-cache',
     headers: tokenHeader(),
   })
   let r: Response
@@ -680,21 +1011,24 @@ export async function listFiles(): Promise<PasteFile[]> {
     throw new Error(await responseDetail(r, 'Failed to list files'))
   }
   const data = await readJson<RawPasteFile[]>(r, 'Failed to list files')
-  return data.map((f) => {
-    rememberResolvedFileName(f.file_name)
-    return {
+  rememberResolvedFileNames(data.map((f) => f.file_name))
+  return data.map((f) => ({
     file_name: f.file_name,
     file_size: f.file_size,
     expires_at: f.expires_at_utc ?? null,
     created_at: f.creation_date_utc ?? null,
-    }
-  })
+    ...(f.display_name !== undefined ? { display_name: f.display_name } : {}),
+    ...(f.source !== undefined ? { source: f.source } : {}),
+    ...(f.mime_type !== undefined ? { mime_type: f.mime_type } : {}),
+    ...(f.password_salt !== undefined ? { password_salt: f.password_salt } : {}),
+  }))
 }
 
 export async function getPins(): Promise<string[]> {
+  const hadToken = !!getToken().trim()
   const configuredBase = getPasteApiBase()
   const sameOriginBase = `${publicSiteOrigin()}/api`
-  const request = (base: string) => fetch(`${base}/pins`, { cache: 'no-store', headers: tokenHeader() })
+  const request = (base: string) => fetchWithTimeout(`${base}/pins`, { cache: 'no-cache', headers: tokenHeader() })
   let r: Response
   try {
     r = await request(configuredBase)
@@ -703,7 +1037,7 @@ export async function getPins(): Promise<string[]> {
     r = await request(sameOriginBase)
   }
   if (!r.ok) {
-    if (r.status === 401) handleConfirmedSessionInvalid(true)
+    if (r.status === 401) handleConfirmedSessionInvalid(hadToken)
     throw new Error(await responseDetail(r, 'Failed to load pinned files'))
   }
   const data = await readJson<{ pins?: unknown }>(r, 'Failed to load pinned files')
@@ -711,9 +1045,10 @@ export async function getPins(): Promise<string[]> {
 }
 
 export async function updatePins(pins: string[]): Promise<string[]> {
+  const hadToken = !!getToken().trim()
   const configuredBase = getPasteApiBase()
   const sameOriginBase = `${publicSiteOrigin()}/api`
-  const request = (base: string) => fetch(`${base}/pins`, {
+  const request = (base: string) => fetchWithTimeout(`${base}/pins`, {
     method: 'PUT',
     cache: 'no-store',
     headers: { ...tokenHeader(), 'Content-Type': 'application/json' },
@@ -727,7 +1062,7 @@ export async function updatePins(pins: string[]): Promise<string[]> {
     r = await request(sameOriginBase)
   }
   if (!r.ok) {
-    if (r.status === 401) handleConfirmedSessionInvalid(true)
+    if (r.status === 401) handleConfirmedSessionInvalid(hadToken)
     throw new Error(await responseDetail(r, 'Failed to save pinned files'))
   }
   const data = await readJson<{ pins?: unknown }>(r, 'Failed to save pinned files')
@@ -744,6 +1079,8 @@ export interface UploadOptions {
   password?: string
   keepFileName?: boolean
   onProgress?: (progress: UploadProgress) => void
+  signal?: AbortSignal
+  timeoutMs?: number
 }
 
 interface UploadMeta {
@@ -835,6 +1172,10 @@ export function uploadLimitError(file: File, encrypted: boolean): string | null 
 }
 
 export async function uploadFile(file: File, options: UploadOptions = {}): Promise<UploadResult> {
+  if (options.signal?.aborted) {
+    if (typeof options.signal.throwIfAborted === 'function') options.signal.throwIfAborted()
+    throw options.signal.reason ?? new DOMException('Upload cancelled', 'AbortError')
+  }
   const shouldEncrypt = options.encrypt ?? false
   const password = options.password?.trim() ?? ''
   const shouldEncryptWithPassword = !!password
@@ -852,12 +1193,12 @@ export async function uploadFile(file: File, options: UploadOptions = {}): Promi
   const resolvedUploader = await uploaderIdentity()
   onProgress?.({ phase: isAnyEncrypt ? 'encrypting' : 'uploading', percent: isAnyEncrypt ? 0 : 1 })
   if (shouldEncryptWithPassword) {
-    const encrypted = await encryptFileWithPassword(file, password, resolvedUploader, onEncryptProgress)
+    const encrypted = await encryptFileWithPassword(file, password, resolvedUploader, onEncryptProgress, options.signal)
     uploadFileValue = new File([encrypted.blob], `${file.name}.rpenc`, { type: 'application/octet-stream' })
     encryptedSalt = encrypted.salt
     encryptedMetadata = encrypted.metadata
   } else if (shouldEncrypt) {
-    const encrypted = await encryptFile(file, resolvedUploader, onEncryptProgress)
+    const encrypted = await encryptFile(file, resolvedUploader, onEncryptProgress, options.signal)
     uploadFileValue = new File([encrypted.blob], `${file.name}.rpenc`, { type: 'application/octet-stream' })
     encryptedKey = encrypted.key
     encryptedMetadata = encrypted.metadata
@@ -874,7 +1215,9 @@ export async function uploadFile(file: File, options: UploadOptions = {}): Promi
   form.append('file', uploadFileValue)
   const headers: Record<string, string> = tokenHeader()
   if (expiry) headers.expire = expiry
-  const uploadTarget = extractUploadTarget(await uploadForm(form, headers, onProgress))
+  const uploadTarget = extractUploadTarget(
+    await uploadForm(form, headers, onProgress, options.signal, options.timeoutMs),
+  )
   const fileName = fileNameFromUrl(uploadTarget)
   if (!fileName || fileName.includes('{') || fileName.includes('}') || fileName.includes('"')) {
     throw new Error('Upload endpoint returned an invalid file URL')
@@ -927,10 +1270,23 @@ function uploadForm(
   form: FormData,
   headers: Record<string, string>,
   onProgress?: (progress: UploadProgress) => void,
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload cancelled', 'AbortError'))
+      return
+    }
     const xhr = new XMLHttpRequest()
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => xhr.abort()
+    signal?.addEventListener('abort', onAbort, { once: true })
+
     xhr.open('POST', pasteUploadUrl())
+    xhr.timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0
     for (const [key, value] of Object.entries(headers)) xhr.setRequestHeader(key, value)
     xhr.upload.onprogress = (event) => {
       if (!event.lengthComputable) {
@@ -942,6 +1298,7 @@ function uploadForm(
     // The server may still spend minutes storing a large file after the last byte.
     xhr.upload.onload = () => onProgress?.({ phase: 'processing', percent: 100 })
     xhr.onload = () => {
+      cleanup()
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(xhr.responseText)
         return
@@ -952,18 +1309,32 @@ function uploadForm(
       if (xhr.status === 401) handleConfirmedSessionInvalid(!!headers.Authorization)
       reject(new Error(uploadErrorMessage(xhr.status, xhr.responseText)))
     }
-    xhr.onerror = () => reject(new Error('Connection lost during upload. Check your network and try again.'))
-    xhr.onabort = () => reject(new Error('Upload cancelled'))
+    xhr.onerror = () => {
+      cleanup()
+      reject(new Error('Connection lost during upload. Check your network and try again.'))
+    }
+    xhr.ontimeout = () => {
+      cleanup()
+      reject(new Error('Upload timed out. Check your network and try again.'))
+    }
+    xhr.onabort = () => {
+      cleanup()
+      reject(new DOMException('Upload cancelled', 'AbortError'))
+    }
     xhr.send(form)
   })
 }
 
 export async function deleteFile(filename: string): Promise<void> {
-  const r = await fetch(`${getPasteApiBase()}/${filename}`, {
+  const hadToken = !!getToken().trim()
+  const r = await fetchWithTimeout(`${getPasteApiBase()}/${encodeURIComponent(filename)}`, {
     method: 'DELETE',
     headers: tokenHeader(),
   })
-  if (!r.ok) throw new Error('Delete failed')
+  if (!r.ok) {
+    if (r.status === 401) handleConfirmedSessionInvalid(hadToken)
+    throw new Error(await responseDetail(r, 'Delete failed'))
+  }
   forgetEncryptedFile(filename)
   forgetResolvedFileName(filename)
 }
@@ -1086,7 +1457,8 @@ export function effectivePublicMimeType(meta: PublicFileMeta | null | undefined,
 
 export async function getPublicFileMeta(fileName: string, includeAuth = false): Promise<PublicFileMeta> {
   const encodedName = encodeURIComponent(fileName)
-  const cacheBust = import.meta.env.VITE_PUBLIC_META_CACHE_BUST === '1'
+  const metaCacheBust = typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_PUBLIC_META_CACHE_BUST : undefined
+  const cacheBust = metaCacheBust === '1'
     ? `?cb=${Date.now().toString(36)}`
     : ''
   const urls = [
@@ -1097,7 +1469,7 @@ export async function getPublicFileMeta(fileName: string, includeAuth = false): 
   let lastError = 'Could not load file metadata'
   for (const url of urls) {
     try {
-      const response = await fetch(url, includeAuth ? { headers: tokenHeader() } : undefined)
+      const response = await fetchWithTimeout(url, includeAuth ? { headers: tokenHeader() } : undefined)
       if (response.ok) {
         rememberResolvedFileName(fileName)
         return readJson(response, 'Could not load file metadata')
@@ -1111,7 +1483,11 @@ export async function getPublicFileMeta(fileName: string, includeAuth = false): 
   throw new Error(notFound ? 'File not found or expired' : lastError)
 }
 
-export function publicSiteOrigin(origin = window.location.origin): string {
+function safeWindowOrigin(): string {
+  return typeof window !== 'undefined' && window.location ? window.location.origin : ''
+}
+
+export function publicSiteOrigin(origin = safeWindowOrigin()): string {
   // A live server/API setting takes precedence over a build-time fallback so
   // copied public links stay paired with the API the browser is using.
   const runtimeApi = runtimeBaseApi()
@@ -1182,7 +1558,8 @@ export function shareUrl(filename: string): string {
 
 export function fileNameFromUrl(value: string): string {
   try {
-    const path = decodeURIComponent(new URL(value, window.location.origin).pathname.replace(/^\/+/, ''))
+    const base = safeWindowOrigin() || 'http://localhost'
+    const path = decodeURIComponent(new URL(value, base).pathname.replace(/^\/+/, ''))
     const [first = '', second = ''] = path.split('/')
     if (first === 'file' && second) {
       const decoded = decodeFileToken(second.split('+')[0])
@@ -1231,7 +1608,7 @@ export async function resolveFileLookup(tokenOrFileName: string, origin = public
   const decoded = decodeFileToken(tokenOrFileName)
   if (!decoded) throw new Error('Missing file name')
   if (!tokenNeedsFileResolution(decoded)) return { fileName: decoded, uploader: null }
-  const localMatch = readResolvedFileNames()[decoded]
+  const localMatch = ensureResolvedFileNamesCache()[decoded]
   if (localMatch) return { fileName: localMatch, uploader: null }
   if (!FILE_RESOLVE_BASE) {
     throw new Error('This file link needs resolver support, but resolver fallback is disabled on this deployment')
@@ -1242,7 +1619,7 @@ export async function resolveFileLookup(tokenOrFileName: string, origin = public
   for (const url of fileResolveUrls(decoded, origin)) {
     let response: Response
     try {
-      response = await fetch(url, { cache: 'no-store' })
+      response = await fetchWithTimeout(url, { cache: 'no-store' })
     } catch {
       continue
     }
@@ -1418,10 +1795,11 @@ async function adminRequest<T>(path: string, options: RequestInit = {}, fallback
   if (!headers.has('Content-Type') && options.body) headers.set('Content-Type', 'application/json')
   for (const [key, value] of Object.entries(jwtBearerHeader())) headers.set(key, value)
   const method = (options.method ?? 'GET').toString().toUpperCase()
-  const requestPath = method === 'GET'
-    ? `${path}${path.includes('?') ? '&' : '?'}cb=${Date.now().toString(36)}`
-    : path
-  const response = await fetch(`${AUTH_API}/admin${requestPath}`, { cache: 'no-store', ...options, headers })
+  const response = await fetchWithTimeout(`${AUTH_API}/admin${path}`, {
+    cache: method === 'GET' ? 'no-cache' : 'no-store',
+    ...options,
+    headers,
+  })
   if (!response.ok) {
     // 401 means the JWT itself is dead (expired/invalid/revoked) - safe to
     // clear. 403 means a valid session lacks permission (suspended, not an
@@ -1434,21 +1812,21 @@ async function adminRequest<T>(path: string, options: RequestInit = {}, fallback
 }
 
 export async function adminPublicSettings(): Promise<PublicAdminSettings> {
-  const response = await fetch(`${AUTH_API}/admin/public-settings`, { cache: 'no-store' })
+  const response = await fetchWithTimeout(`${AUTH_API}/admin/public-settings`, { cache: 'no-cache' })
   if (!response.ok) throw new Error(await responseDetail(response, 'Could not load public settings'))
   return readJson<PublicAdminSettings>(response, 'Could not load public settings')
 }
 
 export async function adminClaimStatus(): Promise<AdminClaimStatus> {
   requireAuthEnabled()
-  const response = await fetch(`${AUTH_API}/admin/claim/status`)
+  const response = await fetchWithTimeout(`${AUTH_API}/admin/claim/status`)
   if (!response.ok) throw new Error(await responseDetail(response, 'Could not load admin claim status'))
   return readJson<AdminClaimStatus>(response, 'Could not load admin claim status')
 }
 
 export async function adminClaim(claimToken: string, username: string, password: string, uploadToken = '') {
   requireAuthEnabled()
-  const response = await fetch(`${AUTH_API}/admin/claim`, {
+  const response = await fetchWithTimeout(`${AUTH_API}/admin/claim`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ claim_token: claimToken, username, password, upload_token: uploadToken || undefined }),
@@ -1624,5 +2002,7 @@ export function formatTimestamp(value: number | string | null | undefined): stri
 
 export function isLoggedIn(): boolean {
   if (!isAuthEnabled()) return true
+  void _authState.loggedIn
+  void _authState.token
   return !!getToken()
 }

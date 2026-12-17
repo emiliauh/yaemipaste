@@ -1,22 +1,23 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppSidebar from './AppSidebar.vue'
 import SettingsPanel from './SettingsPanel.vue'
+import ShortcutsDialog from './ShortcutsDialog.vue'
+import { authState, getSessionMe } from '../lib/api'
+import { useDialogFocusTrap } from '../lib/dialogFocus'
 import { isAuthEnabled } from '../lib/features'
-import { isAuthAdmin, isLoggedIn, refreshAuthAdmin } from '../lib/api'
-import { loadAdminData } from '../lib/adminData'
 import { usePublicSettings } from '../lib/publicSettings'
+import { useShortcuts } from '../lib/shortcuts'
 
 const SIDEBAR_COLLAPSED_KEY = 'yp_sidebar_collapsed_v2'
 
 const router = useRouter()
 const route = useRoute()
 const authEnabled = isAuthEnabled()
-const adminEnabled = ref(isAuthAdmin())
 const showSettings = ref(false)
+const showShortcuts = ref(false)
 const settingsLayer = ref<HTMLElement | null>(null)
-const settingsTrigger = ref<HTMLElement | null>(null)
 const workspaceRef = ref<HTMLElement | null>(null)
 const mobileScrollbarWidth = ref(0)
 const sidebarCollapsed = ref(
@@ -24,25 +25,19 @@ const sidebarCollapsed = ref(
 )
 const { refreshPublicSettings } = usePublicSettings()
 
+const adminEnabled = computed(() => authState.isAdmin)
 const activeTab = computed<'files' | 'history' | 'admin' | null>(() => {
   if (route.path.startsWith('/admin')) return 'admin'
   if (route.path === '/account-settings') return null
   return authEnabled && route.path === '/history' ? 'history' : 'files'
 })
 const workspacePageKey = computed(() => route.path.startsWith('/admin') ? 'admin' : route.fullPath)
-const showGuestAccess = computed(() => authEnabled && !isLoggedIn())
+const showGuestAccess = computed(() => authEnabled && !authState.loggedIn)
 const mobileNavStyle = computed(() => ({
   '--mobile-scrollbar-compensation': `${mobileScrollbarWidth.value}px`,
 }))
 
 let mobileWorkspaceResizeObserver: ResizeObserver | undefined
-
-function prefetchAdminData() {
-  void import('../views/AdminView.vue')
-  void loadAdminData()
-}
-
-if (adminEnabled.value) prefetchAdminData()
 
 function syncMobileScrollbarWidth() {
   const workspace = workspaceRef.value
@@ -50,16 +45,16 @@ function syncMobileScrollbarWidth() {
   mobileScrollbarWidth.value = Math.max(0, workspace.offsetWidth - workspace.clientWidth)
 }
 
-function openSettings() {
-  if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
-    settingsTrigger.value = document.activeElement
+function setSidebarCollapsed(next: boolean) {
+  sidebarCollapsed.value = next
+  if (typeof window !== 'undefined') {
+    window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? '1' : '0')
   }
+}
+
+function openSettings() {
+  showShortcuts.value = false
   showSettings.value = true
-  void nextTick(() => {
-    settingsLayer.value?.querySelector<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])',
-    )?.focus()
-  })
 }
 
 function openAccount() {
@@ -69,7 +64,6 @@ function openAccount() {
 
 function closeSettings() {
   showSettings.value = false
-  void nextTick(() => settingsTrigger.value?.focus())
 }
 
 function toggleSettings() {
@@ -77,49 +71,71 @@ function toggleSettings() {
   else openSettings()
 }
 
-function handleSettingsKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    closeSettings()
-    return
-  }
-  if (event.key !== 'Tab' || !settingsLayer.value) return
+useDialogFocusTrap({
+  open: showSettings,
+  containerRef: settingsLayer,
+  onClose: closeSettings,
+})
 
-  const focusable = Array.from(settingsLayer.value.querySelectorAll<HTMLElement>(
-    'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])',
-  )).filter((element) => element.getAttribute('aria-hidden') !== 'true')
-  if (!focusable.length) {
-    event.preventDefault()
-    settingsLayer.value.focus()
-    return
-  }
-
-  const first = focusable[0]
-  const last = focusable[focusable.length - 1]
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault()
-    last.focus()
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault()
-    first.focus()
-  }
-}
+useShortcuts(() => [
+  {
+    keys: '?',
+    description: 'Open keyboard shortcuts',
+    handler: () => {
+      showSettings.value = false
+      showShortcuts.value = !showShortcuts.value
+    },
+  },
+  {
+    keys: '[',
+    description: 'Toggle sidebar',
+    handler: () => setSidebarCollapsed(!sidebarCollapsed.value),
+  },
+  {
+    keys: ',',
+    description: 'Toggle preferences',
+    when: () => authEnabled,
+    handler: () => toggleSettings(),
+  },
+  {
+    keys: 'g f',
+    description: 'Go to Files',
+    handler: () => navigate('/files'),
+  },
+  {
+    keys: 'g h',
+    description: 'Go to History',
+    when: () => authEnabled,
+    handler: () => navigate('/history'),
+  },
+  {
+    keys: 'g a',
+    description: 'Go to Admin',
+    when: () => adminEnabled.value,
+    handler: () => navigate('/admin'),
+  },
+  {
+    keys: 'g p',
+    description: 'Go to Account settings',
+    when: () => authEnabled && authState.loggedIn,
+    handler: () => navigate('/account-settings'),
+  },
+])
 
 function navigate(path: string) {
   showSettings.value = false
+  showShortcuts.value = false
   if (route.path !== path) void router.push(path)
 }
 
 watch(() => route.path, () => {
   showSettings.value = false
+  showShortcuts.value = false
 })
 
 onMounted(() => {
   void refreshPublicSettings()
-  void refreshAuthAdmin().then((isAdmin) => {
-    adminEnabled.value = isAdmin
-    if (isAdmin) prefetchAdminData()
-  })
+  void getSessionMe()
   syncMobileScrollbarWidth()
   window.addEventListener('resize', syncMobileScrollbarWidth)
   if (typeof ResizeObserver !== 'undefined' && workspaceRef.value) {
@@ -136,36 +152,37 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="layout workspace-shell" :class="{ 'sidebar-collapsed': sidebarCollapsed }" :style="mobileNavStyle">
+    <a href="#main-content" class="skip-link">Skip to main content</a>
+
     <AppSidebar
       :active-tab="activeTab"
       :show-history="authEnabled"
       :show-admin="adminEnabled"
       :show-settings="authEnabled"
       :settings-open="showSettings"
-      @open-account="openAccount"
       :show-guest-access="showGuestAccess"
       :collapsed="sidebarCollapsed"
       :account-active="route.path === '/account-settings'"
-      @update:collapsed="sidebarCollapsed = $event"
+      @update:collapsed="setSidebarCollapsed"
       @select-files="navigate('/files')"
       @select-history="navigate('/history')"
       @select-admin="navigate('/admin')"
       @toggle-settings="toggleSettings"
+      @open-account="openAccount"
+      @open-shortcuts="showShortcuts = true"
       @login="navigate('/login')"
       @register="navigate('/register')"
     />
 
-    <Transition name="workspace-fade" appear>
-      <main ref="workspaceRef" id="main-content" class="workspace">
-        <section class="content">
-          <Transition name="workspace-content">
-            <div :key="workspacePageKey" class="workspace-page">
-              <slot />
-            </div>
-          </Transition>
-        </section>
-      </main>
-    </Transition>
+    <main ref="workspaceRef" id="main-content" tabindex="-1" class="workspace">
+      <section class="content">
+        <Transition name="workspace-content" mode="out-in">
+          <div :key="workspacePageKey" class="workspace-page">
+            <slot />
+          </div>
+        </Transition>
+      </section>
+    </main>
 
     <Transition name="settings-layer">
       <div
@@ -177,7 +194,6 @@ onBeforeUnmount(() => {
         aria-modal="true"
         aria-label="Preferences"
         tabindex="-1"
-        @keydown="handleSettingsKeydown"
       >
         <div class="overlay" aria-hidden="true" @click="closeSettings" />
         <SettingsPanel
@@ -188,6 +204,13 @@ onBeforeUnmount(() => {
         />
       </div>
     </Transition>
+
+    <ShortcutsDialog
+      :open="showShortcuts"
+      :show-history="authEnabled"
+      :show-admin="adminEnabled"
+      @close="showShortcuts = false"
+    />
   </div>
 </template>
 
@@ -201,8 +224,8 @@ onBeforeUnmount(() => {
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
   position: relative;
   overflow: hidden;
-  transition: grid-template-columns 0.18s;
-  background: var(--surface);
+  transition: grid-template-columns 0.18s var(--ease-out);
+  background: var(--bg);
 }
 .layout.sidebar-collapsed {
   grid-template-columns: var(--sidebar-w-collapsed) minmax(0, 1fr);
@@ -217,15 +240,11 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   overscroll-behavior-y: contain;
   scrollbar-gutter: stable;
-  padding: 32px 32px 38px;
-  background: var(--surface);
+  padding: 28px 32px 48px;
+  background: var(--bg);
 }
-.workspace-fade-enter-active {
-  transition: opacity 420ms var(--ease-out);
-  will-change: opacity;
-}
-.workspace-fade-enter-from {
-  opacity: 0;
+.workspace:focus {
+  outline: none;
 }
 .workspace-page {
   width: 100%;
@@ -242,26 +261,20 @@ onBeforeUnmount(() => {
   position: relative;
   flex: 1;
   width: 100%;
-  max-width: 1120px;
+  max-width: 1080px;
   margin: 0 auto;
 }
 .workspace-content-enter-active,
 .workspace-content-leave-active {
-  transition: opacity 320ms var(--ease-out), transform 320ms var(--ease-out);
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
   will-change: opacity, transform;
 }
-.workspace-content-leave-active {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  pointer-events: none;
+.workspace-content-enter-from {
+  opacity: 0;
+  transform: translateY(5px);
 }
-.workspace-content-enter-from,
 .workspace-content-leave-to {
   opacity: 0;
-  transform: translateY(7px);
-}
-.workspace-content-leave-to {
   transform: translateY(-3px);
 }
 .settings-layer {
@@ -269,18 +282,19 @@ onBeforeUnmount(() => {
   pointer-events: none;
   position: fixed;
   inset: 0;
-  --settings-panel-left: calc(var(--sidebar-w) + 26px);
+  --settings-panel-left: calc(var(--sidebar-w) + 18px);
   --settings-panel-right: auto;
   --settings-panel-top: auto;
-  --settings-panel-bottom: 20px;
-  --settings-panel-width: min(380px, calc(100vw - var(--sidebar-w) - 50px));
-  --settings-panel-max-height: calc(100dvh - 40px);
+  --settings-panel-bottom: 18px;
+  --settings-panel-width: min(370px, calc(100vw - var(--sidebar-w) - 40px));
+  --settings-panel-max-height: calc(100dvh - 36px);
 }
 .overlay {
   pointer-events: auto;
   z-index: 0;
   position: absolute;
   inset: 0;
+  background: transparent;
 }
 .settings-layer-enter-active,
 .settings-layer-leave-active {
@@ -308,8 +322,8 @@ onBeforeUnmount(() => {
   overflow: auto;
 }
 .sidebar-collapsed .settings-layer {
-  --settings-panel-left: calc(var(--sidebar-w-collapsed) + 24px);
-  --settings-panel-width: min(380px, calc(100vw - var(--sidebar-w-collapsed) - 48px));
+  --settings-panel-left: calc(var(--sidebar-w-collapsed) + 18px);
+  --settings-panel-width: min(370px, calc(100vw - var(--sidebar-w-collapsed) - 40px));
 }
 @media (max-width: 600px) {
   .layout,
@@ -318,15 +332,18 @@ onBeforeUnmount(() => {
   }
   .workspace {
     scrollbar-gutter: auto;
-    padding: 18px var(--mobile-chrome-left) calc(var(--mobile-bar-space) + 42px) var(--mobile-chrome-left);
+    padding: 16px var(--mobile-chrome-left) calc(var(--mobile-bar-space) + 28px) var(--mobile-chrome-left);
+  }
+  .overlay {
+    background: var(--modal-bg);
   }
   .settings-layer {
-    --settings-panel-left: calc(var(--mobile-chrome-left) + var(--mobile-nav-inset));
-    --settings-panel-right: calc(var(--mobile-chrome-right) + var(--mobile-nav-inset) + var(--mobile-scrollbar-compensation, 0px));
+    --settings-panel-left: 0;
+    --settings-panel-right: 0;
     --settings-panel-top: auto;
-    --settings-panel-bottom: calc(var(--mobile-bar-space) + 22px);
-    --settings-panel-width: auto;
-    --settings-panel-max-height: calc(100dvh - var(--mobile-bar-space) - 30px);
+    --settings-panel-bottom: 0;
+    --settings-panel-width: 100%;
+    --settings-panel-max-height: 82dvh;
   }
 }
 @media (min-width: 601px) and (max-width: 960px) {
@@ -337,14 +354,14 @@ onBeforeUnmount(() => {
     grid-template-columns: var(--sidebar-w-collapsed-tablet) minmax(0, 1fr);
   }
   .workspace {
-    padding: 18px;
+    padding: 20px;
   }
   .settings-layer {
-    --settings-panel-left: calc(var(--sidebar-w-tablet) + 26px);
-    --settings-panel-width: min(380px, calc(100vw - var(--sidebar-w-tablet) - 50px));
+    --settings-panel-left: calc(var(--sidebar-w-tablet) + 16px);
+    --settings-panel-width: min(360px, calc(100vw - var(--sidebar-w-tablet) - 32px));
     --settings-panel-top: auto;
-    --settings-panel-bottom: 20px;
-    --settings-panel-max-height: calc(100dvh - 40px);
+    --settings-panel-bottom: 18px;
+    --settings-panel-max-height: calc(100dvh - 36px);
   }
 }
 </style>

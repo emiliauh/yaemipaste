@@ -8,9 +8,13 @@ export interface BrandingLogo {
   dataUrl?: string
 }
 
-export const DEFAULT_ACCENT = '#fbbf24'
+export const DEFAULT_ACCENT = '#f5b32e'
 export const DEFAULT_LOGO_PRESET = 'trash'
 const BRANDING_CACHE_KEY = 'yp_branding'
+const ACCENT_CSS_VARS = ['--accent', '--accent-h', '--accent-d', '--on-accent', '--primary-action', '--primary-action-h'] as const
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif|x-icon|vnd\.microsoft\.icon|svg\+xml)(?:;|,)/i
+const MAX_CACHED_FAVICON_LENGTH = 2_000_000
+const MAX_CACHED_TITLE_LENGTH = 200
 
 /** Stroke-based line icons matching the sidebar brand-mark style (viewBox 0 0 24 24). */
 export const PRESET_ICONS: Record<string, string> = {
@@ -43,7 +47,56 @@ export const PRESET_ICONS: Record<string, string> = {
 }
 
 export function presetInnerSvg(key: string): string {
-  return PRESET_ICONS[key] ?? PRESET_ICONS[DEFAULT_LOGO_PRESET]
+  return Object.hasOwn(PRESET_ICONS, key) ? PRESET_ICONS[key] : PRESET_ICONS[DEFAULT_LOGO_PRESET]
+}
+
+function isSafeFaviconUrl(value: string): boolean {
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > MAX_CACHED_FAVICON_LENGTH) return false
+  if (SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return !/<script|javascript:/i.test(trimmed)
+  }
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.startsWith('/\\')) {
+    return true
+  }
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+function sanitizeCachedTitle(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const cleaned = value.replace(/[\u0000-\u001F\u007F]/g, '').trim()
+  if (!cleaned) return null
+  return cleaned.slice(0, MAX_CACHED_TITLE_LENGTH)
+}
+
+function readCachedBrandingRecord(): Record<string, string> {
+  if (typeof window === 'undefined' || !('localStorage' in window)) return {}
+  try {
+    const raw = window.localStorage.getItem(BRANDING_CACHE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const safe: Record<string, string> = {}
+    for (const key of ACCENT_CSS_VARS) {
+      const candidate = (parsed as Record<string, unknown>)[key]
+      const normalized = typeof candidate === 'string' ? normalizeHex(candidate) : null
+      if (normalized) safe[key] = normalized
+    }
+    const favicon = (parsed as Record<string, unknown>).favicon
+    if (typeof favicon === 'string' && isSafeFaviconUrl(favicon)) {
+      safe.favicon = favicon
+    }
+    const title = sanitizeCachedTitle((parsed as Record<string, unknown>).title)
+    if (title) safe.title = title
+    return safe
+  } catch {
+    return {}
+  }
 }
 
 function setCssVar(name: string, value: string | null) {
@@ -57,7 +110,7 @@ function setCssVar(name: string, value: string | null) {
 export function hexToRgb(hex: string): [number, number, number] {
   let value = hex.trim().replace(/^#/, '')
   if (value.length === 3) value = value.split('').map((c) => c + c).join('')
-  if (!/^[0-9a-fA-F]{6}$/.test(value)) return [251, 191, 36]
+  if (!/^[0-9a-fA-F]{6}$/.test(value)) return [245, 179, 46]
   const int = parseInt(value, 16)
   return [(int >> 16) & 255, (int >> 8) & 255, int & 255]
 }
@@ -224,7 +277,7 @@ export function applyLogo(logo: BrandingLogo | null) {
   if (!logo) return
   const accent = getCurrentAccent() ?? DEFAULT_ACCENT
   if (logo.type === 'upload' && logo.dataUrl) {
-    setFavicon(logo.dataUrl)
+    if (isSafeFaviconUrl(logo.dataUrl)) setFavicon(logo.dataUrl)
   } else {
     setFavicon(presetDataUrl(logo.preset ?? DEFAULT_LOGO_PRESET, accent))
   }
@@ -235,14 +288,7 @@ export function applyLogo(logo: BrandingLogo | null) {
  *  restored synchronously before first paint on the next visit. */
 function persistBranding() {
   if (typeof window === 'undefined' || !('localStorage' in window)) return
-  let vars: Record<string, string> = {}
-  try {
-    const raw = window.localStorage.getItem(BRANDING_CACHE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (parsed && typeof parsed === 'object') vars = { ...parsed }
-    }
-  } catch { /* ignore malformed cache */ }
+  const vars = readCachedBrandingRecord()
   // Merge the current accent/favicon into the cached object so the title set
   // separately is preserved (and vice versa) when either branding field changes.
   if (currentAccent) {
@@ -253,10 +299,10 @@ function persistBranding() {
     vars['--primary-action'] = currentAccent
     vars['--primary-action-h'] = shadeHex(currentAccent, 1.12)
   } else {
-    for (const key of ['--accent', '--accent-h', '--accent-d', '--on-accent', '--primary-action', '--primary-action-h']) delete vars[key]
+    for (const key of ACCENT_CSS_VARS) delete vars[key]
   }
   const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.getAttribute('href')
-  if (favicon) vars.favicon = favicon
+  if (favicon && isSafeFaviconUrl(favicon)) vars.favicon = favicon
   if (!Object.keys(vars).length) {
     try { window.localStorage.removeItem(BRANDING_CACHE_KEY) } catch { /* ignore */ }
     return
@@ -268,15 +314,10 @@ function persistBranding() {
  *  synchronously on the next visit, avoiding the default-title flash. */
 export function persistBrandingTitle(title: string) {
   if (typeof window === 'undefined' || !('localStorage' in window)) return
-  let vars: Record<string, string> = {}
-  try {
-    const raw = window.localStorage.getItem(BRANDING_CACHE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (parsed && typeof parsed === 'object') vars = { ...parsed }
-    }
-  } catch { /* ignore malformed cache */ }
-  vars.title = title
+  const safeTitle = sanitizeCachedTitle(title)
+  if (!safeTitle) return
+  const vars = readCachedBrandingRecord()
+  vars.title = safeTitle
   try { window.localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(vars)) } catch { /* storage unavailable */ }
 }
 
@@ -284,27 +325,17 @@ export function persistBrandingTitle(title: string) {
  *  Runs before the app mounts so themed content never flashes the default color. */
 export function applyCachedBranding() {
   if (typeof document === 'undefined' || !('localStorage' in window)) return
-  let raw: string | null = null
-  try { raw = window.localStorage.getItem(BRANDING_CACHE_KEY) } catch { return }
-  if (!raw) return
-  let vars: Record<string, unknown>
-  try { vars = JSON.parse(raw) } catch { return }
-  if (!vars || typeof vars !== 'object') return
+  const vars = readCachedBrandingRecord()
+  if (!Object.keys(vars).length) return
   const root = document.documentElement
-  for (const key of ['--accent', '--accent-h', '--accent-d', '--on-accent', '--primary-action', '--primary-action-h']) {
+  for (const key of ACCENT_CSS_VARS) {
     const value = vars[key]
-    if (typeof value === 'string' && value) root.style.setProperty(key, value)
+    if (value) root.style.setProperty(key, value)
   }
-  if (typeof vars.favicon === 'string' && vars.favicon) {
-    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
-    if (!link) {
-      link = document.createElement('link')
-      link.rel = 'icon'
-      document.head.appendChild(link)
-    }
-    link.href = vars.favicon
+  if (vars.favicon && isSafeFaviconUrl(vars.favicon)) {
+    setFavicon(vars.favicon)
   }
-  if (typeof vars.title === 'string' && vars.title) {
+  if (vars.title) {
     document.title = vars.title
   }
 }

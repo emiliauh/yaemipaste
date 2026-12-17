@@ -1,22 +1,58 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { decodeFileToken, displayUploaderName, effectivePublicMimeType, formatBytes, getPublicFileMeta, preferredPublicFileName, publicDownloadFileUrl, publicDownloadUrl, publicFileUrl, publicPathRawFileUrl, publicRawFileUrl, resolveFileLookup, type PublicFileMeta } from '../lib/api'
+import {
+  decodeFileToken,
+  displayUploaderName,
+  effectivePublicMimeType,
+  formatBytes,
+  formatTimestamp,
+  getPublicFileMeta,
+  preferredPublicFileName,
+  publicDownloadFileUrl,
+  publicDownloadUrl,
+  publicFileUrl,
+  publicPathRawFileUrl,
+  publicRawFileUrl,
+  resolveFileLookup,
+  type PublicFileMeta,
+} from '../lib/api'
+import { effectiveLogo, presetInnerSvg, useLogoOverride } from '../lib/branding'
 import { rawFileNameFromPublicPath } from '../lib/e2ee'
 import { fetchPayloadPrefix } from '../lib/filePayload'
 import { usePublicSettings } from '../lib/publicSettings'
-import sharexLogoUrl from '../assets/sharex-logo-white-transparent.png'
+import { useTheme } from '../lib/theme'
+import { useNotificationStore } from '../stores/notifications'
+import ShareXBadge from '../components/ShareXBadge.vue'
+import StatusBadge from '../components/StatusBadge.vue'
 
 const route = useRoute()
-const { publicSettings, refreshPublicSettings } = usePublicSettings()
+const notifications = useNotificationStore()
+const { appName, publicSettings, refreshPublicSettings } = usePublicSettings()
+const { appliedTheme, setThemeMode } = useTheme()
+const { logoOverride } = useLogoOverride()
+const brandLogo = computed(() => effectiveLogo(publicSettings.value, logoOverride.value))
+const nextThemeLabel = computed(() => `Switch to ${appliedTheme.value === 'dark' ? 'light' : 'dark'} theme`)
+
 const loading = ref(true)
 const error = ref('')
 const textPreview = ref('')
+const textPreviewTruncated = ref(false)
 const meta = ref<PublicFileMeta | null>(null)
 const resolvedFileName = ref('')
 const resolvedOwner = ref('')
+const linkCopied = ref(false)
+const textCopied = ref(false)
+let linkCopiedTimer: ReturnType<typeof setTimeout> | null = null
+let textCopiedTimer: ReturnType<typeof setTimeout> | null = null
+let activeLoadSeq = 0
+
 const TEXT_PREVIEW_BYTES = 256 * 1024
 const TEXT_PREVIEW_CHARS = 32_000
+
+function toggleTheme() {
+  setThemeMode(appliedTheme.value === 'dark' ? 'light' : 'dark')
+}
 
 const requestedFileName = computed(() => {
   const pk = String(route.params.filekey ?? '')
@@ -44,7 +80,6 @@ const isImage = computed(() => effectiveMimeType.value.startsWith('image/'))
 const isVideo = computed(() => effectiveMimeType.value.startsWith('video/'))
 const isText = computed(() => effectiveMimeType.value.startsWith('text/'))
 const isPdf = computed(() => effectiveMimeType.value === 'application/pdf')
-const canPreviewInline = computed(() => isImage.value || isVideo.value || isText.value || isPdf.value)
 const resolvedUploader = computed(() => {
   const apiUploader = displayUploaderName(meta.value?.uploader)
   if (apiUploader !== 'Anonymous') return apiUploader
@@ -53,6 +88,12 @@ const resolvedUploader = computed(() => {
 })
 const isShareXUpload = computed(() => (meta.value?.source ?? '').trim().toLowerCase() === 'sharex')
 const displayUploader = computed(() => resolvedUploader.value.replace(/\s+\(sharex\)$/i, '').trim() || 'Anonymous')
+const formattedUploadDate = computed(() => {
+  const raw = meta.value?.upload_date_utc
+  if (!raw) return 'Unknown date'
+  const formatted = formatTimestamp(raw)
+  return formatted === 'N/A' ? raw : formatted
+})
 
 const openInAppExtensions = new Set([
   'sxcu',
@@ -77,30 +118,71 @@ const shouldPreferAppOpen = computed(() => {
   const ext = name.split('.').pop()?.toLowerCase() ?? ''
   return openInAppExtensions.has(ext)
 })
-const shouldShowSecondaryAction = computed(() => shouldPreferAppOpen.value || canPreviewInline.value)
 
 const openActionHref = computed(() => {
   if (shouldPreferAppOpen.value) return resolvedFileName.value ? publicDownloadUrl(resolvedFileName.value) : ''
   return rawUrl.value
 })
 
-async function loadTextPreview() {
+async function writeClipboard(value: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value)
+    return
+  }
+  const textarea = document.createElement('textarea')
+  textarea.value = value
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  textarea.select()
+  const ok = document.execCommand('copy')
+  textarea.remove()
+  if (!ok) throw new Error('Clipboard unavailable')
+}
+
+async function copyShareLink() {
+  try {
+    await writeClipboard(window.location.href)
+    linkCopied.value = true
+    if (linkCopiedTimer) clearTimeout(linkCopiedTimer)
+    linkCopiedTimer = setTimeout(() => { linkCopied.value = false }, 1400)
+    notifications.push('Link copied')
+  } catch {
+    notifications.push('Could not copy link', 'error')
+  }
+}
+
+async function copyTextContent() {
+  try {
+    await writeClipboard(textPreview.value)
+    textCopied.value = true
+    if (textCopiedTimer) clearTimeout(textCopiedTimer)
+    textCopiedTimer = setTimeout(() => { textCopied.value = false }, 1400)
+    notifications.push('Text copied')
+  } catch {
+    notifications.push('Could not copy text', 'error')
+  }
+}
+
+async function loadTextPreview(seq: number) {
   textPreview.value = ''
+  textPreviewTruncated.value = false
   if (!isText.value || !rawUrl.value) return
   const candidates = [rawUrl.value, publicPathRawFileUrl(resolvedFileName.value), publicFileUrl(resolvedFileName.value)]
   for (const url of candidates.filter((candidate, index, all) => all.indexOf(candidate) === index)) {
     try {
       // One byte past the limit shows whether the file continues beyond it.
       const prefix = await fetchPayloadPrefix(url, TEXT_PREVIEW_BYTES + 1)
+      if (seq !== activeLoadSeq) return
       if (!prefix.ok) continue
-      const truncated = prefix.bytes.byteLength > TEXT_PREVIEW_BYTES
+      const truncatedBytes = prefix.bytes.byteLength > TEXT_PREVIEW_BYTES
       const payload = new TextDecoder().decode(prefix.bytes.subarray(0, TEXT_PREVIEW_BYTES))
       // Vite's SPA fallback is not file content. Try the public path before
       // showing it as a text preview when the API proxy is unavailable.
       if (url !== candidates.at(-1) && /^\s*<!doctype html/i.test(payload)) continue
-      textPreview.value = truncated || payload.length > TEXT_PREVIEW_CHARS
-        ? `${payload.slice(0, TEXT_PREVIEW_CHARS)}\n\n…`
-        : payload
+      const truncated = truncatedBytes || payload.length > TEXT_PREVIEW_CHARS
+      textPreviewTruncated.value = truncated
+      textPreview.value = truncated ? `${payload.slice(0, TEXT_PREVIEW_CHARS)}\n\n…` : payload
       return
     } catch {
       // Try the next compatible public endpoint.
@@ -110,10 +192,12 @@ async function loadTextPreview() {
 }
 
 async function load() {
+  const seq = ++activeLoadSeq
   error.value = ''
   loading.value = true
   meta.value = null
   textPreview.value = ''
+  textPreviewTruncated.value = false
   resolvedFileName.value = ''
   resolvedOwner.value = ''
   if (!requestedFileName.value) {
@@ -124,7 +208,9 @@ async function load() {
 
   try {
     await refreshPublicSettings()
+    if (seq !== activeLoadSeq) return
     const resolved = await resolveFileLookup(requestedFileName.value)
+    if (seq !== activeLoadSeq) return
     const fileName = resolved.fileName
     if (fileName.toLowerCase().endsWith('.rpenc')) {
       throw new Error("This file is encrypted but the link doesn't include a decryption key. Ask whoever shared this file for the full link.")
@@ -132,84 +218,134 @@ async function load() {
     resolvedFileName.value = fileName
     resolvedOwner.value = resolved.uploader ?? ''
     meta.value = await getPublicFileMeta(fileName)
-    await loadTextPreview()
+    if (seq !== activeLoadSeq) return
+    await loadTextPreview(seq)
   } catch (e: any) {
-    error.value = e.message ?? 'Could not load preview'
+    if (seq === activeLoadSeq) error.value = e.message ?? 'Could not load preview'
   } finally {
-    loading.value = false
+    if (seq === activeLoadSeq) loading.value = false
   }
 }
 
 watch(requestedFileName, () => void load(), { immediate: true })
+
+onBeforeUnmount(() => {
+  activeLoadSeq += 1
+  if (linkCopiedTimer) clearTimeout(linkCopiedTimer)
+  if (textCopiedTimer) clearTimeout(textCopiedTimer)
+})
 </script>
 
 <template>
   <main class="preview-page">
-    <section class="preview-card">
-      <h1>File preview</h1>
+    <div class="preview-shell">
+      <header class="standalone-topbar">
+        <router-link to="/files" class="standalone-brand">
+          <span class="standalone-brand-mark" aria-hidden="true">
+            <img v-if="brandLogo.type === 'upload' && brandLogo.dataUrl" :src="brandLogo.dataUrl" alt="" />
+            <svg v-else viewBox="0 0 24 24" focusable="false" v-html="presetInnerSvg(brandLogo.preset ?? 'trash')"></svg>
+          </span>
+          <span>{{ appName }}</span>
+        </router-link>
+        <button
+          type="button"
+          class="btn-secondary btn-sm theme-toggle-btn"
+          :aria-label="nextThemeLabel"
+          :title="nextThemeLabel"
+          @click="toggleTheme"
+        >
+          <svg v-if="appliedTheme === 'dark'" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2m-7.1-15.1 1.4 1.4m11.4 11.4 1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4" />
+          </svg>
+          <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20.5 14.5A7.5 7.5 0 0 1 9.5 3.5 9 9 0 1 0 20.5 14.5Z" />
+          </svg>
+          <span>{{ appliedTheme === 'dark' ? 'Light' : 'Dark' }}</span>
+        </button>
+      </header>
 
-      <div v-if="loading" class="state">Loading…</div>
-      <div v-else-if="error" class="state error">{{ error }}</div>
+      <section class="preview-card">
+        <div v-if="loading" class="preview-loading" role="status" aria-live="polite">
+          <span class="visually-hidden">Loading file preview…</span>
+          <div class="skeleton-bar skeleton-title"></div>
+          <div class="skeleton-bar skeleton-meta"></div>
+          <div class="skeleton-bar skeleton-body"></div>
+        </div>
 
-      <template v-else-if="meta">
-        <div class="meta-grid">
-          <div>
-            <span>File name</span>
-            <strong>{{ displayFileName }}</strong>
+        <div v-else-if="error" class="state error" role="alert">
+          <p>{{ error }}</p>
+          <div class="error-actions">
+            <button type="button" class="btn-secondary btn-sm" @click="load">Retry</button>
+            <router-link to="/files" class="btn-link btn-ghost btn-sm">Go to Files</router-link>
           </div>
-          <div>
-            <span>Upload date</span>
-            <strong>{{ meta.upload_date_utc ?? 'Unknown' }}</strong>
-          </div>
-          <div>
-            <span>Owner</span>
-            <strong class="preview-owner">
-              {{ displayUploader }}
-              <span v-if="isShareXUpload" class="upload-sharex-badge" aria-label="Uploaded with ShareX" title="Captured and uploaded with ShareX">
-                <img :src="sharexLogoUrl" alt="" aria-hidden="true" />
-                ShareX
+        </div>
+
+        <template v-else-if="meta">
+          <div class="preview-header">
+            <div class="preview-title-row">
+              <h1>{{ displayFileName }}</h1>
+              <StatusBadge variant="neutral" label="Public" />
+            </div>
+            <div class="preview-meta-strip">
+              <span>{{ effectiveMimeType }}</span>
+              <span aria-hidden="true">·</span>
+              <span>{{ formatBytes(meta.file_size) }}</span>
+              <span aria-hidden="true">·</span>
+              <span class="preview-owner">
+                Uploaded by {{ displayUploader }}
+                <ShareXBadge v-if="isShareXUpload" />
               </span>
-            </strong>
+              <span aria-hidden="true">·</span>
+              <time :title="meta.upload_date_utc ?? undefined">{{ formattedUploadDate }}</time>
+            </div>
           </div>
-          <div>
-            <span>Type</span>
-            <strong>{{ effectiveMimeType }} · {{ formatBytes(meta.file_size) }}</strong>
+
+          <div v-if="isImage" class="preview-frame">
+            <img :src="mediaUrl" :alt="displayFileName" />
           </div>
-        </div>
+          <div v-else-if="isVideo" class="preview-frame">
+            <video :src="mediaUrl" controls :aria-label="displayFileName" />
+          </div>
+          <div v-else-if="isText" class="code-preview-frame">
+            <div class="code-preview-header">
+              <span class="code-preview-mime">{{ effectiveMimeType }}</span>
+              <button type="button" class="btn-ghost btn-xs" @click="copyTextContent">
+                {{ textCopied ? 'Copied' : 'Copy text' }}
+              </button>
+            </div>
+            <pre class="text-preview">{{ textPreview }}</pre>
+            <p v-if="textPreviewTruncated" class="preview-note">Preview truncated for performance. Download or open raw to view the full file.</p>
+          </div>
+          <iframe
+            v-else-if="isPdf"
+            class="preview-pdf"
+            :src="rawUrl"
+            title="PDF preview"
+          />
+          <div v-else class="no-preview">
+            <p>No preview available for this file type.</p>
+            <p>Use <strong>Download file</strong> to open it locally.</p>
+          </div>
 
-        <div v-if="isImage" class="preview-frame">
-          <img :src="mediaUrl" :alt="displayFileName" />
-        </div>
-        <div v-else-if="isVideo" class="preview-frame">
-          <video :src="mediaUrl" controls />
-        </div>
-        <pre v-else-if="isText" class="text-preview">{{ textPreview }}</pre>
-        <iframe
-          v-else-if="isPdf"
-          class="preview-pdf"
-          :src="rawUrl"
-          title="PDF preview"
-        />
-        <div v-else class="no-preview">
-          <p>No preview available for this file type.</p>
-          <p>Use <strong>Download file</strong> to open it locally.</p>
-        </div>
-
-        <div class="actions">
-          <a class="btn-link btn-primary" :href="downloadUrl">Download file</a>
-          <a
-            v-if="shouldShowSecondaryAction"
-            class="btn-link btn-ghost"
-            :href="openActionHref"
-            :target="shouldPreferAppOpen ? undefined : '_blank'"
-            rel="noopener"
-            :download="shouldPreferAppOpen ? meta.download_name : undefined"
-          >
-            {{ shouldPreferAppOpen ? 'Open in app' : 'View raw' }}
-          </a>
-        </div>
-      </template>
-    </section>
+          <div class="actions">
+            <a class="btn-link btn-primary" :href="downloadUrl">Download file</a>
+            <button type="button" class="btn-secondary" @click="copyShareLink">
+              {{ linkCopied ? 'Copied' : 'Copy link' }}
+            </button>
+            <a
+              class="btn-link btn-secondary"
+              :href="openActionHref"
+              :target="shouldPreferAppOpen ? undefined : '_blank'"
+              rel="noopener"
+              :download="shouldPreferAppOpen ? meta.download_name : undefined"
+            >
+              {{ shouldPreferAppOpen ? 'Open in app' : 'View raw' }}
+            </a>
+          </div>
+        </template>
+      </section>
+    </div>
   </main>
 </template>
 
@@ -221,199 +357,271 @@ watch(requestedFileName, () => void load(), { immediate: true })
   justify-content: center;
   padding: var(--space-4);
 }
-
+.preview-shell {
+  width: min(820px, 100%);
+  display: grid;
+  gap: var(--space-3);
+}
+.standalone-topbar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.standalone-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-decoration: none;
+}
+.standalone-brand:hover {
+  color: var(--accent);
+}
+.standalone-brand-mark {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg1);
+  color: var(--accent);
+}
+.standalone-brand-mark svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.standalone-brand-mark img {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+.theme-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.theme-toggle-btn svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 .preview-card {
   position: relative;
-  width: min(820px, 100%);
+  width: 100%;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg1);
+  box-shadow: var(--shadow-sm), var(--card-inset);
   padding: var(--space-5);
   animation: card-in var(--duration-base) var(--ease-out) both;
 }
-
-
-h1 {
-  font-size: var(--fs-h1);
-  line-height: var(--lh-tight);
-  color: var(--text);
-  margin-bottom: var(--space-3);
-}
-
-.meta-grid {
+.preview-header {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-2);
 }
-
-.meta-grid > div {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg);
-  padding: var(--space-2) var(--space-3);
-}
-
-.meta-grid span {
-  display: block;
-  color: var(--text2);
-  font-size: var(--fs-xs);
-  text-transform: uppercase;
-  margin-bottom: var(--space-1);
-}
-
-.meta-grid strong {
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: 400;
-  line-height: var(--lh-body);
-  overflow-wrap: anywhere;
-}
-
-.preview-owner {
-  display: inline-flex;
+.preview-title-row {
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
 }
-
-.meta-grid .upload-sharex-badge {
-  display: inline-flex;
+h1 {
+  font-size: var(--fs-h1);
+  line-height: var(--lh-tight);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+.preview-meta-strip {
+  display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-full);
-  background: var(--bg1);
+  flex-wrap: wrap;
+  gap: 6px;
   color: var(--text2);
   font-size: var(--fs-xs);
-  font-weight: 400;
-  line-height: 1;
-  text-transform: none;
+  line-height: var(--lh-body);
 }
-
-.upload-sharex-badge img {
-  width: 14px;
-  height: 14px;
-  object-fit: contain;
+.preview-owner {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
-
+.preview-loading {
+  display: grid;
+  gap: var(--space-3);
+}
+.skeleton-bar {
+  border-radius: var(--radius-sm);
+  background: linear-gradient(90deg, var(--bg2), var(--surface2), var(--bg2));
+  background-size: 220% 100%;
+  animation: skeleton-sweep 1.4s var(--ease-out) infinite;
+}
+.skeleton-title {
+  width: min(320px, 75%);
+  height: 24px;
+}
+.skeleton-meta {
+  width: min(440px, 90%);
+  height: 16px;
+}
+.skeleton-body {
+  width: 100%;
+  height: 220px;
+  border-radius: var(--radius-md);
+}
 .preview-frame {
-  margin-top: var(--space-3);
+  margin-top: var(--space-4);
   display: flex;
   justify-content: center;
   max-height: 65vh;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
 }
-
 .preview-frame img,
 .preview-frame video {
   max-width: 100%;
-  max-height: 65vh;
+  max-height: 62vh;
   object-fit: contain;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
 }
-
 .preview-pdf {
-  margin-top: var(--space-3);
+  margin-top: var(--space-4);
   width: 100%;
   min-height: 65vh;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg);
 }
-
 .no-preview {
-  margin-top: var(--space-3);
+  margin-top: var(--space-4);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg);
   color: var(--text2);
-  padding: var(--space-3);
+  padding: var(--space-4);
   font-size: var(--fs-sm);
   line-height: var(--lh-body);
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: var(--space-1);
 }
-
-.text-preview {
-  margin-top: var(--space-3);
-  max-height: 45vh;
-  overflow: auto;
+.code-preview-frame {
+  margin-top: var(--space-4);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg);
+  overflow: hidden;
+}
+.code-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg2);
+}
+.code-preview-mime {
   color: var(--text2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.text-preview {
+  max-height: 48vh;
+  overflow: auto;
+  background: var(--bg);
+  color: var(--text);
   padding: var(--space-3);
-  font-family: var(--font);
+  font-family: var(--font-mono);
   font-size: var(--fs-sm);
   line-height: var(--lh-body);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
-
-.state {
+.preview-note {
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border);
+  background: var(--bg2);
   color: var(--text2);
-  font-size: var(--fs-sm);
-  padding: var(--space-3) 0;
+  font-size: var(--fs-xs);
 }
-
 .state.error {
-  color: var(--red-h);
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius-md);
+  background: var(--danger-bg);
+  color: var(--red);
+  font-size: var(--fs-sm);
 }
-
+.error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
 .actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--space-2);
-  margin-top: var(--space-3);
+  margin-top: var(--space-4);
 }
-
 .btn-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 40px;
-  padding: var(--space-2) var(--space-4);
+  min-height: 36px;
+  padding: 7px 14px;
   border-radius: var(--radius-sm);
   font-size: var(--fs-sm);
   text-decoration: none;
-  transition: transform var(--duration-fast) var(--ease-out),
-    background var(--duration-fast) var(--ease-out),
-    border-color var(--duration-fast) var(--ease-out),
-    color var(--duration-fast) var(--ease-out);
 }
-
-.btn-link:hover { transform: translateY(-1px); }
-.btn-link:active { transform: translateY(0) scale(0.97); }
 
 @keyframes card-in {
   from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
+@keyframes skeleton-sweep {
+  from { background-position: 120% 0; }
+  to { background-position: -120% 0; }
+}
+
 @media (max-width: 620px) {
   .preview-page {
     align-items: flex-start;
-    padding: 28px 12px calc(16px + env(safe-area-inset-bottom, 0px));
+    padding: var(--space-4) var(--space-3) calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
   }
-
   .preview-card {
-    padding: 16px;
+    padding: var(--space-4);
   }
-
-  .meta-grid {
-    grid-template-columns: 1fr;
-  }
-
   .preview-frame,
   .preview-frame img,
   .preview-frame video {
     max-height: 58dvh;
   }
-
   .preview-pdf {
     min-height: 58dvh;
   }
-
   .actions {
     flex-direction: column;
     align-items: stretch;

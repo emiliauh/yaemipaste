@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { authMe, authUpdateAvatar, hasAccountAuth } from './api'
+import { authUpdateAvatar, getSessionMe, hasAccountAuth, registerSessionClearHook } from './api'
 
 export interface AvatarPrefs {
   /** Background color used while no picture is set (and behind it). */
@@ -48,6 +48,20 @@ function persistLocal(prefs: AvatarPrefs) {
   }
 }
 
+/** Clears the reactive avatar state and its localStorage cache (called on logout). */
+export function clearAvatarCache() {
+  avatarPrefs.value = { ...DEFAULT_AVATAR }
+  if (typeof window !== 'undefined' && 'localStorage' in window) {
+    try {
+      window.localStorage.removeItem(AVATAR_KEY)
+    } catch {
+      // ignore storage failures
+    }
+  }
+}
+
+registerSessionClearHook(clearAvatarCache)
+
 /** Apply avatar prefs to the reactive store and the local cache. */
 export function applyAvatar(prefs: AvatarPrefs) {
   avatarPrefs.value = { ...prefs }
@@ -62,7 +76,8 @@ export async function loadAvatarFromServer() {
   if (typeof window === 'undefined') return
   if (!hasAccountAuth()) return
   try {
-    const me = await authMe() as { avatar_color?: unknown; avatar_image?: unknown }
+    const me = await getSessionMe()
+    if (!me) return
     // Only override the local cache when the server actually has avatar
     // data. A fresh account (or a mock without avatar fields) must not
     // clobber a picture the user already chose in this browser.

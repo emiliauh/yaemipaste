@@ -36,13 +36,19 @@ services:
       - yaemipaste
     ports:
       - "${API_PUBLISH_BIND:-127.0.0.1}:${API_PUBLISH_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/auth/admin/branding-meta').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
   resolver:
     image: node:22-alpine
     restart: unless-stopped
     profiles:
       - with-resolver
-    command: ["sh", "-lc", "apk add --no-cache sqlite >/dev/null && node /app/resolver-server/server.mjs"]
+    command: ["node", "/app/resolver-server/server.mjs"]
     working_dir: /app
     environment:
       RESOLVER_PORT: ${RESOLVER_PORT:-3101}
@@ -58,6 +64,12 @@ services:
       - "127.0.0.1:${RESOLVER_PORT:-3101}:${RESOLVER_PORT:-3101}"
     networks:
       - yaemipaste
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.RESOLVER_PORT || 3101) + '/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   ui:
     profiles: ["ui"]
@@ -71,6 +83,12 @@ services:
       - "${UI_BIND_ADDRESS:-127.0.0.1}:${UI_PORT:-8080}:80"
     networks:
       - yaemipaste
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/index.html"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 networks:
   yaemipaste:

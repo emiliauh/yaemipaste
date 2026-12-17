@@ -8,8 +8,8 @@ import { basename } from 'node:path'
 import { AuthService } from './auth.service.js'
 import { ConfigService } from './config.service.js'
 import { apiError } from './errors.js'
-import { requestPinnedHttp } from './safe-http.js'
-import { contentDisposition, streamFile } from './serve-file.js'
+import { requestPinnedHttp, assertSafeRedirect, validateRedirectTarget } from './safe-http.js'
+import { safeRawFileHeaders, sendJsonWithEtag, streamFile } from './serve-file.js'
 import { StorageService, maxLinkBytes, type StoredFile, type UploadMetadata } from './storage.service.js'
 import { diskFull, maxUploadFiles, removeTempFile, saveRemoteBody, sha256File, tempFilePath, uploadOverheadBytes, uploadSizeLimit } from './temp-files.js'
 
@@ -61,7 +61,16 @@ async function fetchRemoteFile(start: URL, path: string, timeoutMs: number, maxi
       const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader
       response.resume()
       if (!location) throw apiError(502, 'remote upload redirect is invalid')
-      try { current = new URL(location, current) } catch { throw apiError(502, 'remote upload redirect is invalid') }
+      let nextUrl: URL
+      try { nextUrl = new URL(location, current) } catch { throw apiError(502, 'remote upload redirect is invalid') }
+      try {
+        assertSafeRedirect(current, nextUrl)
+      } catch (error) {
+        const message = String(error instanceof Error ? error.message : error)
+        if (message.includes('private')) throw apiError(403, 'remote uploads cannot target private addresses')
+        throw apiError(400, 'remote upload redirect is invalid')
+      }
+      current = nextUrl
       continue
     }
     if (status < 200 || status >= 300) {
@@ -124,11 +133,11 @@ export class ApiController {
   }
 
   @Get('list')
-  list(@Req() request: Request) {
+  list(@Req() request: Request, @Res() response: Response) {
     const token = this.auth.uploadToken(request)
     if (!token) throw apiError(401, 'Unauthorized')
     if (!this.config.value.exposeList) throw apiError(404, '')
-    return this.storage.listFiles(this.storage.rootForToken(token))
+    return sendJsonWithEtag(request, response, this.storage.listFiles(this.storage.rootForToken(token)))
   }
 
   @Get('pins')
@@ -142,7 +151,10 @@ export class ApiController {
   updatePins(@Req() request: Request, @Body() body: { pins?: unknown }) {
     const token = this.auth.uploadToken(request)
     if (!token) throw apiError(401, 'Unauthorized')
-    const pins = Array.isArray(body.pins) ? body.pins.map(String).filter((value: string) => value.trim() !== '') : []
+    if (!Array.isArray(body?.pins)) throw apiError(400, 'pins must be an array of strings')
+    if (body.pins.length > 500) throw apiError(400, 'Too many pinned files (max 500)')
+    if (body.pins.some(item => typeof item !== 'string' || item.length > 512)) throw apiError(400, 'Invalid pin entry')
+    const pins = body.pins.map(value => value.trim()).filter(Boolean)
     this.storage.writePins(token, pins)
     return { pins: this.storage.readPins(token) }
   }
@@ -155,6 +167,7 @@ export class ApiController {
 
   @Get('token-owner')
   tokenOwner(@Req() request: Request) {
+    if (!this.auth.rateLimit(`token-owner:${request.ip}`, 30, 60_000)) throw apiError(429, 'Too many token checks')
     const token = this.auth.tokenForRequest(request)
     const user = token ? this.auth.userByToken(token) : undefined
     if (!user) throw apiError(404, 'token not found')
@@ -163,7 +176,7 @@ export class ApiController {
 
   @Get('meta/:file')
   publicMeta(@Req() request: Request, @Res() response: Response, @Query('raw') _raw: string, @Query('download') _download: string) {
-    const requested = decodeURIComponent(String(request.params.file))
+    const requested = String(request.params.file ?? '')
     const located = this.storage.locate(requested, this.auth.uploadToken(request))
     if (!['file', 'oneshot'].includes(located.kind)) throw apiError(404, 'file is not found or expired :(')
     const meta = this.storage.metadataFor(located)
@@ -234,6 +247,7 @@ export class ApiController {
       'Cache-Control': 'no-store',
       'CDN-Cache-Control': 'no-store',
       'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
       Vary: 'Accept, User-Agent',
     }).send(body)
   }
@@ -248,7 +262,7 @@ export class ApiController {
 
   @Get(':file')
   file(@Req() request: Request, @Res() response: Response, @Query('raw') raw: string, @Query('download') download: string) {
-    return this.serve(request, response, decodeURIComponent(String(request.params.file)), raw, download)
+    return this.serve(request, response, String(request.params.file ?? ''), raw, download)
   }
 
   private serve(request: Request, response: Response, requested: string, raw: string, download: string) {
@@ -256,7 +270,7 @@ export class ApiController {
     const forceRaw = flag(raw)
     const forceDownload = flag(download)
     if ((located.kind === 'url' || located.kind === 'oneshot_url')) {
-      const destination = this.storage.read(located).toString('utf8')
+      const destination = validateRedirectTarget(this.storage.read(located).toString('utf8'))
       if (located.kind === 'oneshot_url' && request.method !== 'HEAD') this.storage.renameForOneshot(located)
       return response.redirect(302, destination)
     }
@@ -267,10 +281,9 @@ export class ApiController {
       return response.status(302).set({ 'Location': `${this.config.value.publicUrl}/file/${fileToken}/preview`, 'Cache-Control': 'no-store', Vary: 'Accept' }).send()
     }
     const meta = this.storage.metadataFor(located)
-    const contentType = forceDownload ? 'application/octet-stream' : this.storage.contentType(meta?.display_name ?? requested)
-    const unsafeInline = ['text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/javascript', 'text/javascript'].includes(contentType)
+    const rawMime = this.storage.contentType(meta?.display_name ?? requested)
     const downloadName = basename(meta?.display_name ?? requested).replace(/[\u0000-\u001f\u007f"]/g, '') || 'file'
-    response.set({ 'Content-Type': contentType, 'Content-Disposition': contentDisposition(forceDownload || unsafeInline ? 'attachment' : 'inline', downloadName), 'X-Content-Type-Options': 'nosniff' })
+    response.set(safeRawFileHeaders(rawMime, downloadName, forceDownload))
     return streamFile(request, response, located.path, located.kind === 'oneshot' ? this.oneshotDelivery(located) : undefined)
   }
 
@@ -293,19 +306,20 @@ export class ApiController {
     request.socket.setTimeout(0)
     try {
       const token = this.auth.requireUploadAccess(request)
+      const owner = this.auth.uploadOwner(request)
       const body = request.body ?? {}
       const meta = jsonBody(body.meta)
-      const uploader = String(body.uploader ?? meta.uploader ?? (request.headers['x-upload-client'] ? this.auth.uploadOwner(request) : '')).trim()
       const source = String(body.source ?? meta.source ?? (String(request.headers['x-upload-client'] ?? '').toLowerCase() === 'sharex' ? 'ShareX' : '')).trim()
       const metadata: UploadMetadata = {
         keep_file_name: flag(body.keepFileName ?? body.keep_file_name ?? meta.keepFileName ?? meta.keep_file_name),
         original_name: String(body.originalName ?? body.original_name ?? meta.originalName ?? meta.original_name ?? ''),
-        uploader,
+        uploader: owner,
         source,
         password_salt: String(body.passwordSalt ?? body.password_salt ?? meta.passwordSalt ?? meta.password_salt ?? ''),
       }
       const expiry = this.storage.parseExpiry(String(request.headers.expire ?? ''))
-      const headerName = request.headers.filename ? String(request.headers.filename) : undefined
+      const rawHeaderName = Array.isArray(request.headers.filename) ? request.headers.filename[0] : request.headers.filename
+      const headerName = rawHeaderName ? String(rawHeaderName) : undefined
       const results: string[] = []
       const candidates: UploadPart[] = files?.length ? files : Object.entries(body).filter(([key]) => ['file', 'remote', 'url', 'oneshot', 'oneshot_url'].includes(key)).map(([fieldname, value]) => ({ fieldname, buffer: Buffer.from(String(value)), originalname: fieldname }))
       if (!candidates.length) throw apiError(400, 'file data not present')
@@ -324,7 +338,7 @@ export class ApiController {
         }
         const stored = await this.storage.store(type, input, name, expiry, headerName, metadata, token)
         results.push(`${this.config.value.publicUrl}${this.storage.publicPath(stored.fileName)}\n`)
-        this.notifyUploaded(stored, metadata, this.auth.uploadOwner(request))
+        this.notifyUploaded(stored, metadata, owner)
       }
       return response.type('text/plain').send(results.join(''))
     } finally {
@@ -353,7 +367,7 @@ export class ApiController {
     if (!token) throw apiError(401, 'Unauthorized')
     const wildcard = (request.params as Record<string, unknown>).file
     const rawValue = Array.isArray(wildcard) ? wildcard.join('/') : String(wildcard ?? '')
-    const rawPath = decodeURIComponent(rawValue).replace(/^\/+/, '')
+    const rawPath = rawValue.replace(/^\/+/, '')
     const segments = rawPath.split('/')
     const requested = segments.length === 1
       ? segments[0]

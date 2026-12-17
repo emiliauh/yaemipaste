@@ -26,21 +26,21 @@ defineProps<{
   margin-left: 2px;
   vertical-align: -1px;
   fill: none;
-  stroke: var(--text3);
+  stroke: var(--text2);
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .sort-arrow .sort-up,
 .sort-arrow .sort-down {
-  opacity: 0.4;
+  opacity: 0.72;
 }
 .sort-arrow.active {
   stroke: var(--accent);
 }
 .sort-arrow.active .sort-up,
 .sort-arrow.active .sort-down {
-  opacity: 0.3;
+  opacity: 0.35;
 }
 .sort-arrow.active:not(.desc) .sort-up,
 .sort-arrow.active.desc .sort-down {

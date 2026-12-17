@@ -1,16 +1,19 @@
 import { Injectable } from '@nestjs/common'
-import { compareSync, hashSync } from 'bcryptjs'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { compare, hash, hashSync } from 'bcryptjs'
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { cpSync, existsSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import jwt, { type JwtPayload } from 'jsonwebtoken'
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server'
 import { apiError } from './errors.js'
 import { ConfigService } from './config.service.js'
 import { DatabaseService, nowSeconds } from './database.service.js'
-import { requestPinnedHttp } from './safe-http.js'
+import { assertSafeRedirect, requestPinnedHttp } from './safe-http.js'
 
 const PASSKEY_CEREMONY_TTL_SECONDS = 5 * 60
 const BCRYPT_COST = 12
+const MAX_RATE_LIMIT_ENTRIES = 10_000
+const WEBHOOK_BATCH_TIMEOUT_MS = 10_000
 
 /**
  * Stable 16-byte user handle for WebAuthn. iOS/Safari and many hardware
@@ -134,7 +137,9 @@ function webhookRequestUrl(url: URL): URL {
 export class AuthService {
   readonly jwtSecret: string
   readonly jwtTtlSeconds: number
+  private readonly webhookKey: Buffer
   private readonly rateLimits = new Map<string, { count: number; resetAt: number }>()
+  private cachedSettings?: Record<string, string>
   // Compared against in login() when no user row exists, so a missing username takes the
   // same bcrypt-compare time as a real one instead of short-circuiting (timing side channel).
   private readonly dummyPasswordHash = hashSync(randomBytes(32).toString('hex'), BCRYPT_COST)
@@ -146,6 +151,7 @@ export class AuthService {
       const adminBearers = (process.env.AUTH_ADMIN_BEARER || '').split(',').map(value => value.trim()).filter(Boolean)
       if (!adminBearers.length || adminBearers.some(value => !isInstallerSecret(value))) throw new Error('every AUTH_ADMIN_BEARER value must be a non-degenerate 64-character lowercase hex secret in production')
     }
+    this.webhookKey = createHash('sha256').update('yaemipaste-webhook-secret:').update(this.jwtSecret).digest()
     this.jwtTtlSeconds = Math.max(1, Number(process.env.JWT_TTL_SECONDS || 60 * 60 * 24 * 30))
     setInterval(() => this.sweepRateLimits(), 10 * 60_000).unref()
   }
@@ -154,6 +160,14 @@ export class AuthService {
     const now = Date.now()
     const previous = this.rateLimits.get(key)
     if (!previous || previous.resetAt <= now) {
+      if (!previous && this.rateLimits.size >= MAX_RATE_LIMIT_ENTRIES) {
+        this.sweepRateLimits()
+        while (this.rateLimits.size >= MAX_RATE_LIMIT_ENTRIES) {
+          const oldest = this.rateLimits.keys().next().value
+          if (oldest === undefined) break
+          this.rateLimits.delete(oldest)
+        }
+      }
       this.rateLimits.set(key, { count: 1, resetAt: now + windowMs })
       return true
     }
@@ -195,12 +209,17 @@ export class AuthService {
   }
 
   userByName(username: string): AuthUser | undefined {
+    const row = this.db.get('SELECT id, username, token, created_at, is_admin, suspended_at, suspended_reason, session_revoked_at, session_version, avatar_color FROM users WHERE username=? LIMIT 1', [normalized(username)])
+    return row ? this.rowToUser(row) : undefined
+  }
+
+  userByNameWithAvatar(username: string): AuthUser | undefined {
     const row = this.db.get('SELECT id, username, token, created_at, is_admin, suspended_at, suspended_reason, session_revoked_at, session_version, avatar_color, avatar_image FROM users WHERE username=? LIMIT 1', [normalized(username)])
     return row ? this.rowToUser(row) : undefined
   }
 
   userByToken(token: string): AuthUser | undefined {
-    const row = this.db.get('SELECT id, username, token, created_at, is_admin, suspended_at, suspended_reason, session_revoked_at, session_version, avatar_color, avatar_image FROM users WHERE token=? LIMIT 1', [token])
+    const row = this.db.get('SELECT id, username, token, created_at, is_admin, suspended_at, suspended_reason, session_revoked_at, session_version, avatar_color FROM users WHERE token=? LIMIT 1', [token])
     return row ? this.rowToUser(row) : undefined
   }
 
@@ -234,7 +253,8 @@ export class AuthService {
   deleteToken(request: { headers: Record<string, any> }): string | undefined {
     const token = this.tokenForRequest(request)
     if (!token) return undefined
-    if (this.userByToken(token)) return token
+    const user = this.userByToken(token)
+    if (user) return user.suspended_at ? undefined : token
     if (this.isRevoked(token)) return undefined
     const configured = this.configuredTokens('delete')
     return configured.has(token) ? token : undefined
@@ -265,19 +285,23 @@ export class AuthService {
     return jwt.sign({ sub: username, session_version: version }, this.jwtSecret, { algorithm: 'HS256', expiresIn: this.jwtTtlSeconds })
   }
 
-  currentUser(request: { headers: Record<string, any> }): AuthUser {
+  currentUser(request: { headers: Record<string, any> }, includeAvatar = false): AuthUser {
     const token = this.bearerForRequest(request)
     if (!token) throw apiError(401, 'Invalid token')
     let payload: JwtPayload
     try { payload = jwt.verify(token, this.jwtSecret, { algorithms: ['HS256'] }) as JwtPayload } catch (error: any) { throw apiError(401, error?.name === 'TokenExpiredError' ? 'Token expired' : 'Invalid token') }
     const username = typeof payload.sub === 'string' ? payload.sub : ''
-    const user = this.userByName(username)
+    const user = includeAvatar ? this.userByNameWithAvatar(username) : this.userByName(username)
     // 401, not 404: a JWT for a since-deleted account is just as dead as an invalid one, and
     // the frontend only clears its stored session on a confirmed 401.
     if (!user) throw apiError(401, 'Invalid token')
     if (user.suspended_at) throw apiError(403, 'Account is suspended')
     if (Number(payload.session_version ?? 0) !== user.session_version) throw apiError(401, 'Session revoked')
     return user
+  }
+
+  currentUserWithAvatar(request: { headers: Record<string, any> }): AuthUser {
+    return this.currentUser(request, true)
   }
 
   requireAdminBearer(request: { headers: Record<string, any> }) {
@@ -300,8 +324,14 @@ export class AuthService {
   }
 
   settings(): Record<string, string> {
+    if (this.cachedSettings) return { ...this.cachedSettings }
     const rows = this.db.query<{ key: string; value: string }>('SELECT key,value FROM admin_settings')
-    return Object.fromEntries(rows.map(row => [row.key, row.value]))
+    this.cachedSettings = Object.fromEntries(rows.map(row => [row.key, row.value]))
+    return { ...this.cachedSettings }
+  }
+
+  invalidateSettingsCache() {
+    this.cachedSettings = undefined
   }
 
   audit(actor: string | null, action: string, target: string | null, status: string, reason: string | null = null) {
@@ -317,26 +347,54 @@ export class AuthService {
   }
 
   tokenStatus(token: string): 'available' | 'used' | 'invalid' {
-    if (this.userByToken(token)) return 'used'
-    if (this.isRevoked(token)) return 'invalid'
-    const configured = this.configuredTokens('auth')
-    if (configured.size && !configured.has(token)) return 'invalid'
-    const registration = this.db.get<{ expires_at: number | null; revoked_at: number | null }>('SELECT expires_at,revoked_at FROM registration_tokens WHERE token=?', [token])
-    if (registration && (registration.revoked_at != null || (registration.expires_at != null && registration.expires_at <= nowSeconds()))) return 'invalid'
-    return 'available'
+    const clean = typeof token === 'string' ? token.trim() : ''
+    if (!clean) return 'invalid'
+    if (this.userByToken(clean)) return 'used'
+    if (this.isRevoked(clean)) return 'invalid'
+    const registration = this.db.get<{ expires_at: number | null; revoked_at: number | null }>('SELECT expires_at,revoked_at FROM registration_tokens WHERE token=?', [clean])
+    if (registration) {
+      return registration.revoked_at != null || (registration.expires_at != null && registration.expires_at <= nowSeconds())
+        ? 'invalid'
+        : 'available'
+    }
+    return this.configuredTokens('auth').has(clean) ? 'available' : 'invalid'
   }
 
   private randomToken() { return randomBytes(36).toString('base64url') }
 
-  register(usernameValue: string, password: string, token: string) {
+  private validateUserCredentials(usernameValue: string, password: string) {
+    if (typeof usernameValue !== 'string' || typeof password !== 'string') throw apiError(400, 'Username and password must be strings')
     const username = normalized(usernameValue)
     if (username.length < 2) throw apiError(400, 'Username too short')
+    if (username.length > 64) throw apiError(400, 'Username too long')
     if (password.length < 6) throw apiError(400, 'Password must be at least 6 characters')
-    if (!token.trim()) throw apiError(400, 'Token is required')
+    if (password.length > 1024) throw apiError(400, 'Password is too long')
+    return username
+  }
+
+  private async assertTurnstile(turnstileToken: unknown) {
+    const settings = this.settings()
+    const turnstileEnabled = settings.turnstile_enabled === 'true'
+    if (!turnstileEnabled) return
+    const turnstileSecret = settings.turnstile_secret_key?.trim() || process.env.TURNSTILE_SECRET_KEY?.trim() || ''
+    const token = typeof turnstileToken === 'string' ? turnstileToken : ''
+    if (!turnstileSecret || !(await this.verifyTurnstile(turnstileSecret, token))) {
+      throw apiError(400, 'Security check failed')
+    }
+  }
+
+  async register(usernameValue: string, password: string, token: string, turnstileToken = '') {
+    if (typeof token !== 'string') throw apiError(400, 'Token is required')
+    const username = this.validateUserCredentials(usernameValue, password)
+    const cleanToken = token.trim()
+    if (!cleanToken) throw apiError(400, 'Token is required')
+    if (cleanToken.length > 256) throw apiError(400, 'Token is too long')
     if (!this.registrationEnabled()) throw apiError(403, 'Registration is disabled')
-    if (this.tokenStatus(token.trim()) !== 'available') throw apiError(400, 'Invalid or unrecognised token')
+    await this.assertTurnstile(turnstileToken)
+    if (this.tokenStatus(cleanToken) !== 'available') throw apiError(400, 'Invalid or unrecognised token')
+    const passwordHash = await hash(password, BCRYPT_COST)
     try {
-      this.db.run('INSERT INTO users (username,password,token,created_at) VALUES (?,?,?,?)', [username, hashSync(password, BCRYPT_COST), token.trim(), nowSeconds()])
+      this.db.run('INSERT INTO users (username,password,token,created_at) VALUES (?,?,?,?)', [username, passwordHash, cleanToken, nowSeconds()])
     } catch (error: any) {
       const message = String(error?.message ?? '')
       if (message.includes('username')) throw apiError(400, 'Username already taken')
@@ -347,15 +405,12 @@ export class AuthService {
   }
 
   async login(usernameValue: string, password: string, turnstileToken = '') {
-    const settings = this.settings()
-    const turnstileEnabled = settings.turnstile_enabled === 'true'
-    const turnstileSecret = settings.turnstile_secret_key?.trim() || process.env.TURNSTILE_SECRET_KEY?.trim() || ''
-    if (turnstileEnabled && (!turnstileSecret || !(await this.verifyTurnstile(turnstileSecret, turnstileToken)))) throw apiError(400, 'Security check failed')
+    await this.assertTurnstile(turnstileToken)
     const username = normalized(usernameValue)
     const row = this.db.get('SELECT username,password,token,is_admin,suspended_at FROM users WHERE username=?', [username])
     // Always run a bcrypt compare, even for a nonexistent user, so response time doesn't
-    // reveal whether the username exists (compareSync is ~tens of ms; the lookup above isn't).
-    const passwordMatches = compareSync(password, row?.password ?? this.dummyPasswordHash)
+    // reveal whether the username exists (compare is ~tens of ms; the lookup above isn't).
+    const passwordMatches = await compare(typeof password === 'string' ? password : '', row?.password ?? this.dummyPasswordHash)
     if (!row || !passwordMatches) throw apiError(401, 'Invalid credentials')
     if (row.suspended_at != null) throw apiError(403, 'Account is suspended')
     if (!this.isValidPasteToken(row.token)) throw apiError(401, 'Invalid credentials')
@@ -390,30 +445,31 @@ export class AuthService {
     return { detail: 'Token revoked' }
   }
 
-  bootstrap(username: string, password: string, requestedToken = '') {
+  async bootstrap(username: string, password: string, requestedToken = '') {
     const configured = this.configuredTokens('auth')
-    let token = requestedToken.trim()
+    let token = typeof requestedToken === 'string' ? requestedToken.trim() : ''
     if (token) {
       if (this.tokenStatus(token) !== 'available') throw apiError(400, 'Token is not available')
     } else if (configured.size) {
       token = [...configured].sort().find(value => this.tokenStatus(value) === 'available') ?? ''
       if (!token) throw apiError(409, 'No available configured tokens left')
     } else token = this.createRegistrationToken('bootstrap')
-    const created = this.createUser(username, password, token, false)
+    const created = await this.createUser(username, password, token, false)
     return { detail: 'Initial user created', token: created.token }
   }
 
   adminExists() { return !!this.db.get('SELECT 1 FROM users WHERE is_admin=1 LIMIT 1') }
   pendingClaimExists() { return !!this.db.get('SELECT 1 FROM admin_claims WHERE used_at IS NULL AND (expires_at IS NULL OR expires_at>?) LIMIT 1', [nowSeconds()]) }
 
-  createUser(usernameValue: string, password: string, requestedToken = '', isAdmin = false) {
-    const username = normalized(usernameValue)
-    if (username.length < 2) throw apiError(400, 'Username too short')
-    if (password.length < 6) throw apiError(400, 'Password must be at least 6 characters')
+  async createUser(usernameValue: string, password: string, requestedToken = '', isAdmin = false) {
+    if (typeof requestedToken !== 'string') throw apiError(400, 'Upload token must be a string')
+    const username = this.validateUserCredentials(usernameValue, password)
     let token = requestedToken.trim()
+    if (token.length > 256) throw apiError(400, 'Token is too long')
     if (!token) token = this.createRegistrationToken('user')
     if (this.tokenStatus(token) !== 'available') throw apiError(400, 'Upload token is not available')
-    try { this.db.run('INSERT INTO users (username,password,token,created_at,is_admin) VALUES (?,?,?,?,?)', [username, hashSync(password, BCRYPT_COST), token, nowSeconds(), isAdmin ? 1 : 0]) } catch (error: any) {
+    const passwordHash = await hash(password, BCRYPT_COST)
+    try { this.db.run('INSERT INTO users (username,password,token,created_at,is_admin) VALUES (?,?,?,?,?)', [username, passwordHash, token, nowSeconds(), isAdmin ? 1 : 0]) } catch (error: any) {
       const message = String(error?.message ?? '')
       if (message.includes('username')) throw apiError(400, 'Username already taken')
       if (message.includes('token')) throw apiError(400, 'Token already used')
@@ -422,25 +478,89 @@ export class AuthService {
     return { username, token, is_admin: isAdmin }
   }
 
+  async claimAdminUser(claimId: number, usernameValue: string, password: string, requestedToken = '') {
+    if (typeof requestedToken !== 'string') throw apiError(400, 'Upload token must be a string')
+    const username = this.validateUserCredentials(usernameValue, password)
+    const cleanToken = requestedToken.trim()
+    if (cleanToken.length > 256) throw apiError(400, 'Token is too long')
+    if (cleanToken && this.tokenStatus(cleanToken) !== 'available') throw apiError(400, 'Upload token is not available')
+    const passwordHash = await hash(password, BCRYPT_COST)
+    const token = cleanToken || this.randomToken()
+    const now = nowSeconds()
+
+    this.db.db.exec('BEGIN IMMEDIATE')
+    try {
+      if (this.adminExists()) throw apiError(409, 'Admin access has already been claimed')
+      const claimed: any = this.db.run('UPDATE admin_claims SET used_at=? WHERE id=? AND used_at IS NULL', [now, claimId])
+      if (!claimed.changes) throw apiError(409, 'Admin claim token already used')
+      if (!cleanToken) {
+        this.db.run('INSERT OR REPLACE INTO registration_tokens (token,label,created_at,expires_at,revoked_at) VALUES (?,?,?,?,NULL)', [token, 'user', now, null])
+      } else if (this.tokenStatus(token) !== 'available') {
+        throw apiError(400, 'Upload token is not available')
+      }
+      try {
+        this.db.run('INSERT INTO users (username,password,token,created_at,is_admin) VALUES (?,?,?,?,1)', [username, passwordHash, token, now])
+      } catch (error: any) {
+        const message = String(error?.message ?? '')
+        if (message.includes('username')) throw apiError(400, 'Username already taken')
+        if (message.includes('token')) throw apiError(400, 'Token already used')
+        throw apiError(500, 'Could not create user')
+      }
+      this.db.db.exec('COMMIT')
+    } catch (error) {
+      try { this.db.db.exec('ROLLBACK') } catch { /* ignore */ }
+      throw error
+    }
+    return { username, token, is_admin: true }
+  }
+
   rotateUserToken(usernameValue: string, requestedToken = '') {
+    if (typeof requestedToken !== 'string') throw apiError(400, 'Token must be a string')
     const username = normalized(usernameValue)
     const user = this.userByName(username)
     if (!user) throw apiError(404, 'User not found')
     let token = requestedToken.trim()
+    if (token.length > 256) throw apiError(400, 'Token is too long')
     if (!token) token = this.createRegistrationToken('rotated')
     if (this.tokenStatus(token) !== 'available') throw apiError(400, 'Upload token is not available')
-    this.db.run('UPDATE users SET token=? WHERE username=?', [token, username])
-    this.db.run('INSERT OR REPLACE INTO revoked_tokens (token,revoked_at) VALUES (?,?)', [user.token, nowSeconds()])
+    this.db.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.run('UPDATE users SET token=? WHERE username=?', [token, username])
+      this.db.run('INSERT OR REPLACE INTO revoked_tokens (token,revoked_at) VALUES (?,?)', [user.token, nowSeconds()])
+      const uploadRoot = resolve(this.config.value.uploadPath)
+      const oldDir = join(uploadRoot, this.tokenDirectory(user.token))
+      const newDir = join(uploadRoot, this.tokenDirectory(token))
+      if (oldDir !== newDir && existsSync(oldDir)) {
+        if (!existsSync(newDir)) {
+          renameSync(oldDir, newDir)
+        } else {
+          cpSync(oldDir, newDir, { recursive: true })
+          rmSync(oldDir, { recursive: true, force: true })
+        }
+      }
+      this.db.db.exec('COMMIT')
+    } catch (error) {
+      try { this.db.db.exec('ROLLBACK') } catch { /* ignore */ }
+      throw error
+    }
     return token
   }
 
-  updateUser(usernameValue: string, updates: { suspended?: boolean; suspension_reason?: string; is_admin?: boolean }, actor: AuthUser) {
+  updateUser(usernameValue: string, updates: { suspended?: unknown; suspension_reason?: unknown; is_admin?: unknown }, actor: AuthUser) {
     const username = normalized(usernameValue)
     if (username === actor.username) throw apiError(400, 'You cannot modify your own account')
     const target = this.userByName(username)
     if (!target) throw apiError(404, 'User not found')
-    if (updates.suspended != null) this.db.run('UPDATE users SET suspended_at=?,suspended_reason=? WHERE username=?', [updates.suspended ? nowSeconds() : null, updates.suspended ? (updates.suspension_reason?.trim() || 'Suspended by administrator') : null, username])
-    if (updates.is_admin != null) {
+    if (updates.suspended !== undefined) {
+      if (typeof updates.suspended !== 'boolean') throw apiError(400, 'suspended must be a boolean')
+      if (updates.suspension_reason !== undefined && updates.suspension_reason !== null && typeof updates.suspension_reason !== 'string') {
+        throw apiError(400, 'suspension_reason must be a string')
+      }
+      const reason = typeof updates.suspension_reason === 'string' ? updates.suspension_reason.trim().slice(0, 500) : ''
+      this.db.run('UPDATE users SET suspended_at=?,suspended_reason=? WHERE username=?', [updates.suspended ? nowSeconds() : null, updates.suspended ? (reason || 'Suspended by administrator') : null, username])
+    }
+    if (updates.is_admin !== undefined) {
+      if (typeof updates.is_admin !== 'boolean') throw apiError(400, 'is_admin must be a boolean')
       if (target.is_admin && !updates.is_admin && Number(this.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM users WHERE is_admin=1')?.count ?? 0) <= 1) throw apiError(400, 'Cannot remove the last administrator')
       this.db.run('UPDATE users SET is_admin=? WHERE username=?', [updates.is_admin ? 1 : 0, username])
     }
@@ -451,15 +571,18 @@ export class AuthService {
 
   updateAvatar(user: AuthUser, color: string | null, image: string | null) {
     this.db.run('UPDATE users SET avatar_color=?, avatar_image=? WHERE id=?', [color, image, user.id])
-    return this.userData(this.userByName(user.username)!)
+    return this.userData(this.userByNameWithAvatar(user.username)!)
   }
 
-  changePassword(request: { headers: Record<string, any> }, oldPassword: string, newPassword: string) {
+  async changePassword(request: { headers: Record<string, any> }, oldPassword: string, newPassword: string) {
+    if (typeof oldPassword !== 'string' || typeof newPassword !== 'string') throw apiError(400, 'Passwords must be strings')
     if (newPassword.length < 6) throw apiError(400, 'Password must be at least 6 characters')
+    if (newPassword.length > 1024) throw apiError(400, 'Password is too long')
     const user = this.currentUser(request)
     const row = this.db.get<{ password: string }>('SELECT password FROM users WHERE id=?', [user.id])
-    if (!row || !compareSync(oldPassword, row.password)) throw apiError(400, 'Current password is incorrect')
-    this.db.run('UPDATE users SET password=? WHERE id=?', [hashSync(newPassword, BCRYPT_COST), user.id])
+    if (!row || !(await compare(oldPassword, row.password))) throw apiError(400, 'Current password is incorrect')
+    const nextHash = await hash(newPassword, BCRYPT_COST)
+    this.db.run('UPDATE users SET password=? WHERE id=?', [nextHash, user.id])
     this.db.run('UPDATE users SET session_revoked_at=?,session_version=session_version+1 WHERE id=?', [nowSeconds(), user.id])
     this.audit(user.username, 'account.password_changed', user.username, 'success')
     return { detail: 'Password changed' }
@@ -472,41 +595,91 @@ export class AuthService {
     return { detail: 'Logged out of all devices' }
   }
 
+  encryptSecret(plaintext: string): string {
+    const iv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', this.webhookKey, iv)
+    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
+    const tag = cipher.getAuthTag()
+    return `v1:${iv.toString('base64url')}:${tag.toString('base64url')}:${encrypted.toString('base64url')}`
+  }
+
+  decryptSecret(ciphertext: string | null | undefined): string | null {
+    if (!ciphertext) return null
+    try {
+      const parts = ciphertext.split(':')
+      if (parts.length !== 4 || parts[0] !== 'v1') return null
+      const iv = Buffer.from(parts[1], 'base64url')
+      const tag = Buffer.from(parts[2], 'base64url')
+      const encrypted = Buffer.from(parts[3], 'base64url')
+      if (iv.length !== 12 || tag.length !== 16) return null
+      const decipher = createDecipheriv('aes-256-gcm', this.webhookKey, iv)
+      decipher.setAuthTag(tag)
+      return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8')
+    } catch {
+      return null
+    }
+  }
+
   hasWebhookFor(event: string): boolean {
     return this.db.query<{ events: string }>('SELECT events FROM webhooks WHERE enabled=1').some(hook => hook.events.split(',').map(value => value.trim()).includes(event))
   }
 
   dispatchWebhook(event: string, payload: Record<string, unknown>) {
     void (async () => {
-      const hooks = this.db.query<{ id: number; url: string; events: string }>('SELECT id,url,events FROM webhooks WHERE enabled=1')
+      type HookRow = { id: number; url: string; events: string; secret_enc: string | null }
+      const hooks: HookRow[] = event === 'admin.webhook.test'
+        ? this.db.query<HookRow>('SELECT id,url,events,secret_enc FROM webhooks WHERE id=? AND enabled=1', [Number(payload.webhook_id)])
+        : this.db.query<HookRow>('SELECT id,url,events,secret_enc FROM webhooks WHERE enabled=1')
+          .filter(hook => hook.events.split(',').map(value => value.trim()).includes(event))
+      if (!hooks.length) return
+
       const createdAt = nowSeconds()
-      for (const hook of hooks) {
-        const subscribed = hook.events.split(',').map(value => value.trim()).includes(event)
-        if (event !== 'admin.webhook.test' && !subscribed) continue
-        const target = new URL(hook.url)
-        const body = webhookPayload(target, event, createdAt, payload)
-        const delivery = this.db.run('INSERT INTO webhook_deliveries (webhook_id,event,payload,status,created_at) VALUES (?,?,?,?,?)', [hook.id, event, body, 'pending', createdAt])
-        let statusCode: number | null = null
-        let error = ''
-        try {
-          let current = webhookRequestUrl(target)
-          let response: Awaited<ReturnType<typeof requestPinnedHttp>> | undefined
-          for (let attempt = 0; attempt < 5; attempt++) {
-            response = await requestPinnedHttp(current, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) }, body, timeoutMs: 5_000 })
-            const status = response.statusCode ?? 0
-            if (status < 300 || status >= 400) break
-            const locationHeader = response.headers.location
-            const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader
-            response.resume()
-            if (!location) throw new Error('webhook redirect is invalid')
-            current = new URL(location, current)
-          }
-          if (!response) throw new Error('webhook request failed')
-          statusCode = response.statusCode ?? null
-          if (statusCode == null || statusCode < 200 || statusCode >= 300) error = `HTTP ${statusCode ?? 0}`
-          response.resume()
-        } catch (cause) { error = String(cause instanceof Error ? cause.message : cause) }
-        this.db.run('UPDATE webhook_deliveries SET status=?,status_code=?,error=?,delivered_at=? WHERE id=?', [error ? 'failed' : 'delivered', statusCode, error || null, nowSeconds(), Number(delivery.lastInsertRowid)])
+      const controller = new AbortController()
+      const deadline = setTimeout(() => controller.abort(new Error('webhook delivery deadline exceeded')), WEBHOOK_BATCH_TIMEOUT_MS)
+      deadline.unref?.()
+
+      try {
+        await Promise.allSettled(hooks.map(async hook => {
+          const target = new URL(hook.url)
+          const body = webhookPayload(target, event, createdAt, payload)
+          const delivery = this.db.run('INSERT INTO webhook_deliveries (webhook_id,event,payload,status,created_at) VALUES (?,?,?,?,?)', [hook.id, event, body, 'pending', createdAt])
+          let statusCode: number | null = null
+          let error = ''
+          try {
+            const headers: Record<string, string> = {
+              'Content-Type': 'application/json',
+              'Content-Length': String(Buffer.byteLength(body)),
+            }
+            const secret = this.decryptSecret(hook.secret_enc)
+            if (secret) {
+              const timestamp = String(createdAt)
+              const sig = createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex')
+              headers['X-Yaemipaste-Timestamp'] = timestamp
+              headers['X-Yaemipaste-Signature-256'] = `sha256=${sig}`
+            }
+            let current = webhookRequestUrl(target)
+            let response: Awaited<ReturnType<typeof requestPinnedHttp>> | undefined
+            for (let attempt = 0; attempt < 5; attempt++) {
+              response = await requestPinnedHttp(current, { method: 'POST', headers, body, timeoutMs: 5_000, signal: controller.signal })
+              const status = response.statusCode ?? 0
+              if (status < 300 || status >= 400) break
+              const locationHeader = response.headers.location
+              const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader
+              response.destroy()
+              if (!location) throw new Error('webhook redirect is invalid')
+              const nextUrl = new URL(location, current)
+              assertSafeRedirect(current, nextUrl)
+              current = nextUrl
+            }
+            if (!response) throw new Error('webhook request failed')
+            statusCode = response.statusCode ?? null
+            if (statusCode == null || statusCode < 200 || statusCode >= 300) error = `HTTP ${statusCode ?? 0}`
+            response.destroy()
+          } catch (cause) { error = String(cause instanceof Error ? cause.message : cause) }
+          this.db.run('UPDATE webhook_deliveries SET status=?,status_code=?,error=?,delivered_at=? WHERE id=?', [error ? 'failed' : 'delivered', statusCode, error || null, nowSeconds(), Number(delivery.lastInsertRowid)])
+        }))
+      } finally {
+        clearTimeout(deadline)
       }
     })().catch(() => { /* webhook delivery is best-effort and is recorded when possible */ })
   }
@@ -538,7 +711,10 @@ export class AuthService {
   }
 
   private passkeySettings() {
-    const origins = this.config.value.passkeyOrigins.length ? this.config.value.passkeyOrigins : [this.config.value.publicUrl, 'http://localhost:5173', 'http://127.0.0.1:5173']
+    const defaultOrigins = process.env.NODE_ENV === 'production'
+      ? [this.config.value.publicUrl]
+      : [this.config.value.publicUrl, 'http://localhost:5173', 'http://127.0.0.1:5173']
+    const origins = this.config.value.passkeyOrigins.length ? this.config.value.passkeyOrigins : defaultOrigins
     const first = new URL(origins[0])
     return { origins, rpId: this.config.value.passkeyRpId || first.hostname, allowAnyPort: this.config.value.passkeyAllowAnyPort, allowSubdomains: this.config.value.passkeyAllowSubdomains }
   }
@@ -586,10 +762,24 @@ export class AuthService {
     })
   }
 
+  private consumePasskeyState(userId: number, field: 'passkey_reg_state' | 'passkey_auth_state'): string | null {
+    this.db.db.exec('BEGIN IMMEDIATE')
+    try {
+      const state = this.db.get<Record<string, string | null>>(`SELECT ${field} FROM users WHERE id=?`, [userId])?.[field] ?? null
+      if (state) this.db.run(`UPDATE users SET ${field}=NULL WHERE id=?`, [userId])
+      this.db.db.exec('COMMIT')
+      return state
+    } catch (error) {
+      try { this.db.db.exec('ROLLBACK') } catch { /* ignore */ }
+      throw error
+    }
+  }
+
   async passkeyRegisterFinish(request: { headers: Record<string, any> }, credential: unknown) {
     this.requirePasskeysEnabled(); const user = this.currentUser(request)
-    const state = this.db.get<{ passkey_reg_state: string | null }>('SELECT passkey_reg_state FROM users WHERE id=?', [user.id])?.passkey_reg_state
-    if (!state || !credential || typeof credential !== 'object') throw apiError(400, 'No passkey registration is pending')
+    if (!credential || typeof credential !== 'object') throw apiError(400, 'No passkey registration is pending')
+    const state = this.consumePasskeyState(user.id, 'passkey_reg_state')
+    if (!state) throw apiError(400, 'No passkey registration is pending')
     const ceremony = this.readPasskeyCeremony(state, user.id, 'passkey_reg_state')
     const expectedOrigin = this.ceremonyOrigin(credential, { origins: ceremony.origins, allowAnyPort: ceremony.allowAnyPort ?? this.config.value.passkeyAllowAnyPort, allowSubdomains: ceremony.allowSubdomains ?? this.config.value.passkeyAllowSubdomains })
     let verification: any
@@ -600,7 +790,6 @@ export class AuthService {
     const publicKey = Buffer.from(info.credential.publicKey)
     const transports = Array.isArray((credential as any).response?.transports) ? (credential as any).response.transports.join(',') : null
     this.db.run('INSERT INTO passkeys (user_id,credential_id,public_key,sign_count,transports,created_at,last_used_at,passkey_data) VALUES (?,?,?,?,?,?,NULL,?)', [user.id, credentialId, publicKey, info.credential.counter, transports, nowSeconds(), JSON.stringify({ id: credentialId, publicKey: publicKey.toString('base64url'), counter: info.credential.counter, transports: transports ? transports.split(',') : [] })])
-    this.db.run('UPDATE users SET passkey_reg_state=NULL WHERE id=?', [user.id])
     return { detail: 'Passkey registered' }
   }
 
@@ -624,20 +813,23 @@ export class AuthService {
 
   async passkeyAuthFinish(usernameValue: string, credential: unknown) {
     this.requirePasskeysEnabled(); const username = normalized(usernameValue); const user = this.userByName(username)
-    if (!user || user.suspended_at) throw apiError(401, 'Invalid passkey login')
-    const state = this.db.get<{ passkey_auth_state: string | null }>('SELECT passkey_auth_state FROM users WHERE id=?', [user.id])?.passkey_auth_state
-    if (!state || !credential || typeof credential !== 'object') throw apiError(400, 'No passkey authentication is pending')
+    if (!user || user.suspended_at || !this.isValidPasteToken(user.token)) throw apiError(401, 'Invalid passkey login')
+    if (!credential || typeof credential !== 'object') throw apiError(400, 'No passkey authentication is pending')
+    const state = this.consumePasskeyState(user.id, 'passkey_auth_state')
+    if (!state) throw apiError(400, 'No passkey authentication is pending')
     const ceremony = this.readPasskeyCeremony(state, user.id, 'passkey_auth_state')
     const expectedOrigin = this.ceremonyOrigin(credential, { origins: ceremony.origins, allowAnyPort: ceremony.allowAnyPort ?? this.config.value.passkeyAllowAnyPort, allowSubdomains: ceremony.allowSubdomains ?? this.config.value.passkeyAllowSubdomains })
     const credentialId = String((credential as any).id ?? '')
     const row = this.db.get<{ id: number; passkey_data: string | null; public_key: Uint8Array; sign_count: number; transports: string | null }>('SELECT id,passkey_data,public_key,sign_count,transports FROM passkeys WHERE user_id=? AND (credential_id=? OR credential_id=?)', [user.id, credentialId, Buffer.from(credentialId, 'base64url').toString('base64url')])
     if (!row) throw apiError(401, 'Unknown passkey')
-    let stored: any = row.passkey_data ? JSON.parse(row.passkey_data) : { id: credentialId, publicKey: Buffer.from(row.public_key).toString('base64url'), counter: row.sign_count, transports: row.transports?.split(',') ?? [] }
+    let stored: any
+    try { stored = row.passkey_data ? JSON.parse(row.passkey_data) : null } catch { stored = null }
+    if (!stored) stored = { id: credentialId, publicKey: Buffer.from(row.public_key).toString('base64url'), transports: row.transports?.split(',') ?? [] }
     let verification: any
-    try { verification = await verifyAuthenticationResponse({ response: credential as any, expectedChallenge: ceremony.challenge, expectedOrigin, expectedRPID: ceremony.rpId, credential: { id: stored.id, publicKey: new Uint8Array(Buffer.from(stored.publicKey, 'base64url')), counter: Number(stored.counter ?? row.sign_count), transports: stored.transports } as any }) } catch { throw apiError(401, 'Could not verify passkey login') }
+    try { verification = await verifyAuthenticationResponse({ response: credential as any, expectedChallenge: ceremony.challenge, expectedOrigin, expectedRPID: ceremony.rpId, credential: { id: stored.id, publicKey: new Uint8Array(Buffer.from(stored.publicKey, 'base64url')), counter: Number(row.sign_count), transports: stored.transports } as any }) } catch { throw apiError(401, 'Could not verify passkey login') }
     if (!verification.verified) throw apiError(401, 'Could not verify passkey login')
     this.db.run('UPDATE passkeys SET sign_count=?,last_used_at=? WHERE id=?', [verification.authenticationInfo.newCounter, nowSeconds(), row.id])
-    this.db.run('UPDATE users SET passkey_auth_state=NULL WHERE id=?', [user.id])
+    if (user.is_admin) this.audit(user.username, 'admin.login', null, 'success')
     return { access_token: this.createJwt(user.username), paste_token: user.token, username: user.username, is_admin: user.is_admin }
   }
 }
