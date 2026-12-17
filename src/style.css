@@ -464,6 +464,10 @@ select:focus {
   border-color: var(--ring);
   box-shadow: var(--focus-ring);
 }
+.secret-masked {
+  -webkit-text-security: disc;
+  text-security: disc;
+}
 input::placeholder,
 textarea::placeholder {
   color: var(--text3);

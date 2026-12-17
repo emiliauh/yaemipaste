@@ -261,7 +261,7 @@ onBeforeUnmount(() => {
   position: relative;
   flex: 1;
   width: 100%;
-  max-width: 1080px;
+  max-width: 1200px;
   margin: 0 auto;
 }
 .workspace-content-enter-active,

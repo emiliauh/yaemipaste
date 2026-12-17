@@ -845,10 +845,17 @@ onBeforeUnmount(() => {
                 id="preview-decrypt-key"
                 ref="encryptedKeyInputRef"
                 v-model="decryptionKey"
-                :type="showDecryptionKey ? 'text' : 'password'"
+                type="text"
+                :class="{ 'secret-masked': !showDecryptionKey }"
                 autocomplete="off"
                 autocapitalize="off"
+                autocorrect="off"
                 spellcheck="false"
+                data-bwignore="true"
+                data-1p-ignore
+                data-lpignore="true"
+                data-protonpass-ignore="true"
+                data-form-type="other"
                 :placeholder="passwordSalt ? 'Enter decryption password' : 'Paste decryption key'"
                 :disabled="decryptionBusy"
               />
@@ -871,6 +878,11 @@ onBeforeUnmount(() => {
               v-model="legacyPasswordLink"
               type="url"
               autocomplete="off"
+              data-bwignore="true"
+              data-1p-ignore
+              data-lpignore="true"
+              data-protonpass-ignore="true"
+              data-form-type="other"
               placeholder="Paste the complete +pw: preview link"
               :disabled="decryptionBusy"
             />

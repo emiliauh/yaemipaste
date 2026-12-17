@@ -3419,8 +3419,17 @@ onBeforeUnmount(() => {
                   id="history-pw-current"
                   ref="passwordModalCurrentInputRef"
                   v-model="currentPassword"
-                  :type="showChangePasswords ? 'text' : 'password'"
+                  type="text"
+                  :class="{ 'secret-masked': !showChangePasswords }"
                   autocomplete="off"
+                  spellcheck="false"
+                  autocapitalize="off"
+                  autocorrect="off"
+                  data-bwignore="true"
+                  data-1p-ignore
+                  data-lpignore="true"
+                  data-protonpass-ignore="true"
+                  data-form-type="other"
                   :disabled="changingPassword"
                 />
                 <button
@@ -3440,8 +3449,17 @@ onBeforeUnmount(() => {
               <input
                 id="history-pw-new"
                 v-model="newPassword"
-                :type="showChangePasswords ? 'text' : 'password'"
-                autocomplete="new-password"
+                type="text"
+                :class="{ 'secret-masked': !showChangePasswords }"
+                autocomplete="off"
+                spellcheck="false"
+                autocapitalize="off"
+                autocorrect="off"
+                data-bwignore="true"
+                data-1p-ignore
+                data-lpignore="true"
+                data-protonpass-ignore="true"
+                data-form-type="other"
                 :disabled="changingPassword"
               />
             </div>
@@ -3450,8 +3468,17 @@ onBeforeUnmount(() => {
               <input
                 id="history-pw-confirm"
                 v-model="confirmPassword"
-                :type="showChangePasswords ? 'text' : 'password'"
-                autocomplete="new-password"
+                type="text"
+                :class="{ 'secret-masked': !showChangePasswords }"
+                autocomplete="off"
+                spellcheck="false"
+                autocapitalize="off"
+                autocorrect="off"
+                data-bwignore="true"
+                data-1p-ignore
+                data-lpignore="true"
+                data-protonpass-ignore="true"
+                data-form-type="other"
                 :disabled="changingPassword"
               />
             </div>
@@ -3506,8 +3533,17 @@ onBeforeUnmount(() => {
                   id="history-preview-pw-input"
                   ref="passwordPreviewInputRef"
                   v-model="passwordPreviewValue"
-                  :type="showPasswordPreviewValue ? 'text' : 'password'"
+                  type="text"
+                  :class="{ 'secret-masked': !showPasswordPreviewValue }"
                   autocomplete="off"
+                  spellcheck="false"
+                  autocapitalize="off"
+                  autocorrect="off"
+                  data-bwignore="true"
+                  data-1p-ignore
+                  data-lpignore="true"
+                  data-protonpass-ignore="true"
+                  data-form-type="other"
                   :disabled="passwordPreviewBusy"
                 />
                 <button
@@ -3686,7 +3722,7 @@ onBeforeUnmount(() => {
 .search-wrap {
   position: relative;
   flex: 1 1 240px;
-  max-width: 360px;
+  max-width: 480px;
   display: inline-flex;
   align-items: center;
 }

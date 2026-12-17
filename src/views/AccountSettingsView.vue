@@ -396,7 +396,7 @@ onMounted(async () => {
 <style scoped>
 .account-view {
   width: 100%;
-  max-width: 640px;
+  max-width: 860px;
   padding-bottom: var(--space-6);
 }
 .page-header {

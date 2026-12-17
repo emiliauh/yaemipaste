@@ -978,9 +978,17 @@ onBeforeUnmount(() => {
                 id="upload-encrypt-password"
                 ref="passwordInputRef"
                 v-model="encryptPassword"
-                :type="showPassword ? 'text' : 'password'"
-                class="password-input"
-                autocomplete="new-password"
+                type="text"
+                :class="['password-input', { 'secret-masked': !showPassword }]"
+                autocomplete="off"
+                spellcheck="false"
+                autocapitalize="off"
+                autocorrect="off"
+                data-bwignore="true"
+                data-1p-ignore
+                data-lpignore="true"
+                data-protonpass-ignore="true"
+                data-form-type="other"
                 placeholder="Enter encryption password…"
                 @keydown.enter.prevent="onPasswordEnter"
               />
@@ -1354,8 +1362,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .files-tab {
   width: 100%;
-  max-width: 780px;
-  margin: 0 auto;
+  max-width: 100%;
+  margin: 0;
   display: flex;
   flex-direction: column;
   padding-bottom: 18px;
@@ -1530,8 +1538,8 @@ onBeforeUnmount(() => {
 
 .password-input-wrap {
   position: relative;
-  flex: 1 1 240px;
-  max-width: 340px;
+  width: 100%;
+  flex: 1 1 100%;
 }
 
 .password-input {
@@ -1806,7 +1814,7 @@ onBeforeUnmount(() => {
 }
 
 .paste-filename-input {
-  width: 164px;
+  width: min(260px, 100%);
   min-height: 28px;
   height: 28px;
   padding: 2px 9px;
@@ -2132,10 +2140,6 @@ onBeforeUnmount(() => {
 
   .password-row {
     padding: 12px;
-  }
-
-  .password-input-wrap {
-    max-width: none;
   }
 
   .password-input {

@@ -112,4 +112,38 @@ describe('UI craft guardrails', () => {
     }
     assert.deepEqual(offenders, [], `Found banned filler copy: ${JSON.stringify(offenders)}`)
   })
+
+  test('non-login secret inputs avoid native password/new-password autofill traps and use CSS masking', () => {
+    const cssSrc = readFileSync(join(REPO_ROOT, 'src', 'style.css'), 'utf8')
+    assert.match(cssSrc, /\.secret-masked\s*\{[^}]*-webkit-text-security:\s*disc;/s)
+
+    const nonLoginSecretFiles = [
+      join(REPO_ROOT, 'src', 'components', 'FilesTab.vue'),
+      join(REPO_ROOT, 'src', 'views', 'AdminView.vue'),
+      join(REPO_ROOT, 'src', 'components', 'HistoryTab.vue'),
+      join(REPO_ROOT, 'src', 'components', 'FilePreview.vue'),
+      join(REPO_ROOT, 'src', 'views', 'PasswordFileView.vue'),
+    ]
+    for (const file of nonLoginSecretFiles) {
+      const src = readFileSync(file, 'utf8')
+      assert.equal(/type=["']password["']/.test(src), false, `${file} must not use native type="password"`)
+      assert.equal(/:type=["'][^"']*['"]password['"]/.test(src), false, `${file} must not dynamically switch to type="password"`)
+      assert.equal(/autocomplete=["']new-password["']/.test(src), false, `${file} must not use autocomplete="new-password"`)
+    }
+
+    const requiredIgnored = [
+      [join(REPO_ROOT, 'src', 'components', 'FilesTab.vue'), 'id="upload-encrypt-password"'],
+      [join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'id="webhook-secret"'],
+      [join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'settingsForm.turnstile_secret_key'],
+      [join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'id="create-user-password"'],
+      [join(REPO_ROOT, 'src', 'views', 'PasswordFileView.vue'), 'id="pw-password-input"'],
+    ] as const
+    for (const [file, marker] of requiredIgnored) {
+      const src = readFileSync(file, 'utf8')
+      const idx = src.indexOf(marker)
+      assert.notEqual(idx, -1, `${file} missing ${marker}`)
+      const snippet = src.slice(Math.max(0, idx - 80), idx + 450)
+      assert.equal(snippet.includes('data-bwignore="true"'), true, `${marker} in ${file} must opt out of Bitwarden autofill`)
+    }
+  })
 })

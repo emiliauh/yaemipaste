@@ -345,8 +345,17 @@ onBeforeUnmount(() => {
                 <input
                   id="pw-password-input"
                   v-model="password"
-                  :type="showPassword ? 'text' : 'password'"
+                  type="text"
+                  :class="{ 'secret-masked': !showPassword }"
                   autocomplete="off"
+                  spellcheck="false"
+                  autocapitalize="off"
+                  autocorrect="off"
+                  data-bwignore="true"
+                  data-1p-ignore
+                  data-lpignore="true"
+                  data-protonpass-ignore="true"
+                  data-form-type="other"
                   placeholder="Enter password…"
                   autofocus
                   :disabled="decrypting"

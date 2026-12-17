@@ -1786,6 +1786,11 @@ onBeforeUnmount(() => {
                               id="create-user-username"
                               v-model="newUser.username"
                               autocomplete="off"
+                              data-bwignore="true"
+                              data-1p-ignore
+                              data-lpignore="true"
+                              data-protonpass-ignore="true"
+                              data-form-type="other"
                               placeholder="Enter username"
                               required
                             />
@@ -1795,8 +1800,17 @@ onBeforeUnmount(() => {
                             <input
                               id="create-user-password"
                               v-model="newUser.password"
-                              type="password"
-                              autocomplete="new-password"
+                              type="text"
+                              class="secret-masked"
+                              autocomplete="off"
+                              spellcheck="false"
+                              autocapitalize="off"
+                              autocorrect="off"
+                              data-bwignore="true"
+                              data-1p-ignore
+                              data-lpignore="true"
+                              data-protonpass-ignore="true"
+                              data-form-type="other"
                               placeholder="Enter password"
                               required
                             />
@@ -1806,8 +1820,17 @@ onBeforeUnmount(() => {
                             <input
                               id="create-user-upload-token"
                               v-model="newUser.upload_token"
-                              type="password"
+                              type="text"
+                              class="secret-masked"
                               autocomplete="off"
+                              spellcheck="false"
+                              autocapitalize="off"
+                              autocorrect="off"
+                              data-bwignore="true"
+                              data-1p-ignore
+                              data-lpignore="true"
+                              data-protonpass-ignore="true"
+                              data-form-type="other"
                               placeholder="Leave blank to generate"
                             />
                           </label>
@@ -2399,7 +2422,16 @@ onBeforeUnmount(() => {
                     <div v-if="settingsForm.turnstile_enabled" class="settings-fields turnstile-keys-fields span-2">
                       <label class="turnstile-key-field">
                         <span>Turnstile site key</span>
-                        <input v-model="settingsForm.turnstile_site_key" autocomplete="off" placeholder="0x4AAAAAAA..." />
+                        <input
+                          v-model="settingsForm.turnstile_site_key"
+                          autocomplete="off"
+                          data-bwignore="true"
+                          data-1p-ignore
+                          data-lpignore="true"
+                          data-protonpass-ignore="true"
+                          data-form-type="other"
+                          placeholder="0x4AAAAAAA..."
+                        />
                       </label>
                       <label class="turnstile-key-field">
                         <span class="turnstile-secret-label-row">
@@ -2409,8 +2441,17 @@ onBeforeUnmount(() => {
                         <small>Write-only; never shown after saving.</small>
                         <input
                           v-model="settingsForm.turnstile_secret_key"
-                          type="password"
-                          autocomplete="new-password"
+                          type="text"
+                          class="secret-masked"
+                          autocomplete="off"
+                          spellcheck="false"
+                          autocapitalize="off"
+                          autocorrect="off"
+                          data-bwignore="true"
+                          data-1p-ignore
+                          data-lpignore="true"
+                          data-protonpass-ignore="true"
+                          data-form-type="other"
                           :placeholder="settings.turnstile_secret_configured === 'true' ? 'Replace saved secret key' : 'Enter Cloudflare Turnstile secret key'"
                         />
                       </label>
@@ -2454,6 +2495,12 @@ onBeforeUnmount(() => {
                     id="webhook-url"
                     v-model="webhookForm.url"
                     type="url"
+                    autocomplete="off"
+                    data-bwignore="true"
+                    data-1p-ignore
+                    data-lpignore="true"
+                    data-protonpass-ignore="true"
+                    data-form-type="other"
                     placeholder="https://example.com/webhook"
                     required
                   />
@@ -2478,8 +2525,17 @@ onBeforeUnmount(() => {
                   <input
                     id="webhook-secret"
                     v-model="webhookForm.secret"
-                    type="password"
-                    autocomplete="new-password"
+                    type="text"
+                    class="secret-masked"
+                    autocomplete="off"
+                    spellcheck="false"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    data-bwignore="true"
+                    data-1p-ignore
+                    data-lpignore="true"
+                    data-protonpass-ignore="true"
+                    data-form-type="other"
                     placeholder="Optional HMAC signing secret"
                   />
                 </label>
@@ -2647,6 +2703,12 @@ onBeforeUnmount(() => {
                           :id="`edit-webhook-url-${hook.id}`"
                           v-model="editWebhookForm.url"
                           type="url"
+                          autocomplete="off"
+                          data-bwignore="true"
+                          data-1p-ignore
+                          data-lpignore="true"
+                          data-protonpass-ignore="true"
+                          data-form-type="other"
                           placeholder="https://example.com/webhook"
                           required
                         />
@@ -2671,8 +2733,17 @@ onBeforeUnmount(() => {
                         <input
                           :id="`edit-webhook-secret-${hook.id}`"
                           v-model="editWebhookForm.secret"
-                          type="password"
-                          autocomplete="new-password"
+                          type="text"
+                          class="secret-masked"
+                          autocomplete="off"
+                          spellcheck="false"
+                          autocapitalize="off"
+                          autocorrect="off"
+                          data-bwignore="true"
+                          data-1p-ignore
+                          data-lpignore="true"
+                          data-protonpass-ignore="true"
+                          data-form-type="other"
                           placeholder="Leave blank to keep current secret"
                         />
                       </label>
@@ -2894,10 +2965,10 @@ onBeforeUnmount(() => {
 }
 
 .admin-layout {
-  max-width: 1120px;
+  max-width: 100%;
   width: 100%;
   min-width: 0;
-  margin: 0 auto;
+  margin: 0;
 }
 .admin-header {
   position: relative;
@@ -3293,7 +3364,7 @@ onBeforeUnmount(() => {
 }
 
 .settings-page {
-  width: min(100%, 980px);
+  width: 100%;
 }
 .settings-groups {
   display: grid;

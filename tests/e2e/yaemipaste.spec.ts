@@ -1412,12 +1412,25 @@ test('files password field toggles visibility in password-encrypt mode', async (
   await page.goto('/#/files')
   await page.getByTestId('encrypt-mode-password').click()
 
-  const passwordField = page.locator('input[autocomplete="new-password"]')
-  await expect(passwordField).toHaveAttribute('type', 'password')
+  const passwordField = page.locator('#upload-encrypt-password')
+  await expect(passwordField).toHaveAttribute('type', 'text')
+  await expect(passwordField).toHaveAttribute('autocomplete', 'off')
+  await expect(passwordField).toHaveAttribute('data-bwignore', 'true')
+  await expect(passwordField).toHaveClass(/\bsecret-masked\b/)
+
+  const rowBox = await page.locator('.password-row').boundingBox()
+  const inputBox = await passwordField.boundingBox()
+  expect(rowBox).not.toBeNull()
+  expect(inputBox).not.toBeNull()
+  if (rowBox && inputBox) {
+    expect(inputBox.width).toBeGreaterThanOrEqual(rowBox.width - 40)
+  }
+
   await page.getByRole('button', { name: 'Show password' }).click()
   await expect(passwordField).toHaveAttribute('type', 'text')
+  await expect(passwordField).not.toHaveClass(/\bsecret-masked\b/)
   await page.getByRole('button', { name: 'Hide password' }).click()
-  await expect(passwordField).toHaveAttribute('type', 'password')
+  await expect(passwordField).toHaveClass(/\bsecret-masked\b/)
 })
 
 test('theme controls persist explicit choices and system mode follows the OS preference', async ({ page }) => {
