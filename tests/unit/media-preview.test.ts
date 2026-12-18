@@ -1,6 +1,7 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { computeStoryboardTimestamps, formatMediaTime } from '../../src/lib/mediaPreview.ts'
+import { computeStoryboardTimestamps, formatMediaTime, supportsDesktopHover } from '../../src/lib/mediaPreview.ts'
+import { resolveAdminPreviewPath, resolvePreviewPath } from '../../src/lib/api.ts'
 
 describe('mediaPreview helpers', () => {
   test('computeStoryboardTimestamps handles degenerate and sub-second durations', () => {
@@ -46,5 +47,51 @@ describe('mediaPreview helpers', () => {
     assert.equal(formatMediaTime(9.8), '0:09')
     assert.equal(formatMediaTime(65), '1:05')
     assert.equal(formatMediaTime(3723), '1:02:03')
+  })
+
+  test('resolvePreviewPath and resolveAdminPreviewPath resolve relative and split-origin preview URLs', () => {
+    assert.equal(
+      resolvePreviewPath('/preview/storyboard/clip.mp4/sprite?pt=123.abc', '/api'),
+      '/api/preview/storyboard/clip.mp4/sprite?pt=123.abc',
+    )
+    assert.equal(
+      resolvePreviewPath('/preview/storyboard/clip.mp4/sprite?pt=123.abc', 'https://papi.yaemi.one/'),
+      'https://papi.yaemi.one/preview/storyboard/clip.mp4/sprite?pt=123.abc',
+    )
+    assert.equal(
+      resolvePreviewPath('https://cdn.example.test/sprite.jpg', 'https://papi.yaemi.one'),
+      'https://cdn.example.test/sprite.jpg',
+    )
+
+    assert.equal(
+      resolveAdminPreviewPath('/auth/admin/uploads/storyboard/sprite?path=a.mp4&pt=123.abc', '/auth'),
+      '/auth/admin/uploads/storyboard/sprite?path=a.mp4&pt=123.abc',
+    )
+    assert.equal(
+      resolveAdminPreviewPath('/auth/admin/uploads/storyboard/sprite?path=a.mp4&pt=123.abc', 'https://papi.yaemi.one/auth/'),
+      'https://papi.yaemi.one/auth/admin/uploads/storyboard/sprite?path=a.mp4&pt=123.abc',
+    )
+    assert.equal(
+      resolveAdminPreviewPath('/admin/uploads/thumb?path=a.png', 'https://papi.yaemi.one/auth'),
+      'https://papi.yaemi.one/auth/admin/uploads/thumb?path=a.png',
+    )
+  })
+
+  test('supportsDesktopHover supports hybrid pointer capabilities cleanly', () => {
+    assert.equal(supportsDesktopHover(), false)
+    const prevWindow = (globalThis as any).window
+    try {
+      ;(globalThis as any).window = {
+        matchMedia: (query: string) => ({ matches: query === '(any-hover: hover)' }),
+      }
+      assert.equal(supportsDesktopHover(), true)
+      ;(globalThis as any).window = {
+        matchMedia: () => ({ matches: false }),
+      }
+      assert.equal(supportsDesktopHover(), false)
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as any).window
+      else (globalThis as any).window = prevWindow
+    }
   })
 })

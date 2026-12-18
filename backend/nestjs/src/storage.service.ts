@@ -375,6 +375,13 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     try { unlinkSync(sidecar) } catch { /* metadata is optional */ }
   }
 
+  storeRootForAdminPath(filePath: string): string {
+    const relativePath = relative(this.root, filePath).replaceAll('\\', '/')
+    const first = relativePath.split('/')[0]
+    const isRootStore = first === relativePath || ['url', 'oneshot', 'oneshot_url'].includes(first)
+    return isRootStore ? this.root : join(this.root, first)
+  }
+
   removeAdminFile(filePath: string): number {
     let size = 0
     try {
@@ -386,10 +393,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
       return 0
     }
     this.purgePreviewCacheForPath(filePath)
-    const relativePath = relative(this.root, filePath).replaceAll('\\', '/')
-    const first = relativePath.split('/')[0]
-    const isRootStore = first === relativePath || ['url', 'oneshot', 'oneshot_url'].includes(first)
-    const storeRoot = isRootStore ? this.root : join(this.root, first)
+    const storeRoot = this.storeRootForAdminPath(filePath)
     try { unlinkSync(this.metadataPath(storeRoot, basename(filePath))) } catch { /* metadata is optional */ }
     return size
   }
@@ -432,6 +436,8 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
         }
       }
       const displayName = meta?.display_name ?? null
+      const displayMime = displayName ? this.contentType(displayName) : 'application/octet-stream'
+      const mimeType = displayMime !== 'application/octet-stream' ? displayMime : this.contentType(fileName)
       rows.push({
         file_name: fileName,
         file_size: stat.size,
@@ -439,7 +445,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
         expires_at_utc: expiry ? utcSeconds(expiry) : null,
         display_name: displayName,
         source: meta?.source ?? null,
-        mime_type: this.contentType(displayName ?? fileName),
+        mime_type: mimeType,
         password_salt: meta?.password_salt ?? meta?.passwordSalt ?? null,
       })
     }

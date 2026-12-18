@@ -3,6 +3,14 @@ import { encryptFile, ENCRYPTED_PREFIX_BYTES } from '../../src/lib/e2ee'
 
 const APP_ORIGIN = (process.env.PLAYWRIGHT_BASE_URL ?? 'http://127.0.0.1:4173').replace(/\/$/, '')
 const PREFIX_RANGE = `bytes=0-${ENCRYPTED_PREFIX_BYTES - 1}`
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7fM7cAAAAASUVORK5CYII=',
+  'base64',
+)
+const WIDE_SPRITE_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAYAAAABCAQAAACv8n9TAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+  'base64',
+)
 
 async function signInUser(page: Page, options: { isAdmin?: boolean; username?: string } = {}) {
   const username = options.username ?? (options.isAdmin ? 'audit-admin' : 'audit-user')
@@ -900,15 +908,6 @@ test.describe('polish & audit verification', () => {
   })
 
   test('8. History Hover Previews: large photo thumbnails, multi-frame video stop-motion storyboard, fallback, and touch safety', async ({ browser }) => {
-    const TINY_PNG = Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7fM7cAAAAASUVORK5CYII=',
-      'base64',
-    )
-    const WIDE_SPRITE_PNG = Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAYAAAABCAQAAACv8n9TAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
-      'base64',
-    )
-
     // Desktop hover context
     const desktopCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
     const page = await desktopCtx.newPage()
@@ -1406,5 +1405,201 @@ test.describe('polish & audit verification', () => {
       clientWidth: el.clientWidth,
     }))
     expect(activePrefMetrics.scrollWidth).toBeLessThanOrEqual(activePrefMetrics.clientWidth)
+  })
+
+  test('11. Split-origin History storyboard and Admin Uploads large media hover storyboards work seamlessly', async ({ browser }) => {
+    const splitApi = 'https://papi.example.test'
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, hasTouch: false })
+    const page = await ctx.newPage()
+    await signInUser(page, { isAdmin: true })
+    await setupBaseApiMocks(page, { isAdmin: true })
+    await page.addInitScript((base) => {
+      localStorage.setItem('rp_api_base', base)
+    }, splitApi)
+
+    const spaPreviewHits: string[] = []
+    const splitStoryboardHits: string[] = []
+    const splitSpriteHits: string[] = []
+    await page.route('**/preview/**', async (route) => {
+      const url = route.request().url()
+      if (!url.startsWith(splitApi)) {
+        spaPreviewHits.push(url)
+        await route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><html></html>' })
+        return
+      }
+      await route.fallback()
+    })
+    await page.route(`${splitApi}/list**`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            file_name: 'splitClip.mp4',
+            display_name: 'split-origin-demo.mp4',
+            file_size: 177.7 * 1024 * 1024,
+            creation_date_utc: '2026-04-18T00:01:00Z',
+            expires_at_utc: null,
+          },
+        ]),
+      })
+    })
+    await page.route(`${splitApi}/pins`, async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: [] }) })
+    })
+    await page.route(`${splitApi}/preview/storyboard/*/sprite**`, async (route) => {
+      splitSpriteHits.push(route.request().url())
+      await route.fulfill({ status: 200, contentType: 'image/png', body: WIDE_SPRITE_PNG })
+    })
+    await page.route(`${splitApi}/preview/storyboard/splitClip.mp4`, async (route) => {
+      splitStoryboardHits.push(route.request().url())
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          supported: true,
+          duration: 18,
+          frame_count: 6,
+          frame_width: 320,
+          frame_height: 180,
+          timestamps: [0.9, 4.14, 7.38, 10.62, 13.86, 17.1],
+          sprite_path: '/preview/storyboard/splitClip.mp4/sprite?pt=1999999999.deadbeef',
+        }),
+      })
+    })
+
+    await page.goto('/history', { waitUntil: 'networkidle' })
+    const historyRow = page.locator('tr.file-row', { hasText: 'split-origin-demo.mp4' })
+    await historyRow.hover()
+    const historyHover = page.locator('.hover-preview')
+    await expect(historyHover).toBeVisible()
+    await expect(historyHover).toHaveAttribute('data-hover-mode', 'storyboard')
+    await expect(historyHover.locator('.hover-storyboard-sprite')).toBeVisible()
+    const startIdx = Number(await historyHover.getAttribute('data-frame-index'))
+    await expect.poll(async () => Number(await historyHover.getAttribute('data-frame-index')), { timeout: 3000 })
+      .not.toBe(startIdx)
+    expect(splitStoryboardHits.length).toBe(1)
+    expect(splitSpriteHits.length).toBe(1)
+    expect(spaPreviewHits).toEqual([])
+
+    // Admin -> Uploads hover preview supports large images and large anonymous root videos
+    const adminThumbHits: string[] = []
+    const adminStoryboardHits: string[] = []
+    const adminSpriteHits: string[] = []
+    const adminRawHits: string[] = []
+    const anonVideoPath = 'FdClxyO9.mp4.1798674775631'
+    const bigPhotoPath = 'tok/big-photo.png'
+    await page.route('**/auth/admin/uploads', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            path: anonVideoPath,
+            owner: null,
+            file_name: anonVideoPath,
+            display_name: null,
+            uploader: null,
+            source: null,
+            size_bytes: 186_296_554,
+            created_at: 1_775_100_000,
+            expires_at: 1_798_674_775,
+            expired: false,
+            content_type: 'video/mp4',
+          },
+          {
+            path: bigPhotoPath,
+            owner: 'audit-admin',
+            file_name: 'big-photo.png',
+            display_name: 'big-photo.png',
+            uploader: 'audit-admin',
+            source: null,
+            size_bytes: 45 * 1024 * 1024,
+            created_at: 1_775_090_000,
+            expires_at: null,
+            expired: false,
+            content_type: 'image/png',
+          },
+        ]),
+      })
+    })
+    await page.route('**/auth/admin/uploads/thumb**', async (route) => {
+      adminThumbHits.push(route.request().url())
+      await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
+    })
+    await page.route('**/auth/admin/uploads/storyboard/sprite**', async (route) => {
+      adminSpriteHits.push(route.request().url())
+      await route.fulfill({ status: 200, contentType: 'image/png', body: WIDE_SPRITE_PNG })
+    })
+    await page.route('**/auth/admin/uploads/storyboard?*', async (route) => {
+      adminStoryboardHits.push(route.request().url())
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          supported: true,
+          duration: 298.85,
+          frame_count: 10,
+          frame_width: 320,
+          frame_height: 180,
+          timestamps: [14.9, 44.8, 74.7, 104.6, 134.5, 164.4, 194.3, 224.2, 254.0, 283.9],
+          sprite_path: `/auth/admin/uploads/storyboard/sprite?path=${encodeURIComponent(anonVideoPath)}&pt=1999999999.cafebabe`,
+        }),
+      })
+    })
+    await page.route('**/auth/admin/uploads/content**', async (route) => {
+      adminRawHits.push(route.request().url())
+      await route.fulfill({ status: 200, contentType: 'application/octet-stream', body: Buffer.alloc(1) })
+    })
+
+    await page.goto('/admin/uploads', { waitUntil: 'networkidle' })
+    const adminHover = page.locator('.upload-hover-preview')
+
+    const bigPhotoRow = page.locator('.uploads-table tbody tr', { hasText: 'big-photo' })
+    await bigPhotoRow.hover()
+    await expect(adminHover).toBeVisible()
+    await expect(adminHover).toHaveAttribute('data-hover-mode', 'image')
+    await expect(adminHover.locator('img.hover-single-media')).toBeVisible()
+    await expect(adminHover.locator('.hover-name')).toHaveText('big-photo.png')
+    expect(adminThumbHits.length).toBe(1)
+    expect(adminRawHits).toEqual([])
+
+    const anonVideoRow = page.locator('.uploads-table tbody tr', { hasText: 'FdClxyO9' })
+    await anonVideoRow.hover()
+    await expect(adminHover).toBeVisible()
+    await expect(adminHover).toHaveAttribute('data-hover-mode', 'storyboard')
+    await expect(adminHover).toHaveAttribute('data-frame-count', '10')
+    await expect(adminHover.locator('.hover-storyboard-sprite')).toBeVisible()
+    await expect(adminHover.locator('.hover-time-badge')).toContainText('/ 4:58')
+    const adminFrame0 = Number(await adminHover.getAttribute('data-frame-index'))
+    await expect.poll(async () => Number(await adminHover.getAttribute('data-frame-index')), { timeout: 3000 })
+      .not.toBe(adminFrame0)
+    expect(adminStoryboardHits.length).toBe(1)
+    expect(adminSpriteHits.length).toBe(1)
+    expect(adminRawHits).toEqual([])
+    expect(await adminHover.evaluate((el) => el.textContent?.includes('\u2014') ?? false)).toBe(false)
+
+    await ctx.close()
+
+    // Touch mobile viewport suppresses Admin Uploads hover preview
+    const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
+    const mobilePage = await mobileCtx.newPage()
+    await signInUser(mobilePage, { isAdmin: true })
+    await setupBaseApiMocks(mobilePage, { isAdmin: true })
+    await mobilePage.route('**/auth/admin/uploads', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { path: 'tok/mobile-vid.mp4', owner: 'audit-admin', file_name: 'mobile-vid.mp4', size_bytes: 5000, created_at: 1_775_100_000, expires_at: null, expired: false, content_type: 'video/mp4' },
+        ]),
+      })
+    })
+    await mobilePage.goto('/admin/uploads', { waitUntil: 'networkidle' })
+    await mobilePage.locator('.uploads-table tbody tr').first().dispatchEvent('pointerenter', { pointerType: 'touch' })
+    await mobilePage.locator('.uploads-table tbody tr').first().dispatchEvent('mouseenter')
+    await mobilePage.waitForTimeout(250)
+    await expect(mobilePage.locator('.upload-hover-preview')).toHaveCount(0)
+    await mobileCtx.close()
   })
 })

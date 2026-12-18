@@ -8,6 +8,7 @@ import { AuthService } from './auth.service.js'
 import { DatabaseService, nowSeconds } from './database.service.js'
 import { ConfigService } from './config.service.js'
 import { apiError } from './errors.js'
+import { MediaPreviewService, type PreviewTokenKind } from './media-preview.service.js'
 import { StorageService } from './storage.service.js'
 import { assertPublicHttpUrl } from './safe-http.js'
 import { safeRawFileHeaders, sendJsonWithEtag, streamFile } from './serve-file.js'
@@ -82,7 +83,13 @@ async function verifyClaimSecret(candidate: string, storedHash: string): Promise
 
 @Controller('auth/admin')
 export class AdminController {
-  constructor(private readonly auth: AuthService, private readonly db: DatabaseService, private readonly config: ConfigService, private readonly storage: StorageService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly db: DatabaseService,
+    private readonly config: ConfigService,
+    private readonly storage: StorageService,
+    private readonly mediaPreview: MediaPreviewService,
+  ) {}
 
   private brandingHeaders(settings: Record<string, string>) {
     const publicTitle = settings.public_title?.trim() || settings.app_name?.trim() || 'yaemipaste'
@@ -179,7 +186,10 @@ export class AdminController {
       }
       const owner = isRootStore ? (meta?.uploader || null) : (dirOwner ?? null)
       const expires = this.storage.expiresAt(item.name)
-      rows.push({ path: relativePath, owner, file_name: item.name, display_name: meta?.display_name ?? null, uploader: meta?.uploader ?? null, source: meta?.source ?? null, size_bytes: stat.size, created_at: Math.floor(stat.birthtimeMs / 1000), expires_at: expires ? Math.floor(expires / 1000) : null, expired: !!expires && expires <= Date.now(), content_type: this.storage.contentType(meta?.display_name ?? item.name), password_salt: meta?.password_salt ?? meta?.passwordSalt ?? null })
+      const cleanFileName = item.name.replace(/\.\d{10,}$/, '')
+      const displayMime = meta?.display_name ? this.storage.contentType(meta.display_name) : 'application/octet-stream'
+      const contentType = displayMime !== 'application/octet-stream' ? displayMime : this.storage.contentType(cleanFileName)
+      rows.push({ path: relativePath, owner, file_name: item.name, display_name: meta?.display_name ?? null, uploader: meta?.uploader ?? null, source: meta?.source ?? null, size_bytes: stat.size, created_at: Math.floor(stat.birthtimeMs / 1000), expires_at: expires ? Math.floor(expires / 1000) : null, expired: !!expires && expires <= Date.now(), content_type: contentType, password_salt: meta?.password_salt ?? meta?.passwordSalt ?? null })
     }
     return rows.sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0))
   }
@@ -378,6 +388,95 @@ export class AdminController {
     const expiresAt = nowSeconds() + ADMIN_STREAM_TOKEN_TTL_SECONDS
     const streamToken = `${expiresAt}.${this.signAdminStreamToken(canonicalPath, expiresAt)}`
     return { stream_token: streamToken, expires_at: expiresAt }
+  }
+
+  private resolveAdminPreviewFile(
+    request: Request,
+    path: string | undefined,
+    kind: PreviewTokenKind | 'storyboard',
+    previewToken?: string,
+  ): { file: string; canonicalPath: string; displayName: string } {
+    if (!this.auth.rateLimit(`preview:admin:${request.ip}`, 180, 60_000)) throw apiError(429, 'Too many preview requests')
+    if (!path) throw apiError(400, 'path is required')
+    const file = this.storage.resolveAdminPath(path, false)
+    const canonicalPath = this.mediaPreview.canonicalPathFor(file)
+    if (request.headers.authorization) {
+      this.actor(request)
+    } else if ((kind === 'thumb' || kind === 'sprite') && previewToken) {
+      if (!this.mediaPreview.verifyPreviewToken(kind, previewToken, canonicalPath)) {
+        throw apiError(401, 'Unauthorized')
+      }
+    } else {
+      throw apiError(401, 'Unauthorized')
+    }
+    if (!existsSync(file) || !statSync(file).isFile()) throw apiError(404, 'File not found')
+    const baseName = basename(file)
+    if (/\.rpenc(?:\.\d{10,})?$/i.test(baseName)) {
+      throw apiError(415, 'Encrypted files do not support server previews')
+    }
+    const storeRoot = this.storage.storeRootForAdminPath(file)
+    const meta = this.storage.metadataForPath(file, storeRoot, baseName)
+    return {
+      file,
+      canonicalPath,
+      displayName: meta?.display_name ?? baseName,
+    }
+  }
+
+  @Get('uploads/thumb')
+  async uploadThumb(
+    @Req() request: Request,
+    @Res() response: Response,
+    @Query('path') path?: string,
+    @Query('pt') pt?: string,
+  ) {
+    const { file, displayName } = this.resolveAdminPreviewFile(request, path, 'thumb', pt)
+    const result = await this.mediaPreview.getImageThumbnail(file, displayName)
+    if (result.kind === 'unsupported') throw apiError(501, 'Thumbnail preview unavailable')
+    response.set({
+      'Content-Type': result.contentType,
+      'Cache-Control': 'private, max-age=3600',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    })
+    return streamFile(request, response, result.path)
+  }
+
+  @Get('uploads/storyboard/sprite')
+  async uploadStoryboardSprite(
+    @Req() request: Request,
+    @Res() response: Response,
+    @Query('path') path?: string,
+    @Query('pt') pt?: string,
+  ) {
+    const { file } = this.resolveAdminPreviewFile(request, path, 'sprite', pt)
+    const spritePath = await this.mediaPreview.getVideoStoryboardSprite(file)
+    if (!spritePath) throw apiError(404, 'Storyboard preview unavailable')
+    response.set({
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': 'private, max-age=3600',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    })
+    return streamFile(request, response, spritePath)
+  }
+
+  @Get('uploads/storyboard')
+  async uploadStoryboard(@Req() request: Request, @Res() response: Response, @Query('path') path?: string) {
+    if (!request.headers.authorization) throw apiError(401, 'Unauthorized')
+    const { file } = this.resolveAdminPreviewFile(request, path, 'storyboard')
+    const encodedPath = encodeURIComponent(path ?? '')
+    const manifest = await this.mediaPreview.getVideoStoryboard(
+      file,
+      basename(file),
+      token => `/auth/admin/uploads/storyboard/sprite?path=${encodedPath}&pt=${encodeURIComponent(token)}`,
+    )
+    response.set({
+      'Cache-Control': 'private, no-store',
+    })
+    return response.json(manifest)
   }
 
   @Get('uploads/content')

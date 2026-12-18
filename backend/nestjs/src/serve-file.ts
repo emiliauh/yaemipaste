@@ -106,10 +106,15 @@ export function streamFile(request: Request, response: Response, path: string, l
   const ifRange = request.headers['if-range']
   const range = request.method === 'GET' && (!ifRange || ifRange === etag) ? parseRange(request.headers.range, size) : undefined
   if (range === null) return response.status(416).set({ 'Content-Range': `bytes */${size}` }).end()
+  const existingCacheControl = response.getHeader('Cache-Control')
   response.set({
     'Accept-Ranges': 'bytes',
     ETag: etag,
-    'Cache-Control': lastByte ? 'no-store' : 'private, no-cache',
+    ...(lastByte
+      ? { 'Cache-Control': 'no-store' }
+      : existingCacheControl
+        ? {}
+        : { 'Cache-Control': 'private, no-cache' }),
   })
   if (!lastByte && !range && (request.method === 'GET' || request.method === 'HEAD') && matchesIfNoneMatch(request.headers['if-none-match'], etag)) {
     return response.status(304).end()

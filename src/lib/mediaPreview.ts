@@ -39,3 +39,15 @@ export function formatMediaTime(seconds: number | null | undefined): string {
   if (hrs > 0) return `${hrs}:${pad2(mins)}:${pad2(secs)}`
   return `${mins}:${pad2(secs)}`
 }
+
+/** Returns true when a fine/hover pointer is available, including hybrid touch laptops. */
+export function supportsDesktopHover(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia('(any-hover: hover)').matches || window.matchMedia('(hover: hover)').matches
+}
+
+/** Returns true when the user has requested reduced motion. */
+export function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}

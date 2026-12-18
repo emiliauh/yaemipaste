@@ -32,6 +32,7 @@ export interface CachedStoryboard {
   manifest: VideoStoryboardManifest
   spriteUrl: string | null
   sizeBytes: number
+  cachedAt?: number
 }
 
 function revokeObjectUrlSafe(url?: string): void {
@@ -168,6 +169,7 @@ export const useHistoryStore = defineStore('history', () => {
       manifest: input.manifest,
       spriteUrl: input.spriteUrl,
       sizeBytes,
+      cachedAt: input.cachedAt ?? Date.now(),
     }
     storyboardCache.set(key, entry)
     storyboardCacheBytes.value += sizeBytes

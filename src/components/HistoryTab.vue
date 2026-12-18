@@ -43,7 +43,7 @@ import {
   sniffPayload,
   startDirectDownload,
 } from '../lib/filePayload'
-import { computeStoryboardTimestamps, formatMediaTime } from '../lib/mediaPreview'
+import { computeStoryboardTimestamps, formatMediaTime, prefersReducedMotion, supportsDesktopHover } from '../lib/mediaPreview'
 import { usePublicSettings } from '../lib/publicSettings'
 import { useShortcuts } from '../lib/shortcuts'
 import {
@@ -109,6 +109,7 @@ const HOVER_DEBOUNCE_MS = 160
 const HOVER_FRAME_CYCLE_MS = 750
 const HOVER_STAGE_WIDTH = 248
 const HOVER_STAGE_HEIGHT = 148
+const STORYBOARD_NEGATIVE_TTL_MS = 60_000
 const SEARCH_DEBOUNCE_MS = 150
 const PASSWORD_CHANGE_LIMIT = 3
 const PASSWORD_CHANGE_COUNT_KEY = 'rp_pw_change_counts'
@@ -255,14 +256,14 @@ function clearPreviewObjectUrl(state: { ownsUrl: boolean; url: string } | null) 
   }
 }
 
-function supportsDesktopHover(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-  return window.matchMedia('(any-hover: hover)').matches || window.matchMedia('(hover: hover)').matches
-}
-
-function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+function getFreshCachedStoryboard(fileName: string) {
+  const cached = historyStore.getCachedStoryboard(fileName)
+  if (!cached) return undefined
+  if (!cached.manifest.supported && cached.cachedAt != null && Date.now() - cached.cachedAt >= STORYBOARD_NEGATIVE_TTL_MS) {
+    historyStore.deleteCachedHoverMedia(fileName)
+    return undefined
+  }
+  return cached
 }
 
 function reconcileHistoryFiles(nextFiles: HistoryFileEntry[]): HistoryFileEntry[] {
@@ -923,9 +924,10 @@ function previewKind(f: PasteFile): 'image' | 'video' | 'text' | 'none' {
   if (mime.startsWith('video/')) return 'video'
   if (mime.startsWith('text/')) return 'text'
   const name = previewName(f)
-  if (isImage(name)) return 'image'
-  if (isVideo(name)) return 'video'
-  if (isText(name)) return 'text'
+  const rawName = f.file_name
+  if (isImage(name) || isImage(rawName)) return 'image'
+  if (isVideo(name) || isVideo(rawName)) return 'video'
+  if (isText(name) || isText(rawName)) return 'text'
   return 'none'
 }
 
@@ -2117,7 +2119,7 @@ async function loadVideoHoverState(
     }
   }
 
-  const cachedBoard = historyStore.getCachedStoryboard(f.file_name)
+  const cachedBoard = getFreshCachedStoryboard(f.file_name)
   if (cachedBoard) {
     if (cachedBoard.manifest.supported && cachedBoard.manifest.frame_count > 0 && cachedBoard.spriteUrl) {
       return {
@@ -2295,7 +2297,7 @@ function showHover(f: PasteFile, e: MouseEvent) {
         return
       }
     } else {
-      const cachedBoard = historyStore.getCachedStoryboard(f.file_name)
+      const cachedBoard = getFreshCachedStoryboard(f.file_name)
       if (cachedBoard) {
         if (cachedBoard.manifest.supported && cachedBoard.manifest.frame_count > 0 && cachedBoard.spriteUrl) {
           hoverPreview.value = {
@@ -4525,7 +4527,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-@media (hover: none), (pointer: coarse) {
+@media (hover: none) and (any-hover: none) {
   .hover-preview {
     display: none;
   }

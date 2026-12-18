@@ -32,6 +32,11 @@ const authService = app.get(AuthService)
 
 const userA = await authService.createUser('previewuser_a', 'password1234', '', false)
 const userB = await authService.createUser('previewuser_b', 'password1234', '', false)
+const adminUser = await authService.createUser('preview_admin', 'password1234', '', true)
+const userAJwt = authService.createJwt(userA.username)
+const adminJwt = authService.createJwt(adminUser.username)
+const { StorageService } = await import('../src/storage.service.js')
+const storageService = app.get(StorageService)
 
 const hasFfmpeg = await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 })
   .then(() => true, () => false)
@@ -197,11 +202,108 @@ describe('Media preview API and storyboard service', { concurrency: false }, () 
     const tampered = `${manifest.sprite_path!.slice(0, -4)}0000`
     const tamperedRes = await request(tampered)
     assert.equal(tamperedRes.response.status, 401)
+    assert.match(spriteRes.response.headers.get('cache-control') ?? '', /private,\s*max-age=3600/)
 
     // Cache files must NOT show up in admin upload listings
     const cacheDir = join(uploadsRoot, previewCacheDirName)
     assert.equal(existsSync(cacheDir), true)
-    assert.equal(readdirSync(cacheDir).some(name => name.endsWith('.sprite.jpg')), true)
+    const cacheEntries = readdirSync(cacheDir)
+    assert.equal(cacheEntries.some(name => name.endsWith('.sprite.jpg')), true)
+    assert.equal(cacheEntries.some(name => name.includes('.tmp.')), false)
+  })
+
+  test('admin upload preview endpoints support root and user images/videos cleanly and enforce auth + safety', { skip: !hasFfmpeg || !hasFfprobe }, async () => {
+    const tmpFixtures = join(root, 'fixtures-admin')
+    mkdirSync(tmpFixtures, { recursive: true })
+    const imgPath = join(tmpFixtures, 'admin-photo.png')
+    const vidPath = join(tmpFixtures, 'admin-video.mp4')
+    await execFileAsync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'testsrc=size=1024x640:rate=1', '-frames:v', '1', imgPath])
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=10:duration=6',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', vidPath,
+    ])
+    const fsMod = await import('node:fs')
+    const imgBuf = fsMod.readFileSync(imgPath)
+    const vidBuf = fsMod.readFileSync(vidPath)
+
+    const rootVid = await storageService.store('file', vidBuf, 'anon-clip.mp4', Date.now() + 86_400_000, 'anon-clip.mp4', {
+      keep_file_name: true,
+      original_name: 'anon-clip.mp4',
+      uploader: 'Anonymous',
+      source: '',
+    })
+    await uploadFixture(userA.token, 'user-clip.mp4', vidBuf, 'video/mp4')
+    await uploadFixture(userA.token, 'user-pic.png', imgBuf, 'image/png')
+    await uploadFixture(userA.token, 'user-secret.png.rpenc', Buffer.from('RPENC2secret'), 'application/octet-stream')
+
+    const userDirName = Buffer.from(userA.token).toString('base64url')
+    const rootVidRelPath = rootVid.storedName
+    const userVidRelPath = `${userDirName}/user-clip.mp4`
+    const userImgRelPath = `${userDirName}/user-pic.png`
+    const userEncRelPath = `${userDirName}/user-secret.png.rpenc`
+
+    // Admin upload list identifies trailing-expiry mp4 content_type properly
+    const listRes = await request('/auth/admin/uploads', { headers: { Authorization: `Bearer ${adminJwt}` } })
+    assert.equal(listRes.response.status, 200)
+    const uploadRows = JSON.parse(listRes.buf.toString('utf8')) as Array<{ path: string; content_type: string }>
+    const listedRootVid = uploadRows.find(row => row.path === rootVidRelPath)
+    assert.equal(listedRootVid?.content_type, 'video/mp4')
+
+    // Unauthenticated & non-admin checks
+    const unauth = await request(`/auth/admin/uploads/storyboard?path=${encodeURIComponent(rootVidRelPath)}`)
+    assert.equal(unauth.response.status, 401)
+    const nonAdmin = await request(`/auth/admin/uploads/storyboard?path=${encodeURIComponent(userVidRelPath)}`, {
+      headers: { Authorization: `Bearer ${userAJwt}` },
+    })
+    assert.equal(nonAdmin.response.status, 403)
+
+    // Path traversal & .rpenc rejection
+    const traversal = await request('/auth/admin/uploads/thumb?path=..%2Fusers.db', {
+      headers: { Authorization: `Bearer ${adminJwt}` },
+    })
+    assert.equal(traversal.response.status, 400)
+    const encRes = await request(`/auth/admin/uploads/storyboard?path=${encodeURIComponent(userEncRelPath)}`, {
+      headers: { Authorization: `Bearer ${adminJwt}` },
+    })
+    assert.equal(encRes.response.status, 415)
+
+    // Admin image thumbnail
+    const adminThumb = await request(`/auth/admin/uploads/thumb?path=${encodeURIComponent(userImgRelPath)}`, {
+      headers: { Authorization: `Bearer ${adminJwt}` },
+    })
+    assert.equal(adminThumb.response.status, 200)
+    assert.equal(adminThumb.response.headers.get('content-type'), 'image/jpeg')
+    assert.match(adminThumb.response.headers.get('cache-control') ?? '', /private,\s*max-age=3600/)
+
+    // Admin storyboard on anonymous root video with expiry suffix
+    const rootBoardRes = await request(`/auth/admin/uploads/storyboard?path=${encodeURIComponent(rootVidRelPath)}`, {
+      headers: { Authorization: `Bearer ${adminJwt}` },
+    })
+    assert.equal(rootBoardRes.response.status, 200)
+    const rootBoard = JSON.parse(rootBoardRes.buf.toString('utf8')) as VideoStoryboardManifest
+    assert.equal(rootBoard.supported, true)
+    assert.equal(rootBoard.frame_count, 6)
+    assert.ok(rootBoard.sprite_path?.startsWith('/auth/admin/uploads/storyboard/sprite?'))
+
+    const spriteWithoutAuth = await request(rootBoard.sprite_path!)
+    assert.equal(spriteWithoutAuth.response.status, 200)
+    assert.equal(spriteWithoutAuth.response.headers.get('content-type'), 'image/jpeg')
+    assert.match(spriteWithoutAuth.response.headers.get('cache-control') ?? '', /private,\s*max-age=3600/)
+
+    const badPt = `${rootBoard.sprite_path!.slice(0, -4)}ffff`
+    assert.equal((await request(badPt)).response.status, 401)
+
+    // Cache reuse between user /preview/storyboard and /auth/admin/uploads/storyboard
+    const userBoardRes = await request('/preview/storyboard/user-clip.mp4', { headers: { Authorization: userA.token } })
+    const userBoard = JSON.parse(userBoardRes.buf.toString('utf8')) as VideoStoryboardManifest
+    const adminUserBoardRes = await request(`/auth/admin/uploads/storyboard?path=${encodeURIComponent(userVidRelPath)}`, {
+      headers: { Authorization: `Bearer ${adminJwt}` },
+    })
+    const adminUserBoard = JSON.parse(adminUserBoardRes.buf.toString('utf8')) as VideoStoryboardManifest
+    assert.equal(adminUserBoard.supported, true)
+    assert.deepEqual(adminUserBoard.timestamps, userBoard.timestamps)
+    assert.equal(adminUserBoard.frame_width, userBoard.frame_width)
+    assert.equal(adminUserBoard.frame_height, userBoard.frame_height)
   })
 
   test('bounded disk cache evicts oldest preview entries when PREVIEW_CACHE_MAX_BYTES is tight', { skip: !hasFfmpeg || !hasFfprobe }, async () => {

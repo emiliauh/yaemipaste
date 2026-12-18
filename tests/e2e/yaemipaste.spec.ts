@@ -386,6 +386,15 @@ async function mockAdminApi(page: Page, userCount = 12, includeLongUpload = fals
   })
   await page.route('**/auth/admin/uploads**', async (route) => {
     expect(route.request().headers().authorization).toBe('Bearer admin-jwt')
+    const pathname = new URL(route.request().url()).pathname
+    if (pathname.endsWith('/uploads/thumb')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'image/png',
+        body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'),
+      })
+      return
+    }
     if (route.request().method() === 'DELETE') {
       await route.fulfill({
         status: 200,
@@ -5564,14 +5573,12 @@ test('admin upload library keeps ShareX provenance beside the name and exposes r
   }
 
   const hoverPreview = page.locator('.upload-hover-preview')
-  await nameButton.locator('.upload-filename-ext').hover()
-  await expect(hoverPreview).toHaveCount(0)
   await nameButton.locator('.upload-filename-base').hover()
   await expect(nameButton.locator('.upload-filename-base')).toHaveCSS('color', 'rgb(163, 71, 7)')
   await expect(nameButton.locator('.upload-filename-ext')).toHaveCSS('color', 'rgb(105, 98, 90)')
   await expect(hoverPreview).toBeVisible()
   await expect(hoverPreview.getByRole('img', { name: 'ShareX screenshot.png' })).toBeVisible()
-  await expect(hoverPreview.locator('.upload-hover-name')).toHaveText('ShareX screenshot')
+  await expect(hoverPreview.locator('.hover-name')).toHaveText('ShareX screenshot.png')
   await expect(hoverPreview).toHaveCSS('pointer-events', 'none')
 
   const downloadLink = row.getByRole('link', { name: 'Download' })

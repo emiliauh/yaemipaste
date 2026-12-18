@@ -1560,10 +1560,28 @@ export function previewStoryboardUrl(fileName: string): string {
   return `${getPasteApiBase()}/preview/storyboard/${encodeURIComponent(fileName)}`
 }
 
-export function resolvePreviewPath(path: string): string {
+export function resolvePreviewPath(path: string, apiBase = getPasteApiBase()): string {
   const trimmed = path.trim()
   if (/^https?:\/\//i.test(trimmed)) return trimmed
-  const base = getPasteApiBase()
+  const base = normalizeApiBase(apiBase)
+  return `${base}${trimmed.startsWith('/') ? trimmed : `/${trimmed}`}`
+}
+
+export function adminUploadThumbUrl(path: string): string {
+  return `${AUTH_API}/admin/uploads/thumb?path=${encodeURIComponent(path)}`
+}
+
+export function adminUploadStoryboardUrl(path: string): string {
+  return `${AUTH_API}/admin/uploads/storyboard?path=${encodeURIComponent(path)}`
+}
+
+export function resolveAdminPreviewPath(path: string, authBase = AUTH_API): string {
+  const trimmed = path.trim()
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  const base = authBase.replace(/\/$/, '')
+  if (trimmed.startsWith('/auth/')) {
+    return `${base}${trimmed.slice('/auth'.length)}`
+  }
   return `${base}${trimmed.startsWith('/') ? trimmed : `/${trimmed}`}`
 }
 

@@ -17,7 +17,9 @@ const FALLBACK_DIRECT_IMAGE_MAX_BYTES = 24 * 1024 * 1024
 const ANIMATED_GIF_DIRECT_MAX_BYTES = 4 * 1024 * 1024
 const FFPROBE_TIMEOUT_MS = 10_000
 const IMAGE_THUMB_TIMEOUT_MS = 10_000
-const VIDEO_STORYBOARD_TIMEOUT_MS = 25_000
+const FRAME_EXTRACT_TIMEOUT_MS = 12_000
+const STITCH_TIMEOUT_MS = 10_000
+const HIGH_RES_PIXEL_THRESHOLD = 3_700_000
 const SUBPROCESS_MAX_BUFFER = 2 * 1024 * 1024
 
 const RASTER_THUMB_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp', '.tif', '.tiff'])
@@ -342,6 +344,8 @@ export class MediaPreviewService {
                 '-loglevel',
                 'error',
                 '-y',
+                '-threads',
+                '2',
                 '-i',
                 absPath,
                 '-an',
@@ -376,7 +380,7 @@ export class MediaPreviewService {
     })
   }
 
-  private async probeVideo(absPath: string): Promise<{ duration: number | null; tileW: number; tileH: number } | null> {
+  private async probeVideo(absPath: string): Promise<{ duration: number | null; tileW: number; tileH: number; sourceW: number; sourceH: number } | null> {
     const ffprobe = this.ffprobeBin()
     if (!(await this.hasBinary(ffprobe))) return null
     try {
@@ -436,9 +440,63 @@ export class MediaPreviewService {
         tileW = normalizeEvenDim(width * scale, 2)
         tileH = normalizeEvenDim(height * scale, 2)
       }
-      return { duration, tileW, tileH }
+      const sourceW = Number.isFinite(width) && width > 0 ? Math.round(width) : tileW
+      const sourceH = Number.isFinite(height) && height > 0 ? Math.round(height) : tileH
+      return { duration, tileW, tileH, sourceW, sourceH }
     } catch {
       return null
+    }
+  }
+
+  private async extractSingleStoryboardFrame(
+    ffmpeg: string,
+    absPath: string,
+    timestamp: number,
+    tileW: number,
+    tileH: number,
+    threads: number,
+    framePath: string,
+  ): Promise<boolean> {
+    try {
+      await this.withSubprocessSlot(() =>
+        execFileAsync(
+          ffmpeg,
+          [
+            '-nostdin',
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-y',
+            '-threads',
+            String(threads),
+            '-ss',
+            timestamp.toFixed(3),
+            '-noaccurate_seek',
+            '-i',
+            absPath,
+            '-an',
+            '-sn',
+            '-dn',
+            '-frames:v',
+            '1',
+            '-vf',
+            `scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=#141210,setsar=1`,
+            '-q:v',
+            '5',
+            '-f',
+            'image2',
+            framePath,
+          ],
+          {
+            timeout: FRAME_EXTRACT_TIMEOUT_MS,
+            killSignal: 'SIGKILL',
+            maxBuffer: SUBPROCESS_MAX_BUFFER,
+          },
+        ),
+      )
+      return existsSync(framePath) && statSync(framePath).size > 0
+    } catch {
+      return false
     }
   }
 
@@ -448,57 +506,108 @@ export class MediaPreviewService {
     timestamps: number[],
     tileW: number,
     tileH: number,
+    sourceW: number,
+    sourceH: number,
     spritePath: string,
-  ): Promise<void> {
-    const inputArgs: string[] = []
-    const filterParts: string[] = []
-    for (let i = 0; i < timestamps.length; i += 1) {
-      inputArgs.push('-ss', timestamps[i].toFixed(3), '-noaccurate_seek', '-i', absPath)
-      filterParts.push(
-        `[${i}:v:0]scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=#141210,setsar=1[v${i}]`,
-      )
-    }
-    const filterGraph = timestamps.length > 1
-      ? `${filterParts.join(';')};${timestamps.map((_, i) => `[v${i}]`).join('')}hstack=inputs=${timestamps.length}[out]`
-      : filterParts[0].replace('[v0]', '[out]')
+  ): Promise<number[]> {
+    const highRes = sourceW * sourceH > HIGH_RES_PIXEL_THRESHOLD
+    const threads = highRes ? 1 : 2
+    const frameBatchConcurrency = highRes ? 1 : 2
+    const batchId = randomBytes(6).toString('hex')
+    const framePaths = timestamps.map((_, idx) => `${spritePath}.f${idx}.tmp.${batchId}.jpg`)
+    const extracted = new Array<boolean>(timestamps.length).fill(false)
 
-    await this.withSubprocessSlot(() =>
-      this.atomicWriteBytes(spritePath, async tmpPath => {
-        await execFileAsync(
-          ffmpeg,
-          [
-            '-nostdin',
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            '-y',
-            ...inputArgs,
-            '-filter_complex',
-            filterGraph,
-            '-map',
-            '[out]',
-            '-an',
-            '-sn',
-            '-dn',
-            '-frames:v',
-            '1',
-            '-q:v',
-            '5',
-            '-f',
-            'image2',
-            tmpPath,
-          ],
-          {
-            timeout: VIDEO_STORYBOARD_TIMEOUT_MS,
-            killSignal: 'SIGKILL',
-            maxBuffer: SUBPROCESS_MAX_BUFFER,
-          },
-        )
-        if (!existsSync(tmpPath) || statSync(tmpPath).size <= 0) {
-          throw new Error('empty storyboard output')
+    try {
+      let cursor = 0
+      const workerCount = Math.min(frameBatchConcurrency, timestamps.length)
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < timestamps.length) {
+            const idx = cursor
+            cursor += 1
+            extracted[idx] = await this.extractSingleStoryboardFrame(
+              ffmpeg,
+              absPath,
+              timestamps[idx],
+              tileW,
+              tileH,
+              threads,
+              framePaths[idx],
+            )
+          }
+        }),
+      )
+
+      const succeededFrames: string[] = []
+      const succeededTimestamps: number[] = []
+      for (let i = 0; i < timestamps.length; i += 1) {
+        if (extracted[i]) {
+          succeededFrames.push(framePaths[i])
+          succeededTimestamps.push(timestamps[i])
         }
-      }),
-    )
+      }
+
+      if (succeededFrames.length === 0) {
+        throw new Error('empty storyboard output')
+      }
+
+      if (succeededFrames.length === 1) {
+        renameSync(succeededFrames[0], spritePath)
+        return succeededTimestamps
+      }
+
+      const stitchInputs: string[] = []
+      const stitchLabels: string[] = []
+      for (let i = 0; i < succeededFrames.length; i += 1) {
+        stitchInputs.push('-i', succeededFrames[i])
+        stitchLabels.push(`[${i}:v:0]`)
+      }
+      const filterGraph = `${stitchLabels.join('')}hstack=inputs=${succeededFrames.length}[out]`
+
+      await this.withSubprocessSlot(() =>
+        this.atomicWriteBytes(spritePath, async tmpPath => {
+          await execFileAsync(
+            ffmpeg,
+            [
+              '-nostdin',
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-y',
+              '-threads',
+              '1',
+              ...stitchInputs,
+              '-filter_complex',
+              filterGraph,
+              '-map',
+              '[out]',
+              '-frames:v',
+              '1',
+              '-q:v',
+              '5',
+              '-f',
+              'image2',
+              tmpPath,
+            ],
+            {
+              timeout: STITCH_TIMEOUT_MS,
+              killSignal: 'SIGKILL',
+              maxBuffer: SUBPROCESS_MAX_BUFFER,
+            },
+          )
+          if (!existsSync(tmpPath) || statSync(tmpPath).size <= 0) {
+            throw new Error('empty storyboard output')
+          }
+        }),
+      )
+      return succeededTimestamps
+    } finally {
+      for (const fp of framePaths) {
+        if (existsSync(fp)) {
+          try { unlinkSync(fp) } catch { /* ignore */ }
+        }
+      }
+    }
   }
 
   private async ensureStoryboardArtifacts(
@@ -556,17 +665,34 @@ export class MediaPreviewService {
       let timestamps = probe.duration != null ? computeStoryboardTimestamps(probe.duration) : [0]
       let generated = false
       try {
-        await this.runStoryboardFfmpeg(ffmpeg, absPath, timestamps, probe.tileW, probe.tileH, spritePath)
-        generated = true
+        timestamps = await this.runStoryboardFfmpeg(
+          ffmpeg,
+          absPath,
+          timestamps,
+          probe.tileW,
+          probe.tileH,
+          probe.sourceW,
+          probe.sourceH,
+          spritePath,
+        )
+        generated = timestamps.length > 0
       } catch {
         const singleSeek = probe.duration != null ? Math.round(Math.min(1, Math.max(0, probe.duration * 0.1)) * 1000) / 1000 : 0
         const fallbacks = singleSeek > 0 ? [singleSeek, 0] : [0]
         for (const t of fallbacks) {
           try {
-            timestamps = [t]
-            await this.runStoryboardFfmpeg(ffmpeg, absPath, timestamps, probe.tileW, probe.tileH, spritePath)
-            generated = true
-            break
+            timestamps = await this.runStoryboardFfmpeg(
+              ffmpeg,
+              absPath,
+              [t],
+              probe.tileW,
+              probe.tileH,
+              probe.sourceW,
+              probe.sourceH,
+              spritePath,
+            )
+            generated = timestamps.length > 0
+            if (generated) break
           } catch {
             // Try the next safe fallback timestamp.
           }
@@ -590,7 +716,11 @@ export class MediaPreviewService {
     })
   }
 
-  async getVideoStoryboard(filePath: string, requestedName: string): Promise<VideoStoryboardManifest> {
+  async getVideoStoryboard(
+    filePath: string,
+    requestedName: string,
+    buildSpritePath?: (token: string) => string,
+  ): Promise<VideoStoryboardManifest> {
     const result = await this.ensureStoryboardArtifacts(filePath)
     if (!result) {
       return {
@@ -605,6 +735,9 @@ export class MediaPreviewService {
     }
     const canonical = this.canonicalPathFor(filePath)
     const token = this.signPreviewToken('sprite', canonical)
+    const spritePath = buildSpritePath
+      ? buildSpritePath(token)
+      : `/preview/storyboard/${encodeURIComponent(requestedName)}/sprite?pt=${encodeURIComponent(token)}`
     return {
       supported: true,
       duration: result.metadata.duration,
@@ -612,7 +745,7 @@ export class MediaPreviewService {
       frame_width: result.metadata.frame_width,
       frame_height: result.metadata.frame_height,
       timestamps: result.metadata.timestamps,
-      sprite_path: `/preview/storyboard/${encodeURIComponent(requestedName)}/sprite?pt=${encodeURIComponent(token)}`,
+      sprite_path: spritePath,
     }
   }
 

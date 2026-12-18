@@ -22,15 +22,19 @@ import {
   adminUpdateUser,
   adminUpdateWebhook,
   adminUploadContentUrl,
+  adminUploadStoryboardUrl,
+  adminUploadStreamUrl,
+  adminUploadThumbUrl,
   adminUploads,
   displayUploaderName,
-  fileUrl,
   formatBytes,
   formatTimestamp,
+  getAuthJwt,
   getAuthUsername,
   isOnline,
   publicDownloadUrl,
   publicPreviewUrl,
+  resolveAdminPreviewPath,
   type AdminAuditEntry,
   type AdminDashboard,
   type AdminRegistrationToken,
@@ -39,6 +43,7 @@ import {
   type AdminUser,
   type AdminWebhook,
   type PasteFile,
+  type VideoStoryboardManifest,
   type WebhookDelivery,
   type WebhookFailureSummary,
 } from '../lib/api'
@@ -53,7 +58,7 @@ import StatusBadge, { type StatusVariant } from '../components/StatusBadge.vue'
 import { loadAdminScope, peekAdminScope, refreshAdminScopes, updateCachedAdminUploads, type AdminDataSnapshot, type AdminScope } from '../lib/adminData'
 import { applyAccent, applyLogo, DEFAULT_ACCENT, effectiveLogo, normalizeHex, presetInnerSvg, type BrandingLogo } from '../lib/branding'
 import { useDialogFocusTrap } from '../lib/dialogFocus'
-import { HOVER_PREVIEW_MAX_BYTES } from '../lib/filePayload'
+import { computeStoryboardTimestamps, formatMediaTime, prefersReducedMotion, supportsDesktopHover } from '../lib/mediaPreview'
 import { usePublicSettings } from '../lib/publicSettings'
 import { useShortcuts } from '../lib/shortcuts'
 import { useNotificationStore } from '../stores/notifications'
@@ -66,7 +71,13 @@ type AdminTab = typeof tabs[number]
 
 const ADMIN_UPLOAD_REFRESH_MS = 20_000
 const VISIBILITY_REFRESH_COOLDOWN_MS = 30_000
-const HOVER_PREVIEW_DELAY_MS = 200
+const HOVER_PREVIEW_DELAY_MS = 160
+const HOVER_FRAME_CYCLE_MS = 750
+const HOVER_STAGE_WIDTH = 248
+const HOVER_STAGE_HEIGHT = 148
+const ADMIN_THUMB_CACHE_MAX = 40
+const ADMIN_STORYBOARD_CACHE_MAX = 30
+const STORYBOARD_NEGATIVE_TTL_MS = 60_000
 const DEFAULT_WEBHOOK_EVENTS = 'file.uploaded,file.deleted'
 
 type ConfirmationRequest = {
@@ -81,8 +92,19 @@ type ConfirmationRequest = {
 
 type UploadHoverPreview = {
   upload: AdminUpload
+  mode: 'loading' | 'image' | 'storyboard' | 'video-fallback'
+  url: string
+  ownsUrl: boolean
+  name: string
+  sizeLabel: string
   x: number
   y: number
+  duration: number | null
+  frameCount: number
+  frameIndex: number
+  frameWidth: number
+  frameHeight: number
+  timestamps: number[]
 }
 
 function tabToScope(target: AdminTab): AdminScope {
@@ -224,10 +246,17 @@ const usersTableScroll = ref<HTMLElement | null>(null)
 const uploadsTableScroll = ref<HTMLElement | null>(null)
 const previewUpload = ref<AdminUpload | null>(null)
 const hoverUploadPreview = ref<UploadHoverPreview | null>(null)
-const hoverImageLoading = ref(false)
+const hoverUploadVideoRef = ref<HTMLVideoElement | null>(null)
 let hoverShowTimer: ReturnType<typeof setTimeout> | null = null
-const uploadHoverEnabled = typeof window !== 'undefined'
-  && window.matchMedia('(hover: hover) and (pointer: fine)').matches
+let hoverCycleTimer: ReturnType<typeof setInterval> | null = null
+let hoverAbortController: AbortController | null = null
+let hoverToken = 0
+let hoverClientX = 0
+let hoverClientY = 0
+let lastPointerType = 'mouse'
+let isUnmounted = false
+const adminHoverThumbCache = new Map<string, string>()
+const adminHoverStoryboardCache = new Map<string, { manifest: VideoStoryboardManifest; spriteUrl: string | null; cachedAt: number }>()
 
 let refreshSequence = 0
 let uploadsRefreshSequence = 0
@@ -841,41 +870,518 @@ function openUploadPreview(upload: AdminUpload) {
   previewUpload.value = upload
 }
 
+const IMAGE_EXT_RE = /\.(jpe?g|png|gif|webp|avif|svg|bmp|tiff?|ico)(?:\.\d{6,})?$/i
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|avi|mkv|ogv|m4v|3gp)(?:\.\d{6,})?$/i
+
 function isImageUpload(upload: AdminUpload): boolean {
   return (upload.content_type ?? '').toLowerCase().startsWith('image/')
-    || /\.(jpe?g|png|gif|webp|avif|svg|bmp|tiff?|ico)(?:\.\d{6,})?$/i.test(uploadFileName(upload))
+    || IMAGE_EXT_RE.test(uploadDisplayName(upload))
+    || IMAGE_EXT_RE.test(uploadFileName(upload))
 }
 
-function uploadHoverPosition(event: MouseEvent): { x: number; y: number } {
-  const cardWidth = 232
-  const cardHeight = 220
-  const gutter = 16
-  const x = Math.max(gutter, Math.min(event.clientX + 18, window.innerWidth - cardWidth - gutter))
-  const preferredTop = event.clientY + 18
-  const y = preferredTop + cardHeight <= window.innerHeight - gutter
-    ? preferredTop
-    : Math.max(gutter, Math.min(event.clientY - cardHeight - 12, window.innerHeight - cardHeight - gutter))
+function isVideoUpload(upload: AdminUpload): boolean {
+  return (upload.content_type ?? '').toLowerCase().startsWith('video/')
+    || VIDEO_EXT_RE.test(uploadDisplayName(upload))
+    || VIDEO_EXT_RE.test(uploadFileName(upload))
+}
+
+function adminHoverKind(upload: AdminUpload): 'image' | 'video' | 'none' {
+  if (isImageUpload(upload)) return 'image'
+  if (isVideoUpload(upload)) return 'video'
+  return 'none'
+}
+
+function adminAuthHeaders(): Record<string, string> {
+  const jwt = getAuthJwt().trim()
+  return jwt ? { Authorization: `Bearer ${jwt}` } : {}
+}
+
+function isAbortError(value: unknown): boolean {
+  return (value instanceof DOMException && value.name === 'AbortError')
+    || (typeof value === 'object' && value !== null && 'name' in value && (value as { name?: unknown }).name === 'AbortError')
+}
+
+function revokeBlobUrl(url: string | null | undefined) {
+  if (url && url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(url)
+  }
+}
+
+function clearUploadHoverObjectUrl(state: { ownsUrl: boolean; url: string } | null) {
+  if (state?.ownsUrl) revokeBlobUrl(state.url)
+}
+
+function getCachedAdminThumb(path: string): string | undefined {
+  const url = adminHoverThumbCache.get(path)
+  if (!url) return undefined
+  adminHoverThumbCache.delete(path)
+  adminHoverThumbCache.set(path, url)
+  return url
+}
+
+function setCachedAdminThumb(path: string, url: string) {
+  const existing = adminHoverThumbCache.get(path)
+  if (existing) {
+    adminHoverThumbCache.delete(path)
+    if (existing !== url) revokeBlobUrl(existing)
+  }
+  while (adminHoverThumbCache.size >= ADMIN_THUMB_CACHE_MAX) {
+    const oldestKey = adminHoverThumbCache.keys().next().value
+    if (oldestKey === undefined) break
+    const oldestUrl = adminHoverThumbCache.get(oldestKey)
+    adminHoverThumbCache.delete(oldestKey)
+    revokeBlobUrl(oldestUrl)
+  }
+  adminHoverThumbCache.set(path, url)
+}
+
+function getCachedAdminStoryboard(path: string) {
+  const entry = adminHoverStoryboardCache.get(path)
+  if (!entry) return undefined
+  if (!entry.manifest.supported && Date.now() - entry.cachedAt >= STORYBOARD_NEGATIVE_TTL_MS) {
+    adminHoverStoryboardCache.delete(path)
+    revokeBlobUrl(entry.spriteUrl)
+    return undefined
+  }
+  adminHoverStoryboardCache.delete(path)
+  adminHoverStoryboardCache.set(path, entry)
+  return entry
+}
+
+function setCachedAdminStoryboard(path: string, manifest: VideoStoryboardManifest, spriteUrl: string | null) {
+  const existing = adminHoverStoryboardCache.get(path)
+  if (existing) {
+    adminHoverStoryboardCache.delete(path)
+    if (existing.spriteUrl !== spriteUrl) revokeBlobUrl(existing.spriteUrl)
+  }
+  while (adminHoverStoryboardCache.size >= ADMIN_STORYBOARD_CACHE_MAX) {
+    const oldestKey = adminHoverStoryboardCache.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = adminHoverStoryboardCache.get(oldestKey)
+    adminHoverStoryboardCache.delete(oldestKey)
+    revokeBlobUrl(oldest?.spriteUrl)
+  }
+  adminHoverStoryboardCache.set(path, { manifest, spriteUrl, cachedAt: Date.now() })
+}
+
+function clearAdminHoverCacheEntry(path: string) {
+  const thumb = adminHoverThumbCache.get(path)
+  if (thumb) {
+    adminHoverThumbCache.delete(path)
+    revokeBlobUrl(thumb)
+  }
+  const board = adminHoverStoryboardCache.get(path)
+  if (board) {
+    adminHoverStoryboardCache.delete(path)
+    revokeBlobUrl(board.spriteUrl)
+  }
+}
+
+function clearAllAdminHoverCaches() {
+  for (const url of adminHoverThumbCache.values()) revokeBlobUrl(url)
+  adminHoverThumbCache.clear()
+  for (const entry of adminHoverStoryboardCache.values()) revokeBlobUrl(entry.spriteUrl)
+  adminHoverStoryboardCache.clear()
+}
+
+function uploadHoverPosition(clientX: number, clientY: number): { x: number; y: number } {
+  if (typeof window === 'undefined') return { x: clientX, y: clientY }
+  const cardWidth = 264
+  const cardHeight = 224
+  const gutter = 12
+  const offset = 18
+  const preferredX = clientX + offset
+  const x = preferredX + cardWidth <= window.innerWidth - gutter
+    ? preferredX
+    : Math.max(gutter, Math.min(clientX - cardWidth - 12, window.innerWidth - cardWidth - gutter))
+  const preferredY = clientY + offset
+  const y = preferredY + cardHeight <= window.innerHeight - gutter
+    ? preferredY
+    : Math.max(gutter, Math.min(clientY - cardHeight - 12, window.innerHeight - cardHeight - gutter))
   return { x, y }
 }
 
-function showUploadHover(upload: AdminUpload, event: MouseEvent) {
-  if (!uploadHoverEnabled || !isImageUpload(upload) || upload.size_bytes > HOVER_PREVIEW_MAX_BYTES) return
-  if (hoverShowTimer) clearTimeout(hoverShowTimer)
-  const coords = uploadHoverPosition(event)
-  hoverShowTimer = setTimeout(() => {
-    hoverShowTimer = null
-    hoverImageLoading.value = true
-    hoverUploadPreview.value = {
+const adminHoverFrameViewportStyle = computed<Record<string, string>>(() => {
+  const hp = hoverUploadPreview.value
+  if (!hp || hp.mode !== 'storyboard' || hp.frameWidth <= 0 || hp.frameHeight <= 0) {
+    return { width: `${HOVER_STAGE_WIDTH}px`, height: `${HOVER_STAGE_HEIGHT}px` }
+  }
+  const scale = Math.min(HOVER_STAGE_WIDTH / hp.frameWidth, HOVER_STAGE_HEIGHT / hp.frameHeight)
+  const width = Math.max(48, Math.round(hp.frameWidth * scale))
+  const height = Math.max(36, Math.round(hp.frameHeight * scale))
+  return { width: `${width}px`, height: `${height}px` }
+})
+
+const adminHoverActiveTimeLabel = computed(() => {
+  const hp = hoverUploadPreview.value
+  if (!hp || hp.frameCount <= 0) return ''
+  const currentTs = hp.timestamps[hp.frameIndex]
+  const currentLabel = formatMediaTime(currentTs)
+  const totalLabel = formatMediaTime(hp.duration)
+  if (currentLabel && totalLabel) return `${currentLabel} / ${totalLabel}`
+  return totalLabel || currentLabel
+})
+
+function stopUploadHoverCycle() {
+  if (hoverCycleTimer) {
+    clearInterval(hoverCycleTimer)
+    hoverCycleTimer = null
+  }
+}
+
+function startUploadHoverCycle() {
+  stopUploadHoverCycle()
+  const hp = hoverUploadPreview.value
+  if (!hp || hp.frameCount <= 1 || prefersReducedMotion()) return
+  hoverCycleTimer = setInterval(() => {
+    const current = hoverUploadPreview.value
+    if (!current || current.frameCount <= 1) {
+      stopUploadHoverCycle()
+      return
+    }
+    const nextIndex = (current.frameIndex + 1) % current.frameCount
+    current.frameIndex = nextIndex
+    if (current.mode === 'video-fallback' && hoverUploadVideoRef.value) {
+      const targetTs = current.timestamps[nextIndex]
+      if (typeof targetTs === 'number' && Number.isFinite(targetTs) && hoverUploadVideoRef.value.readyState >= 1) {
+        try {
+          hoverUploadVideoRef.value.currentTime = targetTs
+        } catch {
+          // Ignore transient seek errors on partially buffered metadata.
+        }
+      }
+    }
+  }, HOVER_FRAME_CYCLE_MS)
+}
+
+function onAdminHoverVideoMetadata() {
+  const video = hoverUploadVideoRef.value
+  const hp = hoverUploadPreview.value
+  if (!video || !hp || hp.mode !== 'video-fallback') return
+  const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null
+  if (dur === null) return
+  const stamps = computeStoryboardTimestamps(dur)
+  hp.duration = dur
+  hp.timestamps = stamps
+  hp.frameCount = stamps.length
+  hp.frameIndex = 0
+  if (typeof stamps[0] === 'number' && stamps[0] > 0) {
+    try {
+      video.currentTime = stamps[0]
+    } catch {
+      // Ignore initial seek failure before frame decode.
+    }
+  }
+  startUploadHoverCycle()
+}
+
+function onUploadRowPointerEnter(event: PointerEvent) {
+  if (event.pointerType) lastPointerType = event.pointerType
+  if (event.pointerType === 'touch') hideUploadHover()
+}
+
+function onUploadRowPointerMove(event: PointerEvent) {
+  if (event.pointerType) lastPointerType = event.pointerType
+  if (event.pointerType === 'touch') {
+    hideUploadHover()
+    return
+  }
+  moveUploadHover(event)
+}
+
+async function loadAdminImageHover(
+  upload: AdminUpload,
+  token: number,
+  coords: { x: number; y: number },
+  signal: AbortSignal,
+): Promise<UploadHoverPreview | null> {
+  const name = uploadDisplayName(upload)
+  const sizeLabel = formatBytes(upload.size_bytes)
+  const cached = getCachedAdminThumb(upload.path)
+  if (cached) {
+    return {
       upload,
+      mode: 'image',
+      url: cached,
+      ownsUrl: false,
+      name,
+      sizeLabel,
       x: coords.x,
       y: coords.y,
+      duration: null,
+      frameCount: 1,
+      frameIndex: 0,
+      frameWidth: 0,
+      frameHeight: 0,
+      timestamps: [],
+    }
+  }
+
+  const headers = adminAuthHeaders()
+  const ext = name.slice(name.lastIndexOf('.')).toLowerCase()
+  const targetUrl = ext === '.svg' || ext === '.ico'
+    ? adminUploadContentUrl(upload.path)
+    : adminUploadThumbUrl(upload.path)
+
+  const response = await fetch(targetUrl, { cache: 'no-store', headers, signal })
+  if (token !== hoverToken || isUnmounted) return null
+  if (response.ok) {
+    const blob = await response.blob()
+    if (token !== hoverToken || isUnmounted) return null
+    if (blob.size > 0) {
+      const objectUrl = URL.createObjectURL(blob)
+      setCachedAdminThumb(upload.path, objectUrl)
+      return {
+        upload,
+        mode: 'image',
+        url: objectUrl,
+        ownsUrl: false,
+        name,
+        sizeLabel,
+        x: coords.x,
+        y: coords.y,
+        duration: null,
+        frameCount: 1,
+        frameIndex: 0,
+        frameWidth: 0,
+        frameHeight: 0,
+        timestamps: [],
+      }
+    }
+  }
+  return null
+}
+
+async function loadAdminVideoHover(
+  upload: AdminUpload,
+  token: number,
+  coords: { x: number; y: number },
+  signal: AbortSignal,
+): Promise<UploadHoverPreview | null> {
+  const name = uploadDisplayName(upload)
+  const sizeLabel = formatBytes(upload.size_bytes)
+  const cachedBoard = getCachedAdminStoryboard(upload.path)
+  if (cachedBoard) {
+    if (cachedBoard.manifest.supported && cachedBoard.manifest.frame_count > 0 && cachedBoard.spriteUrl) {
+      return {
+        upload,
+        mode: 'storyboard',
+        url: cachedBoard.spriteUrl,
+        ownsUrl: false,
+        name,
+        sizeLabel,
+        x: coords.x,
+        y: coords.y,
+        duration: cachedBoard.manifest.duration,
+        frameCount: cachedBoard.manifest.frame_count,
+        frameIndex: 0,
+        frameWidth: cachedBoard.manifest.frame_width,
+        frameHeight: cachedBoard.manifest.frame_height,
+        timestamps: cachedBoard.manifest.timestamps,
+      }
+    }
+    const streamUrl = await adminUploadStreamUrl(upload.path)
+    if (token !== hoverToken || isUnmounted) return null
+    return {
+      upload,
+      mode: 'video-fallback',
+      url: streamUrl,
+      ownsUrl: false,
+      name,
+      sizeLabel,
+      x: coords.x,
+      y: coords.y,
+      duration: null,
+      frameCount: 0,
+      frameIndex: 0,
+      frameWidth: 0,
+      frameHeight: 0,
+      timestamps: [],
+    }
+  }
+
+  const headers = adminAuthHeaders()
+  try {
+    const manifestResp = await fetch(adminUploadStoryboardUrl(upload.path), { cache: 'no-store', headers, signal })
+    if (manifestResp.ok) {
+      const manifest = await manifestResp.json() as VideoStoryboardManifest
+      if (token !== hoverToken || isUnmounted) return null
+      if (manifest.supported && manifest.frame_count > 0 && manifest.sprite_path) {
+        const spriteResp = await fetch(resolveAdminPreviewPath(manifest.sprite_path), { cache: 'no-store', headers, signal })
+        if (spriteResp.ok) {
+          const spriteBlob = await spriteResp.blob()
+          if (token !== hoverToken || isUnmounted) return null
+          if (spriteBlob.size > 0) {
+            const spriteUrl = URL.createObjectURL(spriteBlob)
+            setCachedAdminStoryboard(upload.path, manifest, spriteUrl)
+            return {
+              upload,
+              mode: 'storyboard',
+              url: spriteUrl,
+              ownsUrl: false,
+              name,
+              sizeLabel,
+              x: coords.x,
+              y: coords.y,
+              duration: manifest.duration,
+              frameCount: manifest.frame_count,
+              frameIndex: 0,
+              frameWidth: manifest.frame_width,
+              frameHeight: manifest.frame_height,
+              timestamps: manifest.timestamps,
+            }
+          }
+        }
+      } else if (!manifest.supported) {
+        setCachedAdminStoryboard(upload.path, manifest, null)
+      }
+    }
+  } catch (err) {
+    if (isAbortError(err)) throw err
+  }
+
+  const streamUrl = await adminUploadStreamUrl(upload.path)
+  if (token !== hoverToken || isUnmounted) return null
+  return {
+    upload,
+    mode: 'video-fallback',
+    url: streamUrl,
+    ownsUrl: false,
+    name,
+    sizeLabel,
+    x: coords.x,
+    y: coords.y,
+    duration: null,
+    frameCount: 0,
+    frameIndex: 0,
+    frameWidth: 0,
+    frameHeight: 0,
+    timestamps: [],
+  }
+}
+
+function showUploadHover(upload: AdminUpload, event: MouseEvent) {
+  if (!supportsDesktopHover() || lastPointerType === 'touch') return
+  if (hoverShowTimer) {
+    clearTimeout(hoverShowTimer)
+    hoverShowTimer = null
+  }
+  stopUploadHoverCycle()
+  hoverAbortController?.abort()
+  hoverAbortController = null
+  hoverToken += 1
+  clearUploadHoverObjectUrl(hoverUploadPreview.value)
+  hoverUploadPreview.value = null
+
+  if (isEncryptedUpload(upload)) return
+  const kind = adminHoverKind(upload)
+  if (kind === 'none') return
+
+  hoverClientX = event.clientX
+  hoverClientY = event.clientY
+  const token = ++hoverToken
+
+  hoverShowTimer = setTimeout(async () => {
+    hoverShowTimer = null
+    if (token !== hoverToken || isUnmounted) return
+
+    const coords = uploadHoverPosition(hoverClientX, hoverClientY)
+    if (kind === 'image') {
+      const cached = getCachedAdminThumb(upload.path)
+      if (cached) {
+        hoverUploadPreview.value = {
+          upload,
+          mode: 'image',
+          url: cached,
+          ownsUrl: false,
+          name: uploadDisplayName(upload),
+          sizeLabel: formatBytes(upload.size_bytes),
+          x: coords.x,
+          y: coords.y,
+          duration: null,
+          frameCount: 1,
+          frameIndex: 0,
+          frameWidth: 0,
+          frameHeight: 0,
+          timestamps: [],
+        }
+        return
+      }
+    } else {
+      const cachedBoard = getCachedAdminStoryboard(upload.path)
+      if (cachedBoard?.manifest.supported && cachedBoard.manifest.frame_count > 0 && cachedBoard.spriteUrl) {
+        hoverUploadPreview.value = {
+          upload,
+          mode: 'storyboard',
+          url: cachedBoard.spriteUrl,
+          ownsUrl: false,
+          name: uploadDisplayName(upload),
+          sizeLabel: formatBytes(upload.size_bytes),
+          x: coords.x,
+          y: coords.y,
+          duration: cachedBoard.manifest.duration,
+          frameCount: cachedBoard.manifest.frame_count,
+          frameIndex: 0,
+          frameWidth: cachedBoard.manifest.frame_width,
+          frameHeight: cachedBoard.manifest.frame_height,
+          timestamps: cachedBoard.manifest.timestamps,
+        }
+        startUploadHoverCycle()
+        return
+      }
+    }
+
+    const controller = new AbortController()
+    hoverAbortController = controller
+    hoverUploadPreview.value = {
+      upload,
+      mode: 'loading',
+      url: '',
+      ownsUrl: false,
+      name: uploadDisplayName(upload),
+      sizeLabel: formatBytes(upload.size_bytes),
+      x: coords.x,
+      y: coords.y,
+      duration: null,
+      frameCount: 0,
+      frameIndex: 0,
+      frameWidth: 0,
+      frameHeight: 0,
+      timestamps: [],
+    }
+    try {
+      const next = kind === 'image'
+        ? await loadAdminImageHover(upload, token, coords, controller.signal)
+        : await loadAdminVideoHover(upload, token, coords, controller.signal)
+      if (!next || token !== hoverToken || isUnmounted) {
+        clearUploadHoverObjectUrl(next)
+        return
+      }
+      const latest = uploadHoverPosition(hoverClientX, hoverClientY)
+      next.x = latest.x
+      next.y = latest.y
+      clearUploadHoverObjectUrl(hoverUploadPreview.value)
+      hoverUploadPreview.value = next
+      if (next.mode === 'storyboard' && next.frameCount > 1) {
+        startUploadHoverCycle()
+      }
+    } catch (err) {
+      if (isAbortError(err)) return
+      if (token === hoverToken) {
+        clearUploadHoverObjectUrl(hoverUploadPreview.value)
+        hoverUploadPreview.value = null
+      }
+    } finally {
+      if (hoverAbortController === controller) hoverAbortController = null
     }
   }, HOVER_PREVIEW_DELAY_MS)
 }
 
 function moveUploadHover(event: MouseEvent) {
+  hoverClientX = event.clientX
+  hoverClientY = event.clientY
   if (!hoverUploadPreview.value) return
-  const { x, y } = uploadHoverPosition(event)
+  const { x, y } = uploadHoverPosition(event.clientX, event.clientY)
   hoverUploadPreview.value.x = x
   hoverUploadPreview.value.y = y
 }
@@ -885,8 +1391,12 @@ function hideUploadHover() {
     clearTimeout(hoverShowTimer)
     hoverShowTimer = null
   }
+  stopUploadHoverCycle()
+  hoverAbortController?.abort()
+  hoverAbortController = null
+  hoverToken += 1
+  clearUploadHoverObjectUrl(hoverUploadPreview.value)
   hoverUploadPreview.value = null
-  hoverImageLoading.value = false
 }
 
 function closeUploadPreview() {
@@ -1156,6 +1666,7 @@ async function deleteUploadWithConfirmation(upload: AdminUpload) {
     scopes: affectedScopes(['uploads', 'overview', 'users', 'audit']),
     work: async () => {
       await adminDeleteUpload(path)
+      clearAdminHoverCacheEntry(path)
       uploads.value = uploads.value.filter((item) => item.path !== path)
     },
   })
@@ -1298,6 +1809,7 @@ async function deleteAdminUploads(paths: string[], success: string) {
     scopes: affectedScopes(['uploads', 'overview', 'users', 'audit']),
     work: async () => {
       await adminBulkDeleteUploads(paths, 'PURGE UPLOADS')
+      for (const path of paths) clearAdminHoverCacheEntry(path)
       uploads.value = uploads.value.filter((upload) => !paths.includes(upload.path))
       clearUploadSelection()
     },
@@ -1314,6 +1826,9 @@ function requestPurgeExpired() {
     scopes: affectedScopes(['uploads', 'overview', 'users', 'audit']),
     work: async () => {
       await adminPurgeExpired('PURGE EXPIRED')
+      for (const upload of uploads.value) {
+        if (upload.expired) clearAdminHoverCacheEntry(upload.path)
+      }
       uploads.value = uploads.value.filter((upload) => !upload.expired)
     },
   })
@@ -1476,6 +1991,7 @@ function repositionFloatingMenus() {
 watch(tab, async (nextTab) => {
   closeUserRowMenu()
   closeUploadRowMenu()
+  hideUploadHover()
   uploadsActionsOpen.value = false
   error.value = ''
   await nextTick()
@@ -1497,6 +2013,9 @@ watch(pagedUsers, (nextUsers) => {
 
 watch(pagedUploads, (nextUploads) => {
   if (uploadRowMenuOpen.value && !nextUploads.some((upload) => upload.path === uploadRowMenuOpen.value)) closeUploadRowMenu()
+  if (hoverUploadPreview.value && !nextUploads.some((upload) => upload.path === hoverUploadPreview.value?.upload.path)) {
+    hideUploadHover()
+  }
 })
 
 onMounted(() => {
@@ -1525,6 +2044,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  hideUploadHover()
+  clearAllAdminHoverCaches()
   document.removeEventListener('visibilitychange', refreshAdminWhenVisible)
   document.removeEventListener('pointerdown', closeUploadMenusOnOutsidePointer)
   window.removeEventListener('blur', hideUploadHover)
@@ -1539,7 +2061,6 @@ onBeforeUnmount(() => {
   }
   if (copiedUploadTimer) clearTimeout(copiedUploadTimer)
   if (searchIndicatorTimer) clearTimeout(searchIndicatorTimer)
-  if (hoverShowTimer) clearTimeout(hoverShowTimer)
 })
 </script>
 
@@ -2112,7 +2633,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <div ref="uploadsTableScroll" class="table-scroll table-surface uploads-table-scroll">
+                <div ref="uploadsTableScroll" class="table-scroll table-surface uploads-table-scroll" @mouseleave="hideUploadHover">
                   <table class="file-table admin-table uploads-table">
                     <thead>
                       <tr>
@@ -2135,14 +2656,22 @@ onBeforeUnmount(() => {
                       </tr>
                     </thead>
                     <tbody>
-                      <tr v-for="upload in pagedUploads" :key="upload.path">
+                      <tr
+                        v-for="upload in pagedUploads"
+                        :key="upload.path"
+                        @pointerenter="onUploadRowPointerEnter"
+                        @pointermove="onUploadRowPointerMove"
+                        @mouseenter="showUploadHover(upload, $event)"
+                        @mousemove="moveUploadHover"
+                        @mouseleave="hideUploadHover"
+                      >
                         <td class="select-col"><input type="checkbox" :checked="selectedUploads.has(upload.path)" :aria-label="`Select ${upload.path}`" @change="toggleSelection(upload.path, ($event.target as HTMLInputElement).checked)" /></td>
                         <td class="upload-name-cell">
                           <span class="upload-file-icon" aria-hidden="true">
                             <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>
                           </span>
                           <button class="upload-name-link" type="button" :aria-label="uploadDisplayName(upload)" :title="uploadDisplayName(upload)" @click="openUploadPreview(upload)">
-                            <span class="upload-filename-base" @mouseenter="showUploadHover(upload, $event)" @mousemove="moveUploadHover" @mouseleave="hideUploadHover">{{ splitUploadDisplayName(upload).base }}</span>
+                            <span class="upload-filename-base">{{ splitUploadDisplayName(upload).base }}</span>
                             <span v-if="splitUploadDisplayName(upload).ext" class="upload-filename-ext">{{ splitUploadDisplayName(upload).ext }}</span>
                           </button>
                         </td>
@@ -2233,17 +2762,79 @@ onBeforeUnmount(() => {
               @download="downloadPreviewUpload"
             />
 
-            <div v-if="hoverUploadPreview" class="upload-hover-preview" :style="{ left: `${hoverUploadPreview.x}px`, top: `${hoverUploadPreview.y}px` }">
-              <img
-                :src="fileUrl(uploadFileName(hoverUploadPreview.upload))"
-                :alt="uploadDisplayName(hoverUploadPreview.upload)"
-                @load="hoverImageLoading = false"
-                @error="hoverImageLoading = false"
-              />
-              <div v-if="hoverImageLoading" class="upload-hover-status">
-                {{ isEncryptedUpload(hoverUploadPreview.upload) ? 'Decrypting…' : 'Loading preview…' }}
+            <div
+              v-if="hoverUploadPreview"
+              class="upload-hover-preview"
+              :data-hover-mode="hoverUploadPreview.mode"
+              :data-frame-index="hoverUploadPreview.frameIndex"
+              :data-frame-count="hoverUploadPreview.frameCount"
+              :style="{ left: `${hoverUploadPreview.x}px`, top: `${hoverUploadPreview.y}px` }"
+            >
+              <div class="hover-stage">
+                <div v-if="hoverUploadPreview.mode === 'loading'" class="hover-loading">
+                  <span class="loading-spinner" aria-hidden="true"></span>
+                  <span>Loading preview…</span>
+                </div>
+                <div
+                  v-else-if="hoverUploadPreview.mode === 'storyboard'"
+                  class="hover-storyboard-viewport"
+                  :style="adminHoverFrameViewportStyle"
+                >
+                  <img
+                    class="hover-storyboard-sprite"
+                    :src="hoverUploadPreview.url"
+                    :alt="hoverUploadPreview.name"
+                    :style="{
+                      width: `${hoverUploadPreview.frameCount * 100}%`,
+                      transform: `translate3d(-${(hoverUploadPreview.frameIndex / hoverUploadPreview.frameCount) * 100}%, 0, 0)`,
+                    }"
+                  />
+                </div>
+                <img
+                  v-else-if="hoverUploadPreview.mode === 'image'"
+                  class="hover-single-media"
+                  :src="hoverUploadPreview.url"
+                  :alt="hoverUploadPreview.name"
+                />
+                <video
+                  v-else
+                  ref="hoverUploadVideoRef"
+                  class="hover-single-media"
+                  :src="hoverUploadPreview.url"
+                  muted
+                  playsinline
+                  preload="metadata"
+                  @loadedmetadata="onAdminHoverVideoMetadata"
+                />
+                <div
+                  v-if="hoverUploadPreview.mode !== 'loading' && hoverUploadPreview.frameCount > 1"
+                  class="hover-progress-overlay"
+                  aria-hidden="true"
+                >
+                  <span v-if="adminHoverActiveTimeLabel" class="hover-time-badge">{{ adminHoverActiveTimeLabel }}</span>
+                  <div class="hover-progress-track">
+                    <span
+                      v-for="idx in hoverUploadPreview.frameCount"
+                      :key="idx"
+                      class="hover-progress-segment"
+                      :class="{
+                        active: idx - 1 === hoverUploadPreview.frameIndex,
+                        passed: idx - 1 < hoverUploadPreview.frameIndex,
+                      }"
+                    ></span>
+                  </div>
+                </div>
               </div>
-              <div class="upload-hover-name">{{ splitUploadDisplayName(hoverUploadPreview.upload).base }}</div>
+              <div class="hover-footer">
+                <div class="hover-name">{{ hoverUploadPreview.name }}</div>
+                <div class="hover-meta">
+                  <span>{{ hoverUploadPreview.sizeLabel }}</span>
+                  <template v-if="hoverUploadPreview.duration != null">
+                    <span aria-hidden="true">·</span>
+                    <span>{{ formatMediaTime(hoverUploadPreview.duration) }}</span>
+                  </template>
+                </div>
+              </div>
             </div>
 
             <form v-if="tab === 'Settings'" class="settings-page" @submit.prevent="saveSettings">
@@ -4392,36 +4983,136 @@ onBeforeUnmount(() => {
 .upload-hover-preview {
   position: fixed;
   z-index: 300;
-  width: 232px;
-  max-width: calc(100vw - 32px);
-  overflow: hidden;
-  padding: var(--space-2);
+  width: 264px;
+  max-width: calc(100vw - 24px);
+  padding: 7px;
   border: 1px solid var(--border2);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   background: var(--bg1);
-  box-shadow: 0 16px 40px color-mix(in srgb, var(--shadow) 88%, transparent);
+  box-shadow: var(--shadow-lg);
   pointer-events: none;
 }
-.upload-hover-preview img {
-  display: block;
-  width: 100%;
-  max-height: 150px;
+.hover-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 248px;
+  height: 148px;
+  overflow: hidden;
   border-radius: var(--radius-sm);
   background: var(--bg);
+}
+.hover-single-media {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 148px;
   object-fit: contain;
 }
-.upload-hover-status {
-  margin-top: var(--space-2);
-  color: var(--text3);
+.hover-storyboard-viewport {
+  position: relative;
+  overflow: hidden;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: var(--bg);
+}
+.hover-storyboard-sprite {
+  display: block;
+  height: 100%;
+  max-width: none;
+  object-fit: fill;
+  will-change: transform;
+}
+.hover-progress-overlay {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  left: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  pointer-events: none;
+}
+.hover-time-badge {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: rgba(15, 13, 12, 0.78);
+  color: #f5f2ed;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+.hover-progress-track {
+  display: flex;
+  width: 100%;
+  gap: 3px;
+}
+.hover-progress-segment {
+  flex: 1 1 0;
+  height: 3px;
+  border-radius: var(--radius-full);
+  background: rgba(255, 255, 255, 0.28);
+  transition: background 120ms var(--ease-out);
+}
+.hover-progress-segment.passed {
+  background: rgba(255, 255, 255, 0.65);
+}
+.hover-progress-segment.active {
+  background: var(--accent);
+}
+.hover-loading {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  width: 100%;
+  height: 100%;
+  color: var(--text2);
   font-size: var(--fs-xs);
 }
-.upload-hover-name {
+.loading-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-full);
+  border: 2px solid var(--border2);
+  border-top-color: var(--text2);
+  animation: spin 0.8s linear infinite;
+}
+.hover-footer {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-top: 7px;
+  padding: 0 2px 1px;
+}
+.hover-name {
+  min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
-  margin-top: var(--space-2);
-  color: var(--text2);
-  font-size: var(--fs-sm);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.hover-meta {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+@media (hover: none) and (any-hover: none) {
+  .upload-hover-preview {
+    display: none;
+  }
 }
 .upload-row-actions {
   min-width: 260px;
