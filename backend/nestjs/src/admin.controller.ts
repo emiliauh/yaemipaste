@@ -8,7 +8,7 @@ import { AuthService } from './auth.service.js'
 import { DatabaseService, nowSeconds } from './database.service.js'
 import { ConfigService } from './config.service.js'
 import { apiError } from './errors.js'
-import { MediaPreviewService, type PreviewTokenKind } from './media-preview.service.js'
+import { isPreviewAbortError, MediaPreviewService, type PreviewTokenKind } from './media-preview.service.js'
 import { StorageService } from './storage.service.js'
 import { assertPublicHttpUrl } from './safe-http.js'
 import { safeRawFileHeaders, sendJsonWithEtag, streamFile } from './serve-file.js'
@@ -396,7 +396,7 @@ export class AdminController {
     kind: PreviewTokenKind | 'storyboard',
     previewToken?: string,
   ): { file: string; canonicalPath: string; displayName: string } {
-    if (!this.auth.rateLimit(`preview:admin:${request.ip}`, 180, 60_000)) throw apiError(429, 'Too many preview requests')
+    if (!this.auth.rateLimit(`preview:admin:${request.ip}`, 360, 60_000)) throw apiError(429, 'Too many preview requests')
     if (!path) throw apiError(400, 'path is required')
     const file = this.storage.resolveAdminPath(path, false)
     const canonicalPath = this.mediaPreview.canonicalPathFor(file)
@@ -423,6 +423,31 @@ export class AdminController {
     }
   }
 
+  private async runWithDisconnectAbort<T>(
+    response: Response,
+    task: (signal: AbortSignal) => Promise<T>,
+  ): Promise<{ completed: true; value: T } | { completed: false }> {
+    const controller = new AbortController()
+    const onClose = () => {
+      if (!response.writableEnded) controller.abort()
+    }
+    response.on('close', onClose)
+    try {
+      const value = await task(controller.signal)
+      return { completed: true, value }
+    } catch (error) {
+      if (controller.signal.aborted || isPreviewAbortError(error)) {
+        if (!response.headersSent && !response.writableEnded && !response.destroyed) {
+          response.status(499).end()
+        }
+        return { completed: false }
+      }
+      throw error
+    } finally {
+      response.off('close', onClose)
+    }
+  }
+
   @Get('uploads/thumb')
   async uploadThumb(
     @Req() request: Request,
@@ -431,11 +456,16 @@ export class AdminController {
     @Query('pt') pt?: string,
   ) {
     const { file, displayName } = this.resolveAdminPreviewFile(request, path, 'thumb', pt)
-    const result = await this.mediaPreview.getImageThumbnail(file, displayName)
+    const outcome = await this.runWithDisconnectAbort(response, signal =>
+      this.mediaPreview.getImageThumbnail(file, displayName, { signal, priority: 'high' }),
+    )
+    if (!outcome.completed) return
+    const result = outcome.value
     if (result.kind === 'unsupported') throw apiError(501, 'Thumbnail preview unavailable')
     response.set({
       'Content-Type': result.contentType,
       'Cache-Control': 'private, max-age=3600',
+      Vary: 'Authorization',
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; sandbox",
@@ -451,11 +481,16 @@ export class AdminController {
     @Query('pt') pt?: string,
   ) {
     const { file } = this.resolveAdminPreviewFile(request, path, 'sprite', pt)
-    const spritePath = await this.mediaPreview.getVideoStoryboardSprite(file)
+    const outcome = await this.runWithDisconnectAbort(response, signal =>
+      this.mediaPreview.getVideoStoryboardSprite(file, { signal, priority: 'normal' }),
+    )
+    if (!outcome.completed) return
+    const spritePath = outcome.value
     if (!spritePath) throw apiError(404, 'Storyboard preview unavailable')
     response.set({
       'Content-Type': 'image/jpeg',
       'Cache-Control': 'private, max-age=3600',
+      Vary: 'Authorization',
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; sandbox",
@@ -468,15 +503,19 @@ export class AdminController {
     if (!request.headers.authorization) throw apiError(401, 'Unauthorized')
     const { file } = this.resolveAdminPreviewFile(request, path, 'storyboard')
     const encodedPath = encodeURIComponent(path ?? '')
-    const manifest = await this.mediaPreview.getVideoStoryboard(
-      file,
-      basename(file),
-      token => `/auth/admin/uploads/storyboard/sprite?path=${encodedPath}&pt=${encodeURIComponent(token)}`,
+    const outcome = await this.runWithDisconnectAbort(response, signal =>
+      this.mediaPreview.getVideoStoryboard(
+        file,
+        basename(file),
+        token => `/auth/admin/uploads/storyboard/sprite?path=${encodedPath}&pt=${encodeURIComponent(token)}`,
+        { signal, priority: 'normal' },
+      ),
     )
+    if (!outcome.completed) return
     response.set({
       'Cache-Control': 'private, no-store',
     })
-    return response.json(manifest)
+    return response.json(outcome.value)
   }
 
   @Get('uploads/content')

@@ -1,14 +1,17 @@
 import {
   BlobSpool,
+  decryptStreamFromVerifiedPrefix,
   decryptStreamWithCryptoKey,
   ENCRYPTED_PREFIX_BYTES,
   hasEncryptedMagic,
   prefixCoversPlaintext,
+  verifyAndOpenEncryptedPrefix,
   verifyEncryptedPrefix,
   type CryptoProgress,
   type DecryptionResult,
   type DecryptStreamOptions,
   type EncryptedMetadata,
+  type VerifiedEncryptedPrefix,
 } from './e2ee'
 
 // Only the magic is needed to recognise an encrypted payload.
@@ -133,6 +136,23 @@ function isWholePayload(prefix: PayloadPrefix): boolean {
 /** Throws the wrong-key error when the prefix proves `key` cannot open this file. */
 export function verifyPrefixKey(prefix: PayloadPrefix, key: CryptoKey): Promise<void> {
   return verifyEncryptedPrefix(prefix.bytes, key, isWholePayload(prefix))
+}
+
+function withRangeHeader(base: HeadersInit | undefined, range: string): Headers {
+  const headers = new Headers(base)
+  headers.set('Range', range)
+  return headers
+}
+
+function contentRangeStartsAt(response: Response, expectedStart: number): boolean {
+  if (response.status !== 206 || response.headers.has('content-encoding')) return false
+  const header = response.headers.get('content-range')?.trim() ?? ''
+  const match = header.match(/^bytes\s+(\d+)-(\d+)\/(?:\d+|\*)$/i)
+  return Boolean(match && Number(match[1]) === expectedStart)
+}
+
+function openVerifiedPrefix(prefix: PayloadPrefix, key: CryptoKey): Promise<VerifiedEncryptedPrefix | null> {
+  return verifyAndOpenEncryptedPrefix(prefix.bytes, key, isWholePayload(prefix))
 }
 
 /**
@@ -287,9 +307,60 @@ export async function fetchAndDecryptEncryptedFile(
         throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
       }
 
-      await verifyPrefixKey(prefix, key)
+      const verified = await openVerifiedPrefix(prefix, key)
       if (options.onPrefix?.({ totalSize: prefix.totalSize, bytes: prefix.bytes }) === 'abort') {
         throw new DOMException('The operation was aborted.', 'AbortError')
+      }
+
+      if (verified) {
+        if (options.maxBytes !== undefined && verified.metadata.size > options.maxBytes) {
+          throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
+        }
+        const maxPlaintext = options.maxPlaintextBytes !== undefined ? Math.max(0, options.maxPlaintextBytes) : undefined
+        const satisfiedByPrefix = isWholePayload(prefix)
+          || verified.chunkCount === 1
+          || (maxPlaintext !== undefined && verified.chunk0Plaintext.byteLength >= maxPlaintext)
+        if (satisfiedByPrefix) {
+          return await decryptStreamFromVerifiedPrefix(verified, null, key, streamOptions)
+        }
+
+        if (options.onHeader?.(verified.metadata) === 'abort') {
+          throw new DOMException('The operation was aborted.', 'AbortError')
+        }
+
+        const headerAlreadyHandled: DecryptStreamOptions = { ...streamOptions, onHeader: undefined }
+        const tailOffset = prefix.bytes.byteLength
+        const fetchWithTailRange = () => fetch(candidates[index], {
+          ...init,
+          headers: withRangeHeader(init.headers, `bytes=${tailOffset}-`),
+        })
+        let tailResponse: Response
+        try {
+          tailResponse = await fetchWithTailRange()
+        } catch (error) {
+          if (isAbortDomError(error)) throw error
+          tailResponse = await fetch(candidates[index], init)
+        }
+
+        if (!tailResponse.ok) {
+          void tailResponse.body?.cancel().catch(() => undefined)
+          if (tailResponse.status === 404) {
+            sawNotFound = true
+            continue
+          }
+          if (tailResponse.status === 401) throw new Error('Unauthorized')
+          if (tailResponse.status === 403) throw new Error('Access denied')
+          lastError = new Error(`Could not download encrypted payload (HTTP ${tailResponse.status})`)
+          continue
+        }
+        if (isIgnorableNonPayloadType(tailResponse.headers.get('content-type') ?? '', sawHtmlPayload)) {
+          void tailResponse.body?.cancel().catch(() => undefined)
+          continue
+        }
+        if (contentRangeStartsAt(tailResponse, tailOffset)) {
+          return await decryptStreamFromVerifiedPrefix(verified, tailResponse, key, headerAlreadyHandled)
+        }
+        return await decryptStreamWithCryptoKey(tailResponse, key, headerAlreadyHandled)
       }
 
       const coveredByPrefix = isWholePayload(prefix)

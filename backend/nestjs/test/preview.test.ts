@@ -365,4 +365,79 @@ describe('Media preview API and storyboard service', { concurrency: false }, () 
       else process.env.FFPROBE_PATH = prevFfprobe
     }
   })
+
+  test('video poster endpoints return fast cached JPEG with Vary: Authorization and recover cleanly from sparse keyframes and aborts', { skip: !hasFfmpeg || !hasFfprobe }, async () => {
+    const tmpFixtures = join(root, 'fixtures-video-poster')
+    mkdirSync(tmpFixtures, { recursive: true })
+    const sparseVidPath = join(tmpFixtures, 'sparse-key.mp4')
+    // Single keyframe at t=0 forces later timestamps to trigger the non-nokey fallback.
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'testsrc=size=480x270:rate=10:duration=2',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '999', '-keyint_min', '999', '-sc_threshold', '0',
+      '-movflags', '+faststart', sparseVidPath,
+    ])
+    const fsMod = await import('node:fs')
+    const vidBuf = fsMod.readFileSync(sparseVidPath)
+    await uploadFixture(userA.token, 'sparse-key.mp4', vidBuf, 'video/mp4')
+    const userDirName = Buffer.from(userA.token).toString('base64url')
+    const adminRelPath = `${userDirName}/sparse-key.mp4`
+
+    // Pre-aborted caller must fail immediately with AbortError without corrupting cache.
+    const { MediaPreviewService } = await import('../src/media-preview.service.js')
+    const mediaPreview = app.get(MediaPreviewService)
+    const diskPath = join(uploadsRoot, adminRelPath)
+    const aborted = new AbortController()
+    aborted.abort()
+    await assert.rejects(
+      mediaPreview.getImageThumbnail(diskPath, 'sparse-key.mp4', { signal: aborted.signal }),
+      (err: unknown) => (err as { name?: string })?.name === 'AbortError',
+    )
+
+    // Fast video poster on /preview/thumb returns 200 image/jpeg with Vary: Authorization.
+    const userThumb = await request('/preview/thumb/sparse-key.mp4', { headers: { Authorization: userA.token } })
+    assert.equal(userThumb.response.status, 200)
+    assert.equal(userThumb.response.headers.get('content-type'), 'image/jpeg')
+    assert.match(userThumb.response.headers.get('cache-control') ?? '', /private,\s*max-age=3600/)
+    assert.match(userThumb.response.headers.get('vary') ?? '', /authorization/i)
+    const outPoster = join(tmpFixtures, 'out-poster.jpg')
+    writeFileSync(outPoster, userThumb.buf)
+    const posterDims = await probeDimensions(outPoster)
+    assert.ok(posterDims.width > 0 && posterDims.width <= 480)
+    assert.ok(posterDims.height > 0 && posterDims.height <= 360)
+
+    // Admin /uploads/thumb reuses cached JPEG poster for videos cleanly.
+    const adminThumb = await request(`/auth/admin/uploads/thumb?path=${encodeURIComponent(adminRelPath)}`, {
+      headers: { Authorization: `Bearer ${adminJwt}` },
+    })
+    assert.equal(adminThumb.response.status, 200)
+    assert.equal(adminThumb.response.headers.get('content-type'), 'image/jpeg')
+    assert.match(adminThumb.response.headers.get('vary') ?? '', /authorization/i)
+    assert.deepEqual(adminThumb.buf, userThumb.buf)
+
+    // Mid-generation abort leaves no leftover .tmp. files and later full generation succeeds with all 4 frames.
+    const { response: abortedStreamResp, buf: _ } = await (async () => {
+      const ac = new AbortController()
+      const promise = fetch(`${base}/preview/storyboard/sparse-key.mp4`, {
+        headers: { Authorization: userA.token, Connection: 'close' },
+        signal: ac.signal,
+      }).catch(() => null)
+      setTimeout(() => ac.abort(), 5)
+      await promise
+      return { response: null, buf: Buffer.alloc(0) }
+    })()
+    void abortedStreamResp
+    void _
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    const boardRes = await request('/preview/storyboard/sparse-key.mp4', {
+      headers: { Authorization: userA.token },
+    })
+    assert.equal(boardRes.response.status, 200)
+    const manifest = JSON.parse(boardRes.buf.toString('utf8')) as VideoStoryboardManifest
+    assert.equal(manifest.supported, true)
+    assert.equal(manifest.frame_count, 4)
+
+    const cacheDir = join(uploadsRoot, previewCacheDirName)
+    assert.equal(readdirSync(cacheDir).some(name => name.includes('.tmp.')), false)
+  })
 })

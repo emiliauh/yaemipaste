@@ -10,7 +10,7 @@ import { ConfigService } from './config.service.js'
 import { apiError } from './errors.js'
 import { requestPinnedHttp, assertSafeRedirect, validateRedirectTarget } from './safe-http.js'
 import { safeRawFileHeaders, sendJsonWithEtag, streamFile } from './serve-file.js'
-import { MediaPreviewService, type PreviewTokenKind } from './media-preview.service.js'
+import { isPreviewAbortError, MediaPreviewService, type PreviewTokenKind } from './media-preview.service.js'
 import { StorageService, maxLinkBytes, type LocatedFile, type StoredFile, type UploadMetadata } from './storage.service.js'
 import { diskFull, maxUploadFiles, removeTempFile, saveRemoteBody, sha256File, tempFilePath, uploadOverheadBytes, uploadSizeLimit } from './temp-files.js'
 
@@ -259,17 +259,47 @@ export class ApiController {
     }).send(body)
   }
 
+  private async runWithDisconnectAbort<T>(
+    response: Response,
+    task: (signal: AbortSignal) => Promise<T>,
+  ): Promise<{ completed: true; value: T } | { completed: false }> {
+    const controller = new AbortController()
+    const onClose = () => {
+      if (!response.writableEnded) controller.abort()
+    }
+    response.on('close', onClose)
+    try {
+      const value = await task(controller.signal)
+      return { completed: true, value }
+    } catch (error) {
+      if (controller.signal.aborted || isPreviewAbortError(error)) {
+        if (!response.headersSent && !response.writableEnded && !response.destroyed) {
+          response.status(499).end()
+        }
+        return { completed: false }
+      }
+      throw error
+    } finally {
+      response.off('close', onClose)
+    }
+  }
+
   @Get('preview/thumb/:file')
   async previewThumb(@Req() request: Request, @Res() response: Response, @Query('pt') pt?: string) {
     const requested = String(request.params.file ?? '')
     const located = this.locateForPreview(request, requested, 'thumb', pt)
     const meta = this.storage.metadataFor(located)
     const displayName = meta?.display_name ?? requested
-    const result = await this.mediaPreview.getImageThumbnail(located.path, displayName)
+    const outcome = await this.runWithDisconnectAbort(response, signal =>
+      this.mediaPreview.getImageThumbnail(located.path, displayName, { signal, priority: 'high' }),
+    )
+    if (!outcome.completed) return
+    const result = outcome.value
     if (result.kind === 'unsupported') throw apiError(501, 'Thumbnail preview unavailable')
     response.set({
       'Content-Type': result.contentType,
       'Cache-Control': 'private, max-age=3600',
+      Vary: 'Authorization',
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; sandbox",
@@ -281,11 +311,16 @@ export class ApiController {
   async previewStoryboardSprite(@Req() request: Request, @Res() response: Response, @Query('pt') pt?: string) {
     const requested = String(request.params.file ?? '')
     const located = this.locateForPreview(request, requested, 'sprite', pt)
-    const spritePath = await this.mediaPreview.getVideoStoryboardSprite(located.path)
+    const outcome = await this.runWithDisconnectAbort(response, signal =>
+      this.mediaPreview.getVideoStoryboardSprite(located.path, { signal, priority: 'normal' }),
+    )
+    if (!outcome.completed) return
+    const spritePath = outcome.value
     if (!spritePath) throw apiError(404, 'Storyboard preview unavailable')
     response.set({
       'Content-Type': 'image/jpeg',
       'Cache-Control': 'private, max-age=3600',
+      Vary: 'Authorization',
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; sandbox",
@@ -298,11 +333,14 @@ export class ApiController {
     const requested = String(request.params.file ?? '')
     if (!request.headers.authorization) throw apiError(401, 'Unauthorized')
     const located = this.locateForPreview(request, requested, 'storyboard')
-    const manifest = await this.mediaPreview.getVideoStoryboard(located.path, requested)
+    const outcome = await this.runWithDisconnectAbort(response, signal =>
+      this.mediaPreview.getVideoStoryboard(located.path, requested, undefined, { signal, priority: 'normal' }),
+    )
+    if (!outcome.completed) return
     response.set({
       'Cache-Control': 'private, no-store',
     })
-    return response.json(manifest)
+    return response.json(outcome.value)
   }
 
   private locateForPreview(
@@ -311,7 +349,7 @@ export class ApiController {
     kind: PreviewTokenKind | 'storyboard',
     previewToken?: string,
   ): LocatedFile {
-    if (!this.auth.rateLimit(`preview:${request.ip}`, 180, 60_000)) throw apiError(429, 'Too many preview requests')
+    if (!this.auth.rateLimit(`preview:${request.ip}`, 360, 60_000)) throw apiError(429, 'Too many preview requests')
     let located: LocatedFile
     if (request.headers.authorization) {
       const token = this.auth.uploadToken(request)
@@ -421,6 +459,9 @@ export class ApiController {
         const stored = await this.storage.store(type, input, name, expiry, headerName, metadata, token)
         results.push(`${this.config.value.publicUrl}${this.storage.publicPath(stored.fileName)}\n`)
         this.notifyUploaded(stored, metadata, owner)
+        if (type === 'file' || type === 'remote') {
+          this.mediaPreview.warmUploadPreview(stored.path, metadata.original_name || stored.fileName)
+        }
       }
       return response.type('text/plain').send(results.join(''))
     } finally {

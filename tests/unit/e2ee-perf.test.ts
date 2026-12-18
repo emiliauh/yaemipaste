@@ -893,3 +893,121 @@ test('14. probePrefixFirst reports File payload is not encrypted before key fail
     globalThis.fetch = originalFetch
   }
 })
+
+test('15. probePrefixFirst reuses verified V2 Chunk 0 and fetches only tail Range without duplicate crypto', async () => {
+  const originalFetch = globalThis.fetch
+  const subtleTarget = crypto.subtle as unknown as { decrypt: typeof crypto.subtle.decrypt }
+  const originalDecrypt = subtleTarget.decrypt.bind(crypto.subtle)
+  let decryptCalls = 0
+  subtleTarget.decrypt = (async (...args: Parameters<typeof crypto.subtle.decrypt>) => {
+    decryptCalls += 1
+    return originalDecrypt(...args)
+  }) as typeof crypto.subtle.decrypt
+
+  const smallPlain = new TextEncoder().encode('single chunk e2ee reuse')
+  const smallEncrypted = await encryptFile(new File([smallPlain], 'small.bin', { type: 'application/octet-stream' }), 'tester')
+  const smallBytes = new Uint8Array(await smallEncrypted.blob.arrayBuffer())
+
+  // > 4 MiB plaintext spans 2 V2 chunks (4 MiB + 320 KiB)
+  const multiPlain = new Uint8Array(randomBytes(4 * 1024 * 1024 + 320 * 1024 + 9))
+  const multiEncrypted = await encryptFile(new File([multiPlain], 'two-chunks.bin', { type: 'application/octet-stream' }), 'tester')
+  const multiBytes = new Uint8Array(await multiEncrypted.blob.arrayBuffer())
+
+  const seenRanges: string[] = []
+  let activeBody: Uint8Array<ArrayBuffer> = smallBytes
+  let ignoreTailRange = false
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const hdrs = new Headers(init?.headers)
+    const range = hdrs.get('range') ?? ''
+    seenRanges.push(range)
+    const prefixMatch = range.match(/^bytes=0-(\d+)$/)
+    if (prefixMatch) {
+      const end = Math.min(Number(prefixMatch[1]), activeBody.byteLength - 1)
+      return new Response(activeBody.subarray(0, end + 1), {
+        status: 206,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-range': `bytes 0-${end}/${activeBody.byteLength}`,
+        },
+      })
+    }
+    const tailMatch = range.match(/^bytes=(\d+)-$/)
+    if (tailMatch && !ignoreTailRange) {
+      const start = Number(tailMatch[1])
+      const end = activeBody.byteLength - 1
+      return new Response(activeBody.subarray(start), {
+        status: 206,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-range': `bytes ${start}-${end}/${activeBody.byteLength}`,
+        },
+      })
+    }
+    return new Response(activeBody, {
+      status: 200,
+      headers: { 'content-type': 'application/octet-stream' },
+    })
+  }) as typeof fetch
+
+  try {
+    // A) Single-chunk V2 decrypts Chunk 0 exactly ONCE (no duplicate decrypt!)
+    decryptCalls = 0
+    seenRanges.length = 0
+    activeBody = smallBytes
+    const smallRes = await fetchAndDecryptEncryptedFile(
+      ['https://example.test/small.bin.rpenc'],
+      resolveDecryptionKey({ rawKey: smallEncrypted.key }),
+      { probePrefixFirst: true },
+    )
+    assert.equal(await smallRes.blob.text(), 'single chunk e2ee reuse')
+    assert.equal(decryptCalls, 1)
+    assert.deepEqual(seenRanges, ['bytes=0-4210714'])
+
+    // B) Multi-chunk V2 fetches only bytes=4210715- after prefix and decrypts each chunk ONCE (2 calls total)
+    decryptCalls = 0
+    seenRanges.length = 0
+    activeBody = multiBytes
+    let headerCalls = 0
+    const multiRes = await fetchAndDecryptEncryptedFile(
+      ['https://example.test/two-chunks.bin.rpenc'],
+      resolveDecryptionKey({ rawKey: multiEncrypted.key }),
+      {
+        probePrefixFirst: true,
+        onHeader: () => { headerCalls += 1 },
+      },
+    )
+    assert.equal(Buffer.compare(new Uint8Array(await multiRes.blob.arrayBuffer()), multiPlain), 0)
+    assert.equal(headerCalls, 1)
+    assert.equal(decryptCalls, 2)
+    assert.deepEqual(seenRanges, ['bytes=0-4210714', 'bytes=4210715-'])
+
+    // C) onHeader abort stops BEFORE issuing tail request
+    seenRanges.length = 0
+    await assert.rejects(
+      fetchAndDecryptEncryptedFile(
+        ['https://example.test/two-chunks.bin.rpenc'],
+        resolveDecryptionKey({ rawKey: multiEncrypted.key }),
+        {
+          probePrefixFirst: true,
+          onHeader: () => 'abort',
+        },
+      ),
+      (err: unknown) => (err as { name?: string })?.name === 'AbortError',
+    )
+    assert.deepEqual(seenRanges, ['bytes=0-4210714'])
+
+    // D) Server ignoring tail Range (200 OK) falls back cleanly without failing
+    seenRanges.length = 0
+    ignoreTailRange = true
+    const fallbackRes = await fetchAndDecryptEncryptedFile(
+      ['https://example.test/two-chunks.bin.rpenc'],
+      resolveDecryptionKey({ rawKey: multiEncrypted.key }),
+      { probePrefixFirst: true },
+    )
+    assert.equal(Buffer.compare(new Uint8Array(await fallbackRes.blob.arrayBuffer()), multiPlain), 0)
+  } finally {
+    subtleTarget.decrypt = originalDecrypt
+    globalThis.fetch = originalFetch
+  }
+})

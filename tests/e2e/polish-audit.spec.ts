@@ -1447,6 +1447,9 @@ test.describe('polish & audit verification', () => {
     await page.route(`${splitApi}/pins`, async (route) => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: [] }) })
     })
+    await page.route(`${splitApi}/preview/thumb/**`, async (route) => {
+      await route.fulfill({ status: 501, contentType: 'application/json', body: JSON.stringify({ detail: 'pending' }) })
+    })
     await page.route(`${splitApi}/preview/storyboard/*/sprite**`, async (route) => {
       splitSpriteHits.push(route.request().url())
       await route.fulfill({ status: 200, contentType: 'image/png', body: WIDE_SPRITE_PNG })
@@ -1601,5 +1604,145 @@ test.describe('polish & audit verification', () => {
     await mobilePage.waitForTimeout(250)
     await expect(mobilePage.locator('.upload-hover-preview')).toHaveCount(0)
     await mobileCtx.close()
+  })
+
+  test('12. Progressive video hover paints fast poster before storyboard settles and omits Authorization on signed sprites', async ({ browser }) => {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, hasTouch: false })
+    const page = await ctx.newPage()
+    await signInUser(page, { isAdmin: true })
+    await setupBaseApiMocks(page, { isAdmin: true })
+
+    let releaseHistoryStoryboard!: () => void
+    const historyStoryboardGate = new Promise<void>((resolve) => { releaseHistoryStoryboard = resolve })
+    let historySpriteAuth: string | undefined = 'unset'
+
+    await page.route('**/api/list**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            file_name: '3hgXIEPF.mp4',
+            display_name: '3hgXIEPF.mp4',
+            file_size: 1_252_488,
+            creation_date_utc: '2026-04-18T00:01:00Z',
+            expires_at_utc: null,
+          },
+        ]),
+      })
+    })
+    await page.route('**/api/pins', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: [] }) })
+    })
+    await page.route('**/api/preview/thumb/**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
+    })
+    await page.route('**/api/preview/storyboard/*/sprite**', async (route) => {
+      historySpriteAuth = route.request().headers().authorization
+      await route.fulfill({ status: 200, contentType: 'image/png', body: WIDE_SPRITE_PNG })
+    })
+    await page.route(/\/api\/preview\/storyboard\/3hgXIEPF\.mp4$/, async (route) => {
+      await historyStoryboardGate
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          supported: true,
+          duration: 15.82,
+          frame_count: 8,
+          frame_width: 320,
+          frame_height: 164,
+          timestamps: [0.79, 2.82, 4.85, 6.89, 8.92, 10.95, 12.98, 15.02],
+          sprite_path: '/preview/storyboard/3hgXIEPF.mp4/sprite?pt=1999999999.deadbeef',
+        }),
+      })
+    })
+
+    await page.goto('/history', { waitUntil: 'networkidle' })
+    const historyRow = page.locator('tr.file-row', { hasText: '3hgXIEPF.mp4' })
+    await historyRow.hover()
+
+    // While storyboard generation is still pending, fast poster must render immediately instead of dead "Loading preview...".
+    const historyHover = page.locator('.hover-preview')
+    await expect(historyHover).toBeVisible()
+    await expect(historyHover).toHaveAttribute('data-hover-mode', 'image')
+    await expect(historyHover).toHaveAttribute('data-storyboard-loading', 'true')
+    await expect(historyHover.locator('img.hover-single-media')).toBeVisible()
+
+    // Release storyboard and confirm seamless upgrade + zero Authorization header on signed ?pt= sprite fetch.
+    releaseHistoryStoryboard()
+    await expect(historyHover).toHaveAttribute('data-hover-mode', 'storyboard')
+    await expect(historyHover).not.toHaveAttribute('data-storyboard-loading', 'true')
+    await expect(historyHover.locator('.hover-storyboard-sprite')).toBeVisible()
+    expect(historySpriteAuth).toBeUndefined()
+
+    // Repeat the same progressive check on Admin -> Uploads.
+    let releaseAdminStoryboard!: () => void
+    const adminStoryboardGate = new Promise<void>((resolve) => { releaseAdminStoryboard = resolve })
+    let adminSpriteAuth: string | undefined = 'unset'
+    const adminVidPath = 'tok/3hgXIEPF.mp4'
+
+    await page.route('**/auth/admin/uploads', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            path: adminVidPath,
+            owner: 'emiliauhh',
+            file_name: '3hgXIEPF.mp4',
+            display_name: '3hgXIEPF.mp4',
+            uploader: 'emiliauhh',
+            source: null,
+            size_bytes: 1_252_488,
+            created_at: 1_775_100_000,
+            expires_at: null,
+            expired: false,
+            content_type: 'video/mp4',
+          },
+        ]),
+      })
+    })
+    await page.route('**/auth/admin/uploads/thumb**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
+    })
+    await page.route('**/auth/admin/uploads/storyboard/sprite**', async (route) => {
+      adminSpriteAuth = route.request().headers().authorization
+      await route.fulfill({ status: 200, contentType: 'image/png', body: WIDE_SPRITE_PNG })
+    })
+    await page.route('**/auth/admin/uploads/storyboard?*', async (route) => {
+      await adminStoryboardGate
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          supported: true,
+          duration: 15.82,
+          frame_count: 8,
+          frame_width: 320,
+          frame_height: 164,
+          timestamps: [0.79, 2.82, 4.85, 6.89, 8.92, 10.95, 12.98, 15.02],
+          sprite_path: `/auth/admin/uploads/storyboard/sprite?path=${encodeURIComponent(adminVidPath)}&pt=1999999999.cafebabe`,
+        }),
+      })
+    })
+
+    await page.goto('/admin/uploads', { waitUntil: 'networkidle' })
+    const adminRow = page.locator('.uploads-table tbody tr', { hasText: '3hgXIEPF' })
+    await adminRow.hover()
+
+    const adminHover = page.locator('.upload-hover-preview')
+    await expect(adminHover).toBeVisible()
+    await expect(adminHover).toHaveAttribute('data-hover-mode', 'image')
+    await expect(adminHover).toHaveAttribute('data-storyboard-loading', 'true')
+    await expect(adminHover.locator('img.hover-single-media')).toBeVisible()
+
+    releaseAdminStoryboard()
+    await expect(adminHover).toHaveAttribute('data-hover-mode', 'storyboard')
+    await expect(adminHover).not.toHaveAttribute('data-storyboard-loading', 'true')
+    await expect(adminHover.locator('.hover-storyboard-sprite')).toBeVisible()
+    expect(adminSpriteAuth).toBeUndefined()
+
+    await ctx.close()
   })
 })

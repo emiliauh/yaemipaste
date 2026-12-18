@@ -71,7 +71,7 @@ type AdminTab = typeof tabs[number]
 
 const ADMIN_UPLOAD_REFRESH_MS = 20_000
 const VISIBILITY_REFRESH_COOLDOWN_MS = 30_000
-const HOVER_PREVIEW_DELAY_MS = 160
+const HOVER_PREVIEW_DELAY_MS = 100
 const HOVER_FRAME_CYCLE_MS = 750
 const HOVER_STAGE_WIDTH = 248
 const HOVER_STAGE_HEIGHT = 148
@@ -105,6 +105,7 @@ type UploadHoverPreview = {
   frameWidth: number
   frameHeight: number
   timestamps: number[]
+  loadingStoryboard?: boolean
 }
 
 function tabToScope(target: AdminTab): AdminScope {
@@ -1123,7 +1124,7 @@ async function loadAdminImageHover(
     ? adminUploadContentUrl(upload.path)
     : adminUploadThumbUrl(upload.path)
 
-  const response = await fetch(targetUrl, { cache: 'no-store', headers, signal })
+  const response = await fetch(targetUrl, { cache: 'default', headers, signal })
   if (token !== hoverToken || isUnmounted) return null
   if (response.ok) {
     const blob = await response.blob()
@@ -1157,6 +1158,7 @@ async function loadAdminVideoHover(
   token: number,
   coords: { x: number; y: number },
   signal: AbortSignal,
+  onPosterReady?: (state: UploadHoverPreview) => void,
 ): Promise<UploadHoverPreview | null> {
   const name = uploadDisplayName(upload)
   const sizeLabel = formatBytes(upload.size_bytes)
@@ -1201,23 +1203,78 @@ async function loadAdminVideoHover(
   }
 
   const headers = adminAuthHeaders()
+  let storyboardSettled = false
+  let posterController: AbortController | null = null
+  const cachedPoster = getCachedAdminThumb(upload.path)
+  if (!cachedPoster && onPosterReady) {
+    const localController = new AbortController()
+    posterController = localController
+    const onOuterAbort = () => localController.abort()
+    signal.addEventListener('abort', onOuterAbort, { once: true })
+    void (async () => {
+      try {
+        const thumbResp = await fetch(adminUploadThumbUrl(upload.path), {
+          cache: 'default',
+          headers,
+          signal: localController.signal,
+        })
+        if (!thumbResp.ok || storyboardSettled || token !== hoverToken || isUnmounted) return
+        const blob = await thumbResp.blob()
+        if (blob.size <= 0 || storyboardSettled || token !== hoverToken || isUnmounted) return
+        const objectUrl = URL.createObjectURL(blob)
+        if (storyboardSettled || token !== hoverToken || isUnmounted) {
+          URL.revokeObjectURL(objectUrl)
+          return
+        }
+        setCachedAdminThumb(upload.path, objectUrl)
+        onPosterReady({
+          upload,
+          mode: 'image',
+          url: objectUrl,
+          ownsUrl: false,
+          name,
+          sizeLabel,
+          x: coords.x,
+          y: coords.y,
+          duration: null,
+          frameCount: 1,
+          frameIndex: 0,
+          frameWidth: 0,
+          frameHeight: 0,
+          timestamps: [],
+          loadingStoryboard: true,
+        })
+      } catch {
+        // Best-effort poster preview while storyboard loads.
+      } finally {
+        signal.removeEventListener('abort', onOuterAbort)
+      }
+    })()
+  }
+
   try {
     const manifestResp = await fetch(adminUploadStoryboardUrl(upload.path), { cache: 'no-store', headers, signal })
     if (manifestResp.ok) {
       const manifest = await manifestResp.json() as VideoStoryboardManifest
       if (token !== hoverToken || isUnmounted) return null
       if (manifest.supported && manifest.frame_count > 0 && manifest.sprite_path) {
-        const spriteResp = await fetch(resolveAdminPreviewPath(manifest.sprite_path), { cache: 'no-store', headers, signal })
+        posterController?.abort()
+        const spriteUrl = resolveAdminPreviewPath(manifest.sprite_path)
+        const spriteInit: RequestInit = /[?&]pt=/.test(spriteUrl)
+          ? { cache: 'default', signal }
+          : { cache: 'default', headers, signal }
+        const spriteResp = await fetch(spriteUrl, spriteInit)
         if (spriteResp.ok) {
           const spriteBlob = await spriteResp.blob()
           if (token !== hoverToken || isUnmounted) return null
           if (spriteBlob.size > 0) {
-            const spriteUrl = URL.createObjectURL(spriteBlob)
-            setCachedAdminStoryboard(upload.path, manifest, spriteUrl)
+            const objectUrl = URL.createObjectURL(spriteBlob)
+            setCachedAdminStoryboard(upload.path, manifest, objectUrl)
+            storyboardSettled = true
             return {
               upload,
               mode: 'storyboard',
-              url: spriteUrl,
+              url: objectUrl,
               ownsUrl: false,
               name,
               sizeLabel,
@@ -1229,6 +1286,7 @@ async function loadAdminVideoHover(
               frameWidth: manifest.frame_width,
               frameHeight: manifest.frame_height,
               timestamps: manifest.timestamps,
+              loadingStoryboard: false,
             }
           }
         }
@@ -1238,6 +1296,9 @@ async function loadAdminVideoHover(
     }
   } catch (err) {
     if (isAbortError(err)) throw err
+  } finally {
+    storyboardSettled = true
+    posterController?.abort()
   }
 
   const streamUrl = await adminUploadStreamUrl(upload.path)
@@ -1333,27 +1394,44 @@ function showUploadHover(upload: AdminUpload, event: MouseEvent) {
 
     const controller = new AbortController()
     hoverAbortController = controller
-    hoverUploadPreview.value = {
-      upload,
-      mode: 'loading',
-      url: '',
-      ownsUrl: false,
-      name: uploadDisplayName(upload),
-      sizeLabel: formatBytes(upload.size_bytes),
-      x: coords.x,
-      y: coords.y,
-      duration: null,
-      frameCount: 0,
-      frameIndex: 0,
-      frameWidth: 0,
-      frameHeight: 0,
-      timestamps: [],
-    }
-    try {
-      const next = kind === 'image'
-        ? await loadAdminImageHover(upload, token, coords, controller.signal)
-        : await loadAdminVideoHover(upload, token, coords, controller.signal)
-      if (!next || token !== hoverToken || isUnmounted) {
+    const cachedVideoPoster = kind === 'video' ? getCachedAdminThumb(upload.path) : undefined
+    hoverUploadPreview.value = cachedVideoPoster
+      ? {
+          upload,
+          mode: 'image',
+          url: cachedVideoPoster,
+          ownsUrl: false,
+          name: uploadDisplayName(upload),
+          sizeLabel: formatBytes(upload.size_bytes),
+          x: coords.x,
+          y: coords.y,
+          duration: null,
+          frameCount: 1,
+          frameIndex: 0,
+          frameWidth: 0,
+          frameHeight: 0,
+          timestamps: [],
+          loadingStoryboard: true,
+        }
+      : {
+          upload,
+          mode: 'loading',
+          url: '',
+          ownsUrl: false,
+          name: uploadDisplayName(upload),
+          sizeLabel: formatBytes(upload.size_bytes),
+          x: coords.x,
+          y: coords.y,
+          duration: null,
+          frameCount: 0,
+          frameIndex: 0,
+          frameWidth: 0,
+          frameHeight: 0,
+          timestamps: [],
+        }
+
+    const applyUploadHoverState = (next: UploadHoverPreview) => {
+      if (token !== hoverToken || isUnmounted) {
         clearUploadHoverObjectUrl(next)
         return
       }
@@ -1365,6 +1443,14 @@ function showUploadHover(upload: AdminUpload, event: MouseEvent) {
       if (next.mode === 'storyboard' && next.frameCount > 1) {
         startUploadHoverCycle()
       }
+    }
+
+    try {
+      const next = kind === 'image'
+        ? await loadAdminImageHover(upload, token, coords, controller.signal)
+        : await loadAdminVideoHover(upload, token, coords, controller.signal, applyUploadHoverState)
+      if (!next) return
+      applyUploadHoverState(next)
     } catch (err) {
       if (isAbortError(err)) return
       if (token === hoverToken) {
@@ -2768,6 +2854,7 @@ onBeforeUnmount(() => {
               :data-hover-mode="hoverUploadPreview.mode"
               :data-frame-index="hoverUploadPreview.frameIndex"
               :data-frame-count="hoverUploadPreview.frameCount"
+              :data-storyboard-loading="hoverUploadPreview.loadingStoryboard ? 'true' : undefined"
               :style="{ left: `${hoverUploadPreview.x}px`, top: `${hoverUploadPreview.y}px` }"
             >
               <div class="hover-stage">
@@ -2806,6 +2893,11 @@ onBeforeUnmount(() => {
                   preload="metadata"
                   @loadedmetadata="onAdminHoverVideoMetadata"
                 />
+                <span
+                  v-if="hoverUploadPreview.loadingStoryboard"
+                  class="hover-storyboard-shimmer"
+                  aria-hidden="true"
+                ></span>
                 <div
                   v-if="hoverUploadPreview.mode !== 'loading' && hoverUploadPreview.frameCount > 1"
                   class="hover-progress-overlay"
@@ -5080,6 +5172,22 @@ onBeforeUnmount(() => {
   border: 2px solid var(--border2);
   border-top-color: var(--text2);
   animation: spin 0.8s linear infinite;
+}
+.hover-storyboard-shimmer {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 60% 100%;
+  background-repeat: no-repeat;
+  animation: hover-shimmer-slide 1.1s var(--ease-out) infinite;
+  pointer-events: none;
+}
+@keyframes hover-shimmer-slide {
+  from { background-position: -60% 0; }
+  to { background-position: 160% 0; }
 }
 .hover-footer {
   display: flex;

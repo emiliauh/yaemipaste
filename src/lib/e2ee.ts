@@ -86,6 +86,15 @@ export interface DecryptStreamOptions {
   signal?: AbortSignal
 }
 
+export interface VerifiedEncryptedPrefix {
+  header: EncryptedHeaderV2
+  metadata: EncryptedMetadata
+  prefixBytes: Uint8Array<ArrayBuffer>
+  chunk0Plaintext: Uint8Array<ArrayBuffer>
+  remainderCiphertext: Uint8Array<ArrayBuffer>
+  chunkCount: number
+}
+
 class LruCache<K, V> {
   private readonly max: number
   private readonly entries = new Map<K, V>()
@@ -685,11 +694,22 @@ class ResponseByteReader {
   private eof = false
   private closed = false
   private totalRead = 0
-  private readonly response: Response
+  private readonly response: Response | null
 
-  constructor(response: Response) {
+  constructor(response: Response | null, initialBytes?: Uint8Array) {
     this.response = response
-    this.reader = response.body?.getReader() ?? null
+    this.reader = response?.body?.getReader() ?? null
+    if (!response) {
+      this.fallbackLoaded = true
+    }
+    if (initialBytes && initialBytes.byteLength > 0) {
+      this.chunks.push(initialBytes)
+      this.queuedBytes = initialBytes.byteLength
+      this.totalRead = initialBytes.byteLength
+    }
+    if (!response && this.queuedBytes === 0) {
+      this.eof = true
+    }
   }
 
   get bytesRead(): number {
@@ -717,7 +737,7 @@ class ResponseByteReader {
     if (this.eof) return false
     throwIfAborted(signal)
     if (!this.reader) {
-      if (!this.fallbackLoaded) {
+      if (!this.fallbackLoaded && this.response) {
         this.fallbackLoaded = true
         const buf = new Uint8Array(await this.response.arrayBuffer())
         throwIfAborted(signal)
@@ -1031,6 +1051,183 @@ export function decryptBlobWithCryptoKey(blob: Blob, key: CryptoKey, onProgress?
   return decryptBlobWithKey(blob, key, onProgress)
 }
 
+export async function decryptStreamFromVerifiedPrefix(
+  verified: VerifiedEncryptedPrefix,
+  tailResponse: Response | null,
+  key: CryptoKey,
+  options: DecryptStreamOptions = {},
+): Promise<DecryptionResult> {
+  requireBrowserEncryption()
+  const cancelTail = async () => {
+    await tailResponse?.body?.cancel().catch(() => undefined)
+  }
+  if (options.signal?.aborted) {
+    await cancelTail()
+    throwIfAborted(options.signal)
+  }
+
+  const { header, metadata, prefixBytes, chunk0Plaintext, remainderCiphertext, chunkCount } = verified
+  if (options.maxBytes !== undefined && metadata.size > options.maxBytes) {
+    await cancelTail()
+    throw new Error(`Encrypted file exceeds maximum allowed size (${options.maxBytes} bytes)`)
+  }
+  if (options.onHeader?.(metadata) === 'abort') {
+    await cancelTail()
+    throw abortError()
+  }
+
+  const byteReader = new ResponseByteReader(tailResponse, remainderCiphertext)
+  const onAbort = () => {
+    void byteReader.cancel()
+  }
+  options.signal?.addEventListener('abort', onAbort, { once: true })
+
+  try {
+    const noncePrefix = base64UrlToBytes(header.noncePrefix)
+    const spool = new BlobSpool()
+    const progress = { percent: -1 }
+    let plaintextBytes = 0
+    let stoppedForPreview = false
+    const maxPlaintext = options.maxPlaintextBytes !== undefined
+      ? Math.max(0, options.maxPlaintextBytes)
+      : undefined
+
+    reportProgress(options.onProgress, 0, chunkCount, progress)
+
+    if (maxPlaintext !== undefined) {
+      const remaining = Math.max(0, maxPlaintext - plaintextBytes)
+      if (chunk0Plaintext.byteLength >= remaining) {
+        if (remaining > 0) spool.append(chunk0Plaintext.subarray(0, remaining))
+        plaintextBytes += remaining
+        stoppedForPreview = true
+        reportProgress(options.onProgress, chunkCount, chunkCount, progress)
+        await byteReader.cancel()
+      } else {
+        spool.append(chunk0Plaintext)
+        plaintextBytes += chunk0Plaintext.byteLength
+        reportProgress(options.onProgress, 1, chunkCount, progress)
+      }
+    } else {
+      spool.append(chunk0Plaintext)
+      plaintextBytes += chunk0Plaintext.byteLength
+      reportProgress(options.onProgress, 1, chunkCount, progress)
+    }
+
+    if (!stoppedForPreview) {
+      for (let index = 1; index < chunkCount; index += 1) {
+        throwIfAborted(options.signal)
+        const isFinal = index === chunkCount - 1
+        const expectedPlaintextBytes = isFinal ? (header.size - index * header.chunkSize) : header.chunkSize
+        if (expectedPlaintextBytes < 0) throw new Error(CORRUPTED_MESSAGE)
+        const expectedSealedBytes = expectedPlaintextBytes + GCM_TAG_BYTES
+
+        const hasChunk = await byteReader.fillUntil(expectedSealedBytes, options.signal)
+        if (!hasChunk) {
+          await byteReader.cancel()
+          throw new Error(CORRUPTED_MESSAGE)
+        }
+
+        const sealed = byteReader.consume(expectedSealedBytes)
+        let plaintext: ArrayBuffer
+        try {
+          plaintext = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: streamNonce(noncePrefix, index, isFinal), additionalData: prefixBytes },
+            key,
+            sealed,
+          )
+        } catch {
+          await byteReader.cancel()
+          throw new Error(CORRUPTED_MESSAGE)
+        }
+        throwIfAborted(options.signal)
+
+        const plainView = new Uint8Array(plaintext)
+        if (maxPlaintext !== undefined) {
+          const remaining = Math.max(0, maxPlaintext - plaintextBytes)
+          if (plainView.byteLength >= remaining) {
+            if (remaining > 0) spool.append(plainView.subarray(0, remaining))
+            plaintextBytes += remaining
+            stoppedForPreview = true
+            reportProgress(options.onProgress, chunkCount, chunkCount, progress)
+            await byteReader.cancel()
+            break
+          }
+        }
+
+        spool.append(plainView)
+        plaintextBytes += plainView.byteLength
+        reportProgress(options.onProgress, index + 1, chunkCount, progress)
+        await yieldToEventLoop()
+      }
+    }
+
+    if (!stoppedForPreview) {
+      if (await byteReader.hasExtraBytes(options.signal)) {
+        await byteReader.cancel()
+        throw new Error(CORRUPTED_MESSAGE)
+      }
+      if (plaintextBytes !== header.size) {
+        throw new Error(CORRUPTED_MESSAGE)
+      }
+    }
+
+    return {
+      blob: await spool.finish(sanitizeDecryptedMimeType(metadata.type, 'preview')),
+      metadata,
+    }
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort)
+    await byteReader.cancel()
+  }
+}
+
+export async function verifyAndOpenEncryptedPrefix(
+  prefix: Uint8Array,
+  key: CryptoKey,
+  complete: boolean,
+): Promise<VerifiedEncryptedPrefix | null> {
+  requireBrowserEncryption()
+  if (!hasMagicBytes(prefix, MAGIC_V2_BYTES)) return null
+  const { header, bodyOffset } = readHeader(prefix, parseEncryptedHeaderV2)
+  const chunkCount = Math.max(1, Math.ceil(header.size / header.chunkSize))
+  const isFinal = chunkCount === 1
+  const expectedPlaintextBytes = isFinal ? header.size : header.chunkSize
+  const sealedBytes = expectedPlaintextBytes + GCM_TAG_BYTES
+  if (prefix.byteLength - bodyOffset < sealedBytes) {
+    if (complete) throw new Error(CORRUPTED_MESSAGE)
+    return null
+  }
+  const prefixBytes = prefix.slice(0, bodyOffset)
+  let plaintext: ArrayBuffer
+  try {
+    plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: streamNonce(base64UrlToBytes(header.noncePrefix), 0, isFinal), additionalData: prefixBytes },
+      key,
+      prefix.slice(bodyOffset, bodyOffset + sealedBytes),
+    )
+  } catch {
+    throw new Error(WRONG_KEY_MESSAGE)
+  }
+  const chunk0Plaintext = new Uint8Array(plaintext)
+  if (chunk0Plaintext.byteLength !== expectedPlaintextBytes) {
+    throw new Error(CORRUPTED_MESSAGE)
+  }
+  return {
+    header,
+    metadata: {
+      name: header.name,
+      type: header.type,
+      size: header.size,
+      createdAt: header.createdAt,
+      uploader: header.uploader,
+    },
+    prefixBytes,
+    chunk0Plaintext,
+    remainderCiphertext: prefix.subarray(bodyOffset + sealedBytes) as Uint8Array<ArrayBuffer>,
+    chunkCount,
+  }
+}
+
 /**
  * Rejects a wrong key from the start of a payload alone. `complete` says the
  * prefix is the whole file. v1 is one GCM message, so it can only be checked
@@ -1039,24 +1236,7 @@ export function decryptBlobWithCryptoKey(blob: Blob, key: CryptoKey, onProgress?
  * gets fetched.
  */
 export async function verifyEncryptedPrefix(prefix: Uint8Array, key: CryptoKey, complete: boolean): Promise<void> {
-  requireBrowserEncryption()
-  if (!hasMagicBytes(prefix, MAGIC_V2_BYTES)) return
-  const { header, bodyOffset } = readHeader(prefix, parseEncryptedHeaderV2)
-  const isFinal = header.size <= header.chunkSize
-  const sealedBytes = Math.min(header.size, header.chunkSize) + GCM_TAG_BYTES
-  if (prefix.byteLength - bodyOffset < sealedBytes) {
-    if (complete) throw new Error(CORRUPTED_MESSAGE)
-    return
-  }
-  try {
-    await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: streamNonce(base64UrlToBytes(header.noncePrefix), 0, isFinal), additionalData: prefix.slice(0, bodyOffset) },
-      key,
-      prefix.slice(bodyOffset, bodyOffset + sealedBytes),
-    )
-  } catch {
-    throw new Error(WRONG_KEY_MESSAGE)
-  }
+  await verifyAndOpenEncryptedPrefix(prefix, key, complete)
 }
 
 /**

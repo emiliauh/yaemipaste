@@ -193,6 +193,8 @@ async function decrypt(allowLarge = false) {
   largeConfirmMeta.value = null
   decrypting.value = true
   decryptStatus.value = 'Deriving decryption key…'
+  const keyPromise = resolveDecryptionKey({ password: password.value, salt: salt.value })
+  keyPromise.catch(() => undefined)
   try {
     await refreshPublicSettings()
     resolvedFileName.value = await resolveFileName(fileName.value)
@@ -203,7 +205,6 @@ async function decrypt(allowLarge = false) {
     ]
     sourceUrlsRef.value = urls
 
-    const keyPromise = resolveDecryptionKey({ password: password.value, salt: salt.value })
     decryptStatus.value = 'Checking password and downloading…'
 
     let pendingLargeMeta: EncryptedMetadata | null = null

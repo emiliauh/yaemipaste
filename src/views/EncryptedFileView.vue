@@ -237,11 +237,14 @@ async function load(allowLarge = false) {
 
   loading.value = true
   const startedAt = performance.now()
+  const keyPromise = resolveDecryptionKey({ rawKey: key.value })
+  keyPromise.catch(() => undefined)
   try {
+    statusStep.value = 'resolving'
+    status.value = 'Resolving encrypted paste…'
     await refreshPublicSettings()
     if (seq !== activeLoadSeq) return
 
-    await setStage('resolving', 'Resolving encrypted paste…')
     const resolvedName = await resolveFileName(fileName.value)
     if (seq !== activeLoadSeq) return
     resolvedFileName.value = resolvedName
@@ -249,8 +252,8 @@ async function load(allowLarge = false) {
     const urls = [fileUrl(resolvedName), downloadFileUrl(resolvedName), browserFileUrl(resolvedName)]
     sourceUrlsRef.value = urls
 
-    await setStage('downloading', 'Downloading and decrypting…')
-    const keyPromise = resolveDecryptionKey({ rawKey: key.value })
+    statusStep.value = 'downloading'
+    status.value = 'Downloading and decrypting…'
     let pendingLargeMeta: EncryptedMetadata | null = null
     const textPreviewHint = isKnownTextFileName(resolvedName)
 

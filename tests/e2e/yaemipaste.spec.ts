@@ -6368,14 +6368,17 @@ test.describe('large file handling', () => {
     const handler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
       const range = route.request().headers().range ?? ''
       log.requests.push(range)
-      const match = options.ignoreRange ? null : range.match(/^bytes=0-(\d+)$/)
-      const end = match ? Math.min(Number(match[1]), body.byteLength - 1) : body.byteLength - 1
-      const served = body.subarray(0, end + 1)
+      const boundedMatch = options.ignoreRange ? null : range.match(/^bytes=0-(\d+)$/)
+      const openMatch = options.ignoreRange || boundedMatch ? null : range.match(/^bytes=(\d+)-$/)
+      const start = openMatch ? Number(openMatch[1]) : 0
+      const end = boundedMatch ? Math.min(Number(boundedMatch[1]), body.byteLength - 1) : body.byteLength - 1
+      const isPartial = Boolean(boundedMatch || openMatch)
+      const served = body.subarray(start, end + 1)
       log.servedBytes += served.byteLength
       await route.fulfill({
-        status: match ? 206 : 200,
+        status: isPartial ? 206 : 200,
         contentType: 'application/octet-stream',
-        headers: match ? { 'content-range': `bytes 0-${end}/${body.byteLength}` } : {},
+        headers: isPartial ? { 'content-range': `bytes ${start}-${end}/${body.byteLength}` } : {},
         body: served,
       })
     }
@@ -6407,7 +6410,8 @@ test.describe('large file handling', () => {
     await submitPassword(page, 'right-password')
     await expect(page.getByRole('link', { name: 'Download file' })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'large.bin' })).toBeVisible()
-    expect(log.requests).toEqual([PREFIX_RANGE, PREFIX_RANGE, ''])
+    expect(log.requests).toEqual([PREFIX_RANGE, PREFIX_RANGE, `bytes=${ENCRYPTED_PREFIX_BYTES}-`])
+    expect(log.servedBytes).toBe(ENCRYPTED_PREFIX_BYTES + body.byteLength)
   })
 
   test('a wrong password reads only the start when the server ignores Range', async ({ page }) => {
@@ -6421,7 +6425,7 @@ test.describe('large file handling', () => {
 
     await submitPassword(page, 'right-password')
     await expect(page.getByRole('link', { name: 'Download file' })).toBeVisible()
-    expect(log.requests).toEqual([PREFIX_RANGE, PREFIX_RANGE, ''])
+    expect(log.requests).toEqual([PREFIX_RANGE, PREFIX_RANGE, `bytes=${ENCRYPTED_PREFIX_BYTES}-`])
   })
 
   test('a file inside the prefix is fetched exactly once, so one-shot files survive', async ({ page }) => {
