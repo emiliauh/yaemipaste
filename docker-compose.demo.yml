@@ -1,0 +1,31 @@
+name: yaemipaste-demo
+
+services:
+  demo-ui:
+    container_name: yaemipaste-demo-ui
+    image: ${YAEMIPASTE_DEMO_IMAGE:-ghcr.io/emiliauh/yaemipaste-demo}:${YAEMIPASTE_DEMO_TAG:-main}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VITE_DEMO_MODE: "1"
+        VITE_ENABLE_AUTH: "1"
+        VITE_ENABLE_SHAREX: "1"
+        VITE_PUBLIC_META_CACHE_BUST: "0"
+        NGINX_CONF: docker/nginx/demo.conf
+    restart: unless-stopped
+    mem_limit: 128m
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:size=16m
+      - /var/run:size=4m
+      - /tmp:size=8m
+      - /etc/nginx/conf.d:size=1m
+    ports:
+      - "${DEMO_UI_BIND:-127.0.0.1}:${DEMO_UI_PORT:-48700}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/index.html"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

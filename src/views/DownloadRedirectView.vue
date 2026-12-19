@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { encodeFileToken, publicDownloadFileUrl, resolveFileName } from '../lib/api'
+import { getDemoRuntimeHooks } from '../lib/demo/hooks'
 import { startDirectDownload } from '../lib/filePayload'
 import { usePublicSettings } from '../lib/publicSettings'
 
@@ -31,7 +32,7 @@ async function redirect() {
       window.location.replace(`/file/${encodeURIComponent(fileKey)}/preview${window.location.hash}`)
       return
     }
-    const rawUrl = publicDownloadFileUrl(fileName)
+    const rawUrl = getDemoRuntimeHooks()?.resolveDirectMediaUrl(fileName) || publicDownloadFileUrl(fileName)
     downloadHref.value = rawUrl
     downloadFileName.value = fileName
     startDirectDownload(rawUrl)

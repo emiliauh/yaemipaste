@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { publicRawFileUrl, resolveFileName } from '../lib/api'
+import { getDemoRuntimeHooks } from '../lib/demo/hooks'
 import { usePublicSettings } from '../lib/publicSettings'
 
 const route = useRoute()
@@ -28,7 +29,8 @@ async function redirect() {
       window.location.replace(`/file/${encodeURIComponent(fileKey)}/preview${window.location.hash}`)
       return
     }
-    window.location.replace(publicRawFileUrl(fileName))
+    const target = getDemoRuntimeHooks()?.resolveDirectMediaUrl(fileName) || publicRawFileUrl(fileName)
+    window.location.replace(target)
   } catch (e: any) {
     errorMessage.value = e?.message ?? 'Could not open raw file.'
     loading.value = false

@@ -6,8 +6,11 @@ import {
   authPasskeyLoginBegin,
   authPasskeyLoginFinish,
   getRememberPreference,
+  getSessionMe,
   setRememberPreference,
 } from '../lib/api'
+import { loadAvatarFromServer } from '../lib/avatar'
+import { getDemoRuntimeHooks, type DemoRole } from '../lib/demo/hooks'
 import { credentialToJson, isPasskeySupported, passkeyErrorMessage, toRequestOptions } from '../lib/passkeys'
 import { isAuthEnabled } from '../lib/features'
 import { usePublicSettings } from '../lib/publicSettings'
@@ -38,6 +41,8 @@ const turnstileMisconfigured = computed(() => publicSettings.value.turnstile_req
 
 const username = ref('')
 const password = ref('')
+const demoMode = import.meta.env.VITE_DEMO_MODE === '1' || import.meta.env.VITE_DEMO_MODE === 'true'
+const demoBusy = ref<DemoRole | null>(null)
 const error = ref('')
 const loading = ref(false)
 const passkeyLoading = ref(false)
@@ -86,6 +91,27 @@ onMounted(() => {
 onBeforeUnmount(() => {
   turnstile.destroy()
 })
+
+async function loginAsDemo(role: DemoRole) {
+  if (demoBusy.value || loading.value) return
+  const hooks = getDemoRuntimeHooks()
+  if (!hooks) {
+    setError('Demo environment is still loading. Try again.')
+    return
+  }
+  setError('')
+  demoBusy.value = role
+  try {
+    await hooks.loginAsDemoRole(role)
+    await getSessionMe({ force: true })
+    await loadAvatarFromServer()
+    void router.push('/files')
+  } catch (e: any) {
+    setError(e?.message ?? 'Could not start demo session')
+  } finally {
+    demoBusy.value = null
+  }
+}
 
 async function submit() {
   setError('')
@@ -173,6 +199,42 @@ async function loginWithPasskey() {
 
       <section class="login-surface">
         <div class="card login-card">
+          <div v-if="demoMode" class="demo-entry" data-testid="demo-login-panel">
+            <div class="demo-entry-header">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M10 2v7.31L4.6 18.4A2 2 0 0 0 6.3 21.4h11.4a2 2 0 0 0 1.7-3L14 9.31V2" />
+                <path d="M8.5 2h7" />
+                <path d="M7 15h10" />
+              </svg>
+              <span>Demo mode · Simulated data</span>
+            </div>
+            <div class="demo-entry-grid">
+              <button
+                type="button"
+                class="demo-role-btn is-admin"
+                :disabled="demoBusy !== null || loading"
+                data-testid="demo-login-admin"
+                @click="loginAsDemo('admin')"
+              >
+                <strong>{{ demoBusy === 'admin' ? 'Entering…' : 'Demo Admin' }}</strong>
+                <span>Full admin &amp; workspace</span>
+              </button>
+              <button
+                type="button"
+                class="demo-role-btn"
+                :disabled="demoBusy !== null || loading"
+                data-testid="demo-login-user"
+                @click="loginAsDemo('user')"
+              >
+                <strong>{{ demoBusy === 'user' ? 'Entering…' : 'Demo User' }}</strong>
+                <span>Files, history &amp; account</span>
+              </button>
+            </div>
+            <div class="demo-entry-divider" aria-hidden="true">
+              <span>or sign in manually</span>
+            </div>
+          </div>
+
           <form @submit.prevent="submit">
             <div class="field">
               <label for="login-username">Username</label>
@@ -485,6 +547,77 @@ async function loginWithPasskey() {
   line-height: var(--lh-body);
   margin-bottom: var(--space-3);
 }
+.demo-entry {
+  display: grid;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+.demo-entry-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+.demo-entry-header svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.demo-entry-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+.demo-role-btn {
+  display: grid;
+  gap: 2px;
+  padding: var(--space-3);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-sm);
+  background: var(--bg2);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--duration-fast) var(--ease-out), background var(--duration-fast) var(--ease-out);
+}
+.demo-role-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--surface2);
+}
+.demo-role-btn.is-admin {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border2));
+  background: var(--accent-soft);
+}
+.demo-role-btn strong {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+.demo-role-btn span {
+  font-size: var(--fs-xs);
+  color: var(--text2);
+}
+.demo-entry-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  color: var(--text3);
+  font-size: var(--fs-xs);
+}
+.demo-entry-divider::before,
+.demo-entry-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
 
 @media (max-width: 900px) {
   .page { align-items: center; }
@@ -503,5 +636,6 @@ async function loginWithPasskey() {
   }
   .password-toggle { width: calc(var(--space-6) + var(--space-2)); height: calc(var(--space-6) + var(--space-2)); }
   .password-wrap input { padding-right: var(--space-7); }
+  .demo-entry-grid { grid-template-columns: 1fr; }
 }
 </style>

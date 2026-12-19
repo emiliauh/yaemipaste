@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppSidebar from './AppSidebar.vue'
 import SettingsPanel from './SettingsPanel.vue'
@@ -15,6 +15,8 @@ const SIDEBAR_COLLAPSED_KEY = 'yp_sidebar_collapsed_v2'
 const router = useRouter()
 const route = useRoute()
 const authEnabled = isAuthEnabled()
+const demoMode = import.meta.env.VITE_DEMO_MODE === '1' || import.meta.env.VITE_DEMO_MODE === 'true'
+const DemoBanner = demoMode ? defineAsyncComponent(() => import('./DemoBanner.vue')) : null
 const showSettings = ref(false)
 const showShortcuts = ref(false)
 const settingsLayer = ref<HTMLElement | null>(null)
@@ -31,7 +33,10 @@ const activeTab = computed<'files' | 'history' | 'admin' | null>(() => {
   if (route.path === '/account-settings') return null
   return authEnabled && route.path === '/history' ? 'history' : 'files'
 })
-const workspacePageKey = computed(() => route.path.startsWith('/admin') ? 'admin' : route.path)
+const workspacePageKey = computed(() => {
+  const baseKey = route.path.startsWith('/admin') ? 'admin' : route.path
+  return demoMode ? `${baseKey}:${authState.username}` : baseKey
+})
 const showGuestAccess = computed(() => authEnabled && !authState.loggedIn)
 const mobileNavStyle = computed(() => ({
   '--mobile-scrollbar-compensation': `${mobileScrollbarWidth.value}px`,
@@ -175,6 +180,7 @@ onBeforeUnmount(() => {
     />
 
     <main ref="workspaceRef" id="main-content" tabindex="-1" class="workspace">
+      <component :is="DemoBanner" v-if="DemoBanner" />
       <section class="content">
         <Transition name="workspace-content" mode="out-in">
           <div :key="workspacePageKey" class="workspace-page">

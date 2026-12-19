@@ -16,6 +16,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
+    "build:demo": "VITE_DEMO_MODE=1 vite build --outDir dist-demo",
     "preview": "vite preview",
     "test:e2e": "playwright test",
     "api:build": "npm --prefix backend/nestjs run build",

@@ -10,6 +10,7 @@ import {
   saveAuthSession,
   type AuthSessionResponse,
 } from './client'
+import { getDemoRuntimeHooks } from '../demo/hooks'
 import { adminUploadContentUrl } from './files'
 
 export interface AdminUpload {
@@ -203,6 +204,8 @@ async function adminRequest<T>(path: string, options: RequestInit = {}, fallback
 }
 
 export async function adminUploadStreamUrl(path: string): Promise<string> {
+  const demoUrl = getDemoRuntimeHooks()?.resolveDirectMediaUrl(path)
+  if (demoUrl) return demoUrl
   const data = await adminRequest<{ stream_token?: string }>(
     '/uploads/stream-token',
     {

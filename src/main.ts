@@ -52,6 +52,10 @@ if (typeof window !== 'undefined') {
 }
 
 async function boot() {
+  if (import.meta.env.VITE_DEMO_MODE === '1' || import.meta.env.VITE_DEMO_MODE === 'true') {
+    const { installDemoRuntime } = await import('./lib/demo/runtime')
+    await installDemoRuntime()
+  }
   const { refreshPublicSettings } = usePublicSettings()
   if (hasCachedPublicSettings()) {
     // Mount immediately with cached branding and revalidate public settings in background.

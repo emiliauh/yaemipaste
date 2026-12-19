@@ -13,6 +13,7 @@ import {
   type EncryptedMetadata,
 } from '../e2ee'
 import { tokenNeedsFileResolution } from '../fileTokens'
+import { getDemoRuntimeHooks } from '../demo/hooks'
 import { uploaderIdentity } from './auth'
 import {
   AUTH_API,
@@ -264,6 +265,10 @@ function uploadForm(
   signal?: AbortSignal,
   timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
 ): Promise<string> {
+  const demo = getDemoRuntimeHooks()
+  if (demo) {
+    return demo.uploadForm(form, headers, onProgress, signal)
+  }
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new DOMException('Upload cancelled', 'AbortError'))
@@ -550,6 +555,8 @@ export function browserFileUrl(fileName: string, query = ''): string {
 }
 
 export function fileUrl(filename: string): string {
+  const demoUrl = getDemoRuntimeHooks()?.resolveDirectMediaUrl(filename)
+  if (demoUrl) return demoUrl
   return `${getPasteApiBase()}/file/${encodeFileToken(filename)}/raw`
 }
 

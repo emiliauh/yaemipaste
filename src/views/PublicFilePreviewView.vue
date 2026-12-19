@@ -18,6 +18,7 @@ import {
   type PublicFileMeta,
 } from '../lib/api'
 import { effectiveLogo, presetInnerSvg, useLogoOverride } from '../lib/branding'
+import { getDemoRuntimeHooks } from '../lib/demo/hooks'
 import { rawFileNameFromPublicPath } from '../lib/e2ee'
 import { fetchPayloadPrefix } from '../lib/filePayload'
 import { usePublicSettings } from '../lib/publicSettings'
@@ -71,9 +72,13 @@ const rawUrl = computed(() => {
   return resolvedFileName.value ? publicRawFileUrl(resolvedFileName.value) : ''
 })
 const downloadUrl = computed(() => {
-  return resolvedFileName.value ? publicDownloadFileUrl(resolvedFileName.value) : ''
+  if (!resolvedFileName.value) return ''
+  return getDemoRuntimeHooks()?.resolveDirectMediaUrl(resolvedFileName.value) || publicDownloadFileUrl(resolvedFileName.value)
 })
-const mediaUrl = computed(() => rawUrl.value)
+const mediaUrl = computed(() => {
+  if (!resolvedFileName.value) return ''
+  return getDemoRuntimeHooks()?.resolveDirectMediaUrl(resolvedFileName.value) || rawUrl.value
+})
 const displayFileName = computed(() => preferredPublicFileName(meta.value, resolvedFileName.value || requestedFileName.value))
 const effectiveMimeType = computed(() => effectivePublicMimeType(meta.value, resolvedFileName.value || requestedFileName.value))
 const isImage = computed(() => effectiveMimeType.value.startsWith('image/'))
