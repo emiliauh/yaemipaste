@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, defineAsyncComponent } from 'vue'
 import { useRoute } from 'vue-router'
-import FilesTab from '../components/FilesTab.vue'
-import HistoryTab from '../components/HistoryTab.vue'
 import { isAuthEnabled } from '../lib/features'
+
+const FilesTab = defineAsyncComponent(() => import('../components/FilesTab.vue'))
+const HistoryTab = defineAsyncComponent(() => import('../components/HistoryTab.vue'))
 
 const route = useRoute()
 const authEnabled = isAuthEnabled()

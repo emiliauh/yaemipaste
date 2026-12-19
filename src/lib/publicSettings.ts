@@ -1,5 +1,5 @@
 import { computed, readonly, ref } from 'vue'
-import { adminPublicSettings, applyRuntimePublicSettings, type PublicAdminSettings } from './api'
+import { adminPublicSettings, applyRuntimePublicSettings, resolveAuthAssetUrl, type PublicAdminSettings } from './api'
 import { applyBranding, persistBrandingTitle, readCachedBrandingTitle } from './branding'
 
 const cachedTitle = readCachedBrandingTitle()
@@ -18,6 +18,7 @@ const FALLBACK_SETTINGS: PublicAdminSettings = {
   accent_color: undefined,
   logo_type: undefined,
   logo_preset: undefined,
+  branding_logo_url: undefined,
   branding_logo: undefined,
 }
 
@@ -48,9 +49,13 @@ export function usePublicSettings() {
     if (inflight && !force) return inflight
     const request = adminPublicSettings()
       .then((settings) => {
+        const resolvedLogoUrl = settings.branding_logo_url
+          ? (resolveAuthAssetUrl(settings.branding_logo_url) ?? settings.branding_logo_url)
+          : undefined
         publicSettings.value = {
           ...FALLBACK_SETTINGS,
           ...settings,
+          branding_logo_url: resolvedLogoUrl,
           app_name: settings.app_name?.trim() || FALLBACK_SETTINGS.app_name,
           public_title: settings.public_title?.trim() || settings.app_name?.trim() || FALLBACK_SETTINGS.public_title,
         }

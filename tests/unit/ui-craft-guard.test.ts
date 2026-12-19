@@ -70,10 +70,16 @@ describe('UI craft guardrails', () => {
   })
 
   test('Admin toggle controls render switches directly without redundant StatusBadge labels', () => {
-    const adminSrc = readFileSync(join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'utf8')
-    const toggleControlMatches = adminSrc.matchAll(/<div class="setting-toggle-control">([\s\S]*?)<\/div>/g)
-    for (const match of toggleControlMatches) {
-      assert.equal(match[1].includes('<StatusBadge'), false, 'Toggle switch must not include redundant StatusBadge')
+    const adminFiles = [
+      join(REPO_ROOT, 'src', 'views', 'AdminView.vue'),
+      ...collectFiles(join(REPO_ROOT, 'src', 'components', 'admin'), new Set(['.vue'])),
+    ]
+    for (const file of adminFiles) {
+      const adminSrc = readFileSync(file, 'utf8')
+      const toggleControlMatches = adminSrc.matchAll(/<div class="setting-toggle-control">([\s\S]*?)<\/div>/g)
+      for (const match of toggleControlMatches) {
+        assert.equal(match[1].includes('<StatusBadge'), false, `${file}: toggle switch must not include redundant StatusBadge`)
+      }
     }
   })
 
@@ -118,15 +124,24 @@ describe('UI craft guardrails', () => {
     }
     assert.deepEqual(offenders, [], `Found banned filler copy: ${JSON.stringify(offenders)}`)
 
-    for (const rel of ['views/AdminView.vue', 'components/SettingsPanel.vue', 'views/AccountSettingsView.vue']) {
-      const src = readFileSync(join(REPO_ROOT, 'src', rel), 'utf8')
-      assert.equal(/<small[\s>]/i.test(src), false, `${rel} must use InfoTip instead of inline <small> descriptions`)
-      assert.equal(/class=["'][^"']*field-hint/.test(src), false, `${rel} must not render inline .field-hint blocks`)
+    const adminVueFiles = [
+      join(REPO_ROOT, 'src', 'views', 'AdminView.vue'),
+      ...collectFiles(join(REPO_ROOT, 'src', 'components', 'admin'), new Set(['.vue'])),
+    ]
+    const strictTargets = [
+      ...adminVueFiles,
+      join(REPO_ROOT, 'src', 'components', 'SettingsPanel.vue'),
+      join(REPO_ROOT, 'src', 'views', 'AccountSettingsView.vue'),
+    ]
+    for (const file of strictTargets) {
+      const src = readFileSync(file, 'utf8')
+      assert.equal(/<small[\s>]/i.test(src), false, `${file} must use InfoTip instead of inline <small> descriptions`)
+      assert.equal(/class=["'][^"']*field-hint/.test(src), false, `${file} must not render inline .field-hint blocks`)
     }
-    const adminSrc = readFileSync(join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'utf8')
-    assert.equal(adminSrc.includes('<output'), false, 'File size limit must not duplicate Unlimited/limit in an <output> element')
-    const rangeMatch = adminSrc.match(/<div class="range-labels">([\s\S]*?)<\/div>/)
-    assert.ok(rangeMatch, 'AdminView range-labels block missing')
+    const adminCombined = adminVueFiles.map((file) => readFileSync(file, 'utf8')).join('\n')
+    assert.equal(adminCombined.includes('<output'), false, 'File size limit must not duplicate Unlimited/limit in an <output> element')
+    const rangeMatch = adminCombined.match(/<div class="range-labels">([\s\S]*?)<\/div>/)
+    assert.ok(rangeMatch, 'Admin range-labels block missing')
     assert.equal(rangeMatch[1].includes('Unlimited'), false, 'Slider range-labels must not repeat Unlimited')
   })
 
@@ -134,9 +149,13 @@ describe('UI craft guardrails', () => {
     const cssSrc = readFileSync(join(REPO_ROOT, 'src', 'style.css'), 'utf8')
     assert.match(cssSrc, /\.secret-masked\s*\{[^}]*-webkit-text-security:\s*disc;/s)
 
+    const adminVueFiles = [
+      join(REPO_ROOT, 'src', 'views', 'AdminView.vue'),
+      ...collectFiles(join(REPO_ROOT, 'src', 'components', 'admin'), new Set(['.vue'])),
+    ]
     const nonLoginSecretFiles = [
       join(REPO_ROOT, 'src', 'components', 'FilesTab.vue'),
-      join(REPO_ROOT, 'src', 'views', 'AdminView.vue'),
+      ...adminVueFiles,
       join(REPO_ROOT, 'src', 'components', 'HistoryTab.vue'),
       join(REPO_ROOT, 'src', 'components', 'FilePreview.vue'),
       join(REPO_ROOT, 'src', 'views', 'PasswordFileView.vue'),
@@ -150,9 +169,9 @@ describe('UI craft guardrails', () => {
 
     const requiredIgnored = [
       [join(REPO_ROOT, 'src', 'components', 'FilesTab.vue'), 'id="upload-encrypt-password"'],
-      [join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'id="webhook-secret"'],
-      [join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'settingsForm.turnstile_secret_key'],
-      [join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'id="create-user-password"'],
+      [join(REPO_ROOT, 'src', 'components', 'admin', 'AdminWebhooksTab.vue'), 'id="webhook-secret"'],
+      [join(REPO_ROOT, 'src', 'components', 'admin', 'AdminSettingsTab.vue'), 'settingsForm.turnstile_secret_key'],
+      [join(REPO_ROOT, 'src', 'components', 'admin', 'AdminUsersTab.vue'), 'id="create-user-password"'],
       [join(REPO_ROOT, 'src', 'views', 'PasswordFileView.vue'), 'id="pw-password-input"'],
     ] as const
     for (const [file, marker] of requiredIgnored) {
@@ -175,7 +194,11 @@ describe('UI craft guardrails', () => {
       /\.file-table tr\.file-row:hover td,\s*\.file-table tr\.file-row\.active-row td\s*\{\s*background:\s*transparent;/s,
     )
 
-    const adminSrc = readFileSync(join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'utf8')
+    const adminFiles = [
+      join(REPO_ROOT, 'src', 'views', 'AdminView.vue'),
+      ...collectFiles(join(REPO_ROOT, 'src', 'components', 'admin'), new Set(['.vue', '.css'])),
+    ]
+    const adminSrc = adminFiles.map((file) => readFileSync(file, 'utf8')).join('\n')
     assert.match(adminSrc, /\.user-more\s*\{[^}]*border-radius:\s*var\(--radius-sm\);/s)
     assert.match(adminSrc, /\.upload-more\[aria-expanded="true"\]\s*\{[^}]*background:\s*var\(--surface2\);/s)
     assert.match(

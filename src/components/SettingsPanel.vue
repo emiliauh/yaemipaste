@@ -80,7 +80,7 @@ onBeforeUnmount(() => {
 async function save() {
   try {
     setPasteApiBase(apiBase.value)
-    await refreshPublicSettings(true)
+    await refreshPublicSettings()
     saved.value = true
     if (saveResetTimer !== undefined) window.clearTimeout(saveResetTimer)
     saveResetTimer = window.setTimeout(() => {

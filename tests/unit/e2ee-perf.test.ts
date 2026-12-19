@@ -28,7 +28,7 @@ import {
   setPasteApiBase,
   authLogout,
   authState,
-} from '../../src/lib/api.ts'
+} from '../../src/lib/api/index.ts'
 import { loadAdminScope, clearAdminDataCache } from '../../src/lib/adminData.ts'
 import { DEFAULT_ACCENT, PRESET_ICONS, presetInnerSvg } from '../../src/lib/branding.ts'
 import { usePublicSettings } from '../../src/lib/publicSettings.ts'

@@ -1,27 +1,31 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import cssInjectedByJsPlugin from 'vite-plugin-css-injected-by-js'
+
+const devProxy = {
+  '/auth': { target: 'http://127.0.0.1:8085', changeOrigin: true },
+  '/api': { target: 'http://127.0.0.1:8085', changeOrigin: true, rewrite: (path: string) => path.replace(/^\/api/, '') },
+  '^/file/[^/+]+/raw$': { target: 'http://127.0.0.1:8085', changeOrigin: true },
+}
 
 export default defineConfig({
-  plugins: [vue(), cssInjectedByJsPlugin()],
+  plugins: [vue()],
   worker: {
     format: 'es',
   },
   server: {
     port: 5173,
-    proxy: {
-      '/auth': { target: 'http://localhost:8085', changeOrigin: true },
-      '/api': { target: 'http://localhost:8085', changeOrigin: true, rewrite: (path) => path.replace(/^\/api/, '') },
-      // Keep the canonical public raw route direct in local development too.
-      // Encrypted links include a "+" key suffix and remain handled by the SPA.
-      '^/file/[^/+]+/raw$': { target: 'http://localhost:8085', changeOrigin: true },
-    },
+    proxy: devProxy,
+  },
+  preview: {
+    port: 4173,
+    proxy: devProxy,
   },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
     minify: 'oxc',
     cssMinify: 'lightningcss',
+    cssCodeSplit: true,
     sourcemap: false,
     reportCompressedSize: false,
     rolldownOptions: {

@@ -604,7 +604,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     }
     const owner = query.owner?.trim().toLowerCase()
     if (owner && owner !== 'all') {
-      if (owner === '__anonymous__') {
+      if (owner === '__anonymous__' || owner === 'unattributed' || owner === 'anonymous') {
         conditions.push("u.user_id IS NULL AND (u.uploader IS NULL OR LOWER(u.uploader) IN ('', 'anonymous'))")
       } else {
         conditions.push("LOWER(COALESCE(usr.username, u.uploader, '')) = ?")
@@ -619,6 +619,9 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
       else if (kind === 'text') conditions.push("(u.mime_type LIKE 'text/%' OR u.mime_type IN ('application/json','application/xml','application/javascript'))")
       else if (kind === 'expired') {
         conditions.push('u.expires_at IS NOT NULL AND u.expires_at <= ?')
+        params.push(nowMs)
+      } else if (kind === 'active') {
+        conditions.push('(u.expires_at IS NULL OR u.expires_at > ?)')
         params.push(nowMs)
       }
     }
