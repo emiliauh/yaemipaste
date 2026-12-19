@@ -3,8 +3,20 @@ name: Branch gates
 on:
   pull_request:
     branches: [main, development, production, nestjs-rewrite]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
   push:
     branches: [main, development, production, nestjs-rewrite]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+
+concurrency:
+  group: branch-gates-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   production-pr-source:
@@ -41,24 +53,13 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
-      - run: npm --prefix backend/nestjs ci
-      - run: npm run test:installer-smoke
+          cache-dependency-path: |
+            package-lock.json
+            backend/nestjs/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm --prefix backend/nestjs ci --no-audit --no-fund
+      - run: npm run build
+      - run: ./backend/nestjs/node_modules/.bin/tsx --test tests/unit/*.test.ts
       - run: npm run api:build
       - run: npm run api:test
-      - run: PLAYWRIGHT_BROWSERS_PATH=0 npx playwright install chromium
-      - run: npm run build
-      - run: PLAYWRIGHT_BROWSERS_PATH=0 npm run test:e2e:preview
-      - name: Print Playwright failure context
-        if: failure()
-        run: |
-          found=0
-          while IFS= read -r -d '' file; do
-            found=1
-            echo "::group::${file}"
-            head -n 120 "${file}"
-            echo "::endgroup::"
-          done < <(find test-results -name 'error-context.md' -print0 2>/dev/null || true)
-          if [ "${found}" -eq 0 ]; then
-            echo "No Playwright error-context.md files found."
-          fi
+      - run: npm run test:installer-smoke

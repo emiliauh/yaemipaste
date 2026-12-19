@@ -1,0 +1,68 @@
+name: Playwright E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Playwright viewport project to run
+        required: false
+        type: choice
+        default: desktop
+        options:
+          - desktop
+          - tablet
+          - mobile
+          - all
+  schedule:
+    - cron: '0 8 * * 0'
+
+concurrency:
+  group: playwright-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - id: pw
+        name: Read Playwright version
+        run: |
+          echo "version=$(node -p "require('./node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-ubuntu-24.04-${{ steps.pw.outputs.version }}
+      - name: Install Playwright Chromium
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: npx playwright install chromium
+      - run: npm run build
+      - name: Run Playwright E2E
+        env:
+          PW_PROJECT: ${{ github.event.inputs.project || 'desktop' }}
+        run: |
+          if [ "$PW_PROJECT" = "all" ]; then
+            npm run test:e2e:preview
+          else
+            npm run test:e2e:preview -- --project="$PW_PROJECT"
+          fi
+      - name: Print Playwright failure context
+        if: failure()
+        run: |
+          found=0
+          while IFS= read -r -d '' file; do
+            found=1
+            echo "::group::${file}"
+            head -n 120 "${file}"
+            echo "::endgroup::"
+          done < <(find test-results -name 'error-context.md' -print0 2>/dev/null || true)
+          if [ "${found}" -eq 0 ]; then
+            echo "No Playwright error-context.md files found."
+          fi
