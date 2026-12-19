@@ -99,19 +99,99 @@ test('demo login, Demo User flows, upload, history previews, account, and mobile
   await expect(page.getByTestId('account-password-success')).toBeVisible()
   await expect(page.getByText('Password changed')).toBeVisible()
 
-  // Mobile Preferences sheet must attach flush to bottom navbar.
+  // Mobile Preferences sheet must attach flush to bottom navbar and support drag-to-dismiss.
   if (isMobile) {
     const tabbar = page.getByTestId('mobile-tabbar')
+    const settingsLayer = page.getByTestId('settings-layer')
     await page.getByTestId('mobile-nav-preferences').click()
     const panel = page.locator('.settings-panel')
+    const dragZone = page.getByTestId('settings-sheet-drag-zone')
+    const handle = page.getByTestId('settings-sheet-handle')
     await expect(panel).toBeVisible()
     await expect.poll(() => panel.evaluate((el) => getComputedStyle(el).transform)).toBe('none')
+    await expect(dragZone).toHaveCSS('touch-action', 'none')
     const panelBox = await panel.boundingBox()
     const tabbarBox = await tabbar.boundingBox()
     expect(panelBox && tabbarBox).toBeTruthy()
     expect(Math.abs((panelBox!.y + panelBox!.height) - tabbarBox!.y)).toBeLessThanOrEqual(1)
-    await page.getByTestId('settings-layer').locator('.overlay').click({ position: { x: 8, y: 8 } })
-    await expect(page.getByTestId('settings-layer')).toBeHidden()
+
+    // Short slow drag snaps back open and stays flush.
+    const handleBox = await handle.boundingBox()
+    expect(handleBox).toBeTruthy()
+    const startX = handleBox!.x + handleBox!.width / 2
+    const startY = handleBox!.y + handleBox!.height / 2
+    await page.mouse.move(startX, startY)
+    await page.mouse.down()
+    await page.mouse.move(startX, startY + 40, { steps: 6 })
+    const midTy = await panel.evaluate((el) => new DOMMatrix(getComputedStyle(el).transform).m42)
+    expect(midTy).toBeGreaterThanOrEqual(25)
+    await page.waitForTimeout(130)
+    await page.mouse.up()
+    await expect(settingsLayer).toBeVisible()
+    await expect.poll(() => panel.evaluate((el) => getComputedStyle(el).transform)).toBe('none')
+    const snappedBox = await panel.boundingBox()
+    expect(snappedBox && tabbarBox).toBeTruthy()
+    expect(Math.abs((snappedBox!.y + snappedBox!.height) - tabbarBox!.y)).toBeLessThanOrEqual(1)
+
+    // Drag past 80px threshold dismisses the sheet.
+    await page.mouse.move(startX, startY)
+    await page.mouse.down()
+    await page.mouse.move(startX, startY + 115, { steps: 6 })
+    await page.mouse.up()
+    await expect(settingsLayer).toBeHidden()
+
+    // Fast downward flick on the header dismisses the sheet.
+    await page.getByTestId('mobile-nav-preferences').click()
+    await expect(panel).toBeVisible()
+    await expect.poll(() => panel.evaluate((el) => getComputedStyle(el).transform)).toBe('none')
+    const headingBox = await panel.getByRole('heading', { name: 'Preferences' }).boundingBox()
+    expect(headingBox).toBeTruthy()
+    await page.mouse.move(headingBox!.x + headingBox!.width / 2, headingBox!.y + headingBox!.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(headingBox!.x + headingBox!.width / 2, headingBox!.y + headingBox!.height / 2 + 45, { steps: 2 })
+    await page.mouse.up()
+    await expect(settingsLayer).toBeHidden()
+
+    // Header buttons remain clickable and Escape still closes.
+    await page.getByTestId('mobile-nav-preferences').click()
+    await expect(panel).toBeVisible()
+    await panel.getByRole('button', { name: 'Cancel' }).click()
+    await expect(settingsLayer).toBeHidden()
+
+    await page.getByTestId('mobile-nav-preferences').click()
+    await expect(panel).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(settingsLayer).toBeHidden()
+
+    // Drag-to-dismiss also works under reduced motion.
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.getByTestId('mobile-nav-preferences').click()
+    await expect(panel).toBeVisible()
+    const reducedHandle = await handle.boundingBox()
+    expect(reducedHandle).toBeTruthy()
+    await page.mouse.move(reducedHandle!.x + reducedHandle!.width / 2, reducedHandle!.y + reducedHandle!.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(reducedHandle!.x + reducedHandle!.width / 2, reducedHandle!.y + reducedHandle!.height / 2 + 110, { steps: 4 })
+    await page.mouse.up()
+    await expect(settingsLayer).toBeHidden()
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+  } else {
+    // Desktop popover ignores header drags and stays in place.
+    const settingsLayer = page.getByTestId('settings-layer')
+    await page.getByRole('button', { name: 'Preferences' }).click()
+    const panel = page.locator('.settings-panel')
+    await expect(panel).toBeVisible()
+    await expect.poll(() => panel.evaluate((el) => getComputedStyle(el).transform)).toBe('none')
+    const headingBox = await panel.getByRole('heading', { name: 'Preferences' }).boundingBox()
+    expect(headingBox).toBeTruthy()
+    await page.mouse.move(headingBox!.x + headingBox!.width / 2, headingBox!.y + headingBox!.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(headingBox!.x + headingBox!.width / 2, headingBox!.y + headingBox!.height / 2 + 120, { steps: 5 })
+    await page.mouse.up()
+    await expect(settingsLayer).toBeVisible()
+    await expect(panel).toHaveCSS('transform', 'none')
+    await page.keyboard.press('Escape')
+    await expect(settingsLayer).toBeHidden()
   }
 
   expect(violations).toEqual([])

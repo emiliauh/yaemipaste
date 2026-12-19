@@ -19,6 +19,7 @@ import { credentialToJson, isPasskeySupported, passkeyErrorMessage, toCreationOp
 import { useNotificationStore } from '../stores/notifications'
 import { isAuthEnabled } from '../lib/features'
 import { usePublicSettings } from '../lib/publicSettings'
+import { createSheetDragTracker } from '../lib/sheetDrag'
 import { useTheme, type ThemeMode } from '../lib/theme'
 import RepositoryLink from './RepositoryLink.vue'
 import { useAvatar } from '../lib/avatar'
@@ -56,7 +57,149 @@ const passkeyError = ref('')
 const renameTargetId = ref<number | null>(null)
 const renameValue = ref('')
 const renameInput = ref<HTMLInputElement | null>(null)
+const panelRef = ref<HTMLElement | null>(null)
+const sheetDragging = ref(false)
+const sheetSnappingBack = ref(false)
+const sheetDismissing = ref(false)
+const sheetDragOffset = ref(0)
+const sheetDismissOffset = ref(0)
 let saveResetTimer: number | undefined
+let snapBackTimer: number | undefined
+let activePointerId: number | null = null
+let dragZoneEl: HTMLElement | null = null
+let dragTracker: ReturnType<typeof createSheetDragTracker> | null = null
+
+const sheetStyle = computed(() => {
+  if (sheetDismissing.value) {
+    return { transform: `translate3d(0, ${sheetDismissOffset.value}px, 0)` }
+  }
+  if (sheetDragging.value && sheetDragOffset.value > 0) {
+    return { transform: `translate3d(0, ${sheetDragOffset.value}px, 0)` }
+  }
+  return undefined
+})
+
+function isMobileSheetViewport(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia('(max-width: 600px)').matches
+}
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+function isInteractiveDragTarget(target: EventTarget | null): boolean {
+  return Boolean(target instanceof Element && target.closest('button, a, input, select, textarea, label, [role="button"]'))
+}
+
+function clearSnapBack() {
+  if (snapBackTimer !== undefined) {
+    window.clearTimeout(snapBackTimer)
+    snapBackTimer = undefined
+  }
+  sheetSnappingBack.value = false
+}
+
+function detachSheetDragListeners() {
+  if (typeof window === 'undefined') return
+  window.removeEventListener('pointermove', onSheetPointerMove)
+  window.removeEventListener('pointerup', onSheetPointerUp)
+  window.removeEventListener('pointercancel', onSheetPointerCancel)
+}
+
+function releaseActiveDragCapture(pointerId: number | null) {
+  if (pointerId === null || !dragZoneEl) return
+  try {
+    if (dragZoneEl.hasPointerCapture(pointerId)) {
+      dragZoneEl.releasePointerCapture(pointerId)
+    }
+  } catch {
+    // Synthetic or already-released pointers can throw NotFoundError.
+  }
+}
+
+function onSheetPointerDown(event: PointerEvent) {
+  if (!isMobileSheetViewport() || passkeyModalOpen.value || sheetDismissing.value || activePointerId !== null) return
+  if (event.isPrimary === false || (event.pointerType === 'mouse' && event.button !== 0)) return
+  if (isInteractiveDragTarget(event.target)) return
+
+  clearSnapBack()
+  activePointerId = event.pointerId
+  dragZoneEl = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  dragTracker = createSheetDragTracker(event.clientY, event.timeStamp || performance.now())
+  try {
+    dragZoneEl?.setPointerCapture(event.pointerId)
+  } catch {
+    // Window listeners below remain active when pointer capture is unavailable.
+  }
+  window.addEventListener('pointermove', onSheetPointerMove, { passive: false })
+  window.addEventListener('pointerup', onSheetPointerUp)
+  window.addEventListener('pointercancel', onSheetPointerCancel)
+}
+
+function onSheetPointerMove(event: PointerEvent) {
+  if (event.pointerId !== activePointerId || !dragTracker) return
+  const result = dragTracker.move(event.clientY, event.timeStamp || performance.now())
+  if (!sheetDragging.value && !result.activated) return
+  sheetDragging.value = true
+  sheetDragOffset.value = result.offset
+  if (event.cancelable) event.preventDefault()
+}
+
+function finishSheetDrag(event: PointerEvent, cancelled: boolean) {
+  if (event.pointerId !== activePointerId) return
+  const tracker = dragTracker
+  const wasDragging = sheetDragging.value
+  const offsetBefore = sheetDragOffset.value
+  const pointerId = activePointerId
+
+  detachSheetDragListeners()
+  releaseActiveDragCapture(pointerId)
+  activePointerId = null
+  dragZoneEl = null
+  dragTracker = null
+
+  if (!wasDragging || !tracker) {
+    sheetDragging.value = false
+    sheetDragOffset.value = 0
+    return
+  }
+
+  const endResult = cancelled
+    ? { offset: offsetBefore, velocityPxPerMs: 0, shouldDismiss: false }
+    : tracker.end(event.clientY, event.timeStamp || performance.now(), panelRef.value?.offsetHeight ?? 0)
+
+  if (endResult.shouldDismiss) {
+    sheetDismissOffset.value = Math.max(panelRef.value?.offsetHeight ?? 420, endResult.offset + 40)
+    sheetDragging.value = false
+    sheetDismissing.value = true
+    emit('close')
+    return
+  }
+
+  sheetDragging.value = false
+  sheetDragOffset.value = 0
+  if (offsetBefore > 0 && !prefersReducedMotion()) {
+    sheetSnappingBack.value = true
+    snapBackTimer = window.setTimeout(() => {
+      sheetSnappingBack.value = false
+      snapBackTimer = undefined
+    }, 260)
+  }
+}
+
+function onSheetPointerUp(event: PointerEvent) {
+  finishSheetDrag(event, false)
+}
+
+function onSheetPointerCancel(event: PointerEvent) {
+  finishSheetDrag(event, true)
+}
+
+function onSheetTransitionEnd(event: TransitionEvent) {
+  if (event.target === panelRef.value && event.propertyName === 'transform' && sheetSnappingBack.value) {
+    clearSnapBack()
+  }
+}
 
 function handlePasskeyModalClose() {
   if (renameTargetId.value !== null) {
@@ -75,6 +218,12 @@ onBeforeUnmount(() => {
     window.clearTimeout(saveResetTimer)
     saveResetTimer = undefined
   }
+  clearSnapBack()
+  detachSheetDragListeners()
+  releaseActiveDragCapture(activePointerId)
+  activePointerId = null
+  dragZoneEl = null
+  dragTracker = null
 })
 
 async function save() {
@@ -216,13 +365,27 @@ async function submitRename(item: PasskeySummary) {
 <template>
   <!-- id lives here: this component has multiple roots, so an id passed by a
        parent cannot be inherited and the sidebar's aria-controls would dangle. -->
-  <div id="settings-panel" class="settings-panel">
-    <div class="settings-sheet-handle" aria-hidden="true"></div>
-    <div class="settings-header">
-      <h2 class="settings-heading">Preferences</h2>
-      <div class="row">
-        <button type="button" class="btn-ghost btn-sm" @click="emit('close')">Cancel</button>
-        <button type="button" class="btn-primary btn-sm" @click="save">{{ saved ? 'Saved' : 'Save' }}</button>
+  <div
+    id="settings-panel"
+    ref="panelRef"
+    class="settings-panel"
+    :class="{ 'is-dragging': sheetDragging, 'is-snapping-back': sheetSnappingBack }"
+    :style="sheetStyle"
+    @transitionend="onSheetTransitionEnd"
+  >
+    <div
+      class="settings-sheet-drag-zone"
+      :class="{ 'is-dragging': sheetDragging }"
+      data-testid="settings-sheet-drag-zone"
+      @pointerdown="onSheetPointerDown"
+    >
+      <div class="settings-sheet-handle" data-testid="settings-sheet-handle" aria-hidden="true"></div>
+      <div class="settings-header">
+        <h2 class="settings-heading">Preferences</h2>
+        <div class="row">
+          <button type="button" class="btn-ghost btn-sm" @click="emit('close')">Cancel</button>
+          <button type="button" class="btn-primary btn-sm" @click="save">{{ saved ? 'Saved' : 'Save' }}</button>
+        </div>
       </div>
     </div>
 
@@ -402,6 +565,9 @@ async function submitRename(item: PasskeySummary) {
 </template>
 
 <style scoped>
+.settings-sheet-drag-zone {
+  display: contents;
+}
 .settings-sheet-handle {
   display: none;
 }
@@ -671,6 +837,31 @@ async function submitRename(item: PasskeySummary) {
 }
 
 @media (max-width: 600px) {
+  .settings-panel {
+    overscroll-behavior-y: contain;
+  }
+  .settings-panel.is-dragging {
+    transition: none !important;
+    will-change: transform;
+  }
+  .settings-panel.is-snapping-back {
+    transition: transform 200ms var(--ease-out);
+    will-change: transform;
+  }
+  .settings-sheet-drag-zone {
+    display: block;
+    margin: calc(-1 * var(--space-4)) calc(-1 * var(--space-4)) var(--space-3);
+    padding: var(--space-4) var(--space-4) 0;
+    touch-action: none;
+    user-select: none;
+    cursor: grab;
+  }
+  .settings-sheet-drag-zone.is-dragging {
+    cursor: grabbing;
+  }
+  .settings-sheet-drag-zone .settings-header {
+    margin-bottom: 0;
+  }
   .settings-sheet-handle {
     display: block;
     width: 36px;
@@ -678,6 +869,9 @@ async function submitRename(item: PasskeySummary) {
     margin: 0 auto 12px;
     border-radius: var(--radius-full);
     background: var(--border2);
+  }
+  .settings-panel.is-dragging .settings-sheet-handle {
+    background: var(--text3);
   }
 }
 </style>

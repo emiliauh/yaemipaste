@@ -4192,6 +4192,34 @@ test('mobile Preferences docks flush to the bottom navbar and toggles closed', a
   expect(sheetStyles.bottomRight).toBe(0)
   expect(sheetStyles.bg).toBe(tabbarStyles.bg)
   expect(tabbarStyles.beforeDisplay === 'none' || tabbarStyles.beforeContent === 'none').toBe(true)
+
+  const dragZone = page.getByTestId('settings-sheet-drag-zone')
+  const handle = page.getByTestId('settings-sheet-handle')
+  await expect(dragZone).toHaveCSS('touch-action', 'none')
+
+  const handleBox = await handle.boundingBox()
+  expect(handleBox).not.toBeNull()
+  const hx = handleBox!.x + handleBox!.width / 2
+  const hy = handleBox!.y + handleBox!.height / 2
+  await page.mouse.move(hx, hy)
+  await page.mouse.down()
+  await page.mouse.move(hx, hy + 40, { steps: 6 })
+  const midDragTy = await panel.evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).m42)
+  expect(midDragTy).toBeGreaterThanOrEqual(25)
+  await page.waitForTimeout(130)
+  await page.mouse.up()
+  await expect(page.getByTestId('settings-layer')).toBeVisible()
+  await expect.poll(() => panel.evaluate((element) => getComputedStyle(element).transform)).toBe('none')
+
+  await page.mouse.move(hx, hy)
+  await page.mouse.down()
+  await page.mouse.move(hx, hy + 115, { steps: 6 })
+  await page.mouse.up()
+  await expect(page.getByTestId('settings-layer')).toBeHidden()
+
+  await preferences.click()
+  await expect(panel).toBeVisible()
+  await expect.poll(() => panel.evaluate((element) => getComputedStyle(element).transform)).toBe('none')
   await page.getByTestId('settings-layer').locator('.overlay').click({ position: { x: 8, y: 8 } })
   await expect(page.getByTestId('settings-layer')).toBeHidden()
 })
