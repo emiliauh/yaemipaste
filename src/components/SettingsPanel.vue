@@ -312,6 +312,7 @@ async function submitRename(item: PasskeySummary) {
   <BaseModal
     :open="passkeyModalOpen"
     max-width="540px"
+    max-height="min(85dvh, 680px)"
     :z-index="1200"
     :busy="passkeyBusy"
     backdrop-class="passkey-backdrop"
@@ -573,14 +574,11 @@ async function submitRename(item: PasskeySummary) {
   justify-content: center;
   gap: var(--space-2);
 }
-.passkey-modal {
-  max-height: min(85dvh, 680px);
-}
 .passkey-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: var(--space-3);
+  margin-bottom: var(--space-4);
 }
 .passkey-header h2 {
   font-size: var(--fs-h1);

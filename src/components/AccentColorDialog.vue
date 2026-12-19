@@ -197,68 +197,70 @@ watch(() => props.open, (open) => {
     :initial-focus-ref="closeButtonRef"
     @close="cancel"
   >
-    <header class="accent-dialog-header">
-      <h2>Accent color</h2>
-      <button ref="closeButtonRef" class="btn-ghost icon-close" type="button" aria-label="Close color picker" @click="cancel">✕</button>
-    </header>
+    <div class="accent-dialog-stack">
+      <header class="accent-dialog-header">
+        <h2>Accent color</h2>
+        <button ref="closeButtonRef" class="btn-ghost icon-close" type="button" aria-label="Close color picker" @click="cancel">✕</button>
+      </header>
 
-    <div class="accent-dialog-body">
-      <div class="accent-wheel-wrap">
-        <canvas
-          ref="wheelCanvas"
-          class="accent-wheel"
-          width="180"
-          height="180"
-          tabindex="0"
-          role="img"
-          :aria-label="`Color wheel, current color ${hexText}. Use arrow keys to adjust hue and saturation.`"
-          @pointerdown="onPointerDown"
-          @pointermove="onPointerMove"
-          @pointerup="onPointerUp"
-          @pointercancel="onPointerUp"
-          @keydown="onWheelKeydown"
-        ></canvas>
-      </div>
-      <div class="accent-controls">
-        <label class="accent-range">
-          <span>Hue</span>
-          <input type="range" min="0" max="360" :value="Math.round(hue)" aria-label="Hue" @input="onHueChange" />
-        </label>
-        <label class="accent-range">
-          <span>Lightness</span>
-          <input type="range" min="0" max="100" :value="Math.round(light * 100)" aria-label="Lightness" @input="onLightChange" />
-        </label>
-        <label class="accent-hex" for="accent-hex-input">
-          <span>Hex</span>
-          <input
-            id="accent-hex-input"
-            v-model="hexText"
-            inputmode="text"
-            spellcheck="false"
-            aria-label="Hex color"
-            :aria-invalid="!hexValid"
-            :aria-describedby="!hexValid ? 'accent-hex-error' : undefined"
-            :class="{ 'is-invalid': !hexValid }"
-            @input="onHexInput"
-          />
-        </label>
-        <p v-if="!hexValid" id="accent-hex-error" class="accent-error" role="alert">Enter a 6-digit hex color like #f5b32e.</p>
-        <div class="accent-preview-row">
-          <span class="accent-preview-label">Preview</span>
-          <span class="accent-swatch" :style="{ background: hexText }"></span>
+      <div class="accent-dialog-body">
+        <div class="accent-wheel-wrap">
+          <canvas
+            ref="wheelCanvas"
+            class="accent-wheel"
+            width="180"
+            height="180"
+            tabindex="0"
+            role="img"
+            :aria-label="`Color wheel, current color ${hexText}. Use arrow keys to adjust hue and saturation.`"
+            @pointerdown="onPointerDown"
+            @pointermove="onPointerMove"
+            @pointerup="onPointerUp"
+            @pointercancel="onPointerUp"
+            @keydown="onWheelKeydown"
+          ></canvas>
+        </div>
+        <div class="accent-controls">
+          <label class="accent-range">
+            <span>Hue</span>
+            <input type="range" min="0" max="360" :value="Math.round(hue)" aria-label="Hue" @input="onHueChange" />
+          </label>
+          <label class="accent-range">
+            <span>Lightness</span>
+            <input type="range" min="0" max="100" :value="Math.round(light * 100)" aria-label="Lightness" @input="onLightChange" />
+          </label>
+          <label class="accent-hex" for="accent-hex-input">
+            <span>Hex</span>
+            <input
+              id="accent-hex-input"
+              v-model="hexText"
+              inputmode="text"
+              spellcheck="false"
+              aria-label="Hex color"
+              :aria-invalid="!hexValid"
+              :aria-describedby="!hexValid ? 'accent-hex-error' : undefined"
+              :class="{ 'is-invalid': !hexValid }"
+              @input="onHexInput"
+            />
+          </label>
+          <p v-if="!hexValid" id="accent-hex-error" class="accent-error" role="alert">Enter a 6-digit hex color like #f5b32e.</p>
+          <div class="accent-preview-row">
+            <span class="accent-preview-label">Preview</span>
+            <span class="accent-swatch" :style="{ background: hexText }"></span>
+          </div>
         </div>
       </div>
-    </div>
 
-    <footer class="accent-dialog-actions">
-      <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
-      <button class="btn-primary" type="button" data-testid="accent-save" @click="save">Save</button>
-    </footer>
+      <footer class="accent-dialog-actions">
+        <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
+        <button class="btn-primary" type="button" data-testid="accent-save" @click="save">Save</button>
+      </footer>
+    </div>
   </BaseModal>
 </template>
 
 <style scoped>
-.accent-dialog {
+.accent-dialog-stack {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -346,6 +348,8 @@ watch(() => props.open, (open) => {
   display: flex;
   justify-content: flex-end;
   gap: var(--space-2);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
 }
 .accent-dialog-actions .btn-primary {
   min-width: 88px;

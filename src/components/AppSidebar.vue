@@ -344,7 +344,7 @@ function toggleCompactTheme() {
     </div>
   </aside>
 
-  <nav class="mobile-tabbar" aria-label="Primary mobile" data-testid="mobile-tabbar">
+  <nav class="mobile-tabbar" :class="{ 'settings-open': settingsOpen }" aria-label="Primary mobile" data-testid="mobile-tabbar">
     <div class="mobile-tabbar-grid">
       <button
         type="button"
@@ -952,6 +952,10 @@ function toggleCompactTheme() {
     height: 2px;
     border-radius: var(--radius-full);
     background: var(--accent);
+  }
+
+  .mobile-tabbar.settings-open .mobile-tabbar-grid button.active::before {
+    display: none;
   }
 
   .mobile-tabbar-grid button.active .nav-icon {

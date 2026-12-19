@@ -4128,22 +4128,24 @@ test('admin Preferences control opens and fades closed on desktop and mobile', a
   await expect(preferences).toHaveAttribute('aria-expanded', 'false')
 })
 
-test('mobile Preferences toggles the detached settings panel closed', async ({ page }) => {
+test('mobile Preferences docks flush to the bottom navbar and toggles closed', async ({ page }) => {
   await signInAsAdmin(page)
   await mockAdminApi(page)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/admin')
 
   await openMobileNavigationMenu(page)
+  const tabbar = page.getByTestId('mobile-tabbar')
   const preferences = page.getByTestId('mobile-nav-preferences')
   await preferences.click()
   await expect(page.getByTestId('settings-layer')).toBeVisible()
   await expect(preferences).toBeVisible()
   await expect(preferences).toHaveAttribute('aria-expanded', 'true')
+  await expect(tabbar).toHaveClass(/settings-open/)
   const panel = page.locator('.settings-panel')
   const enteringPanelBox = await panel.boundingBox()
   const preferencesBox = await preferences.boundingBox()
-  const enteringTabbarBox = await page.getByTestId('mobile-tabbar').boundingBox()
+  const enteringTabbarBox = await tabbar.boundingBox()
   expect(enteringPanelBox).not.toBeNull()
   expect(preferencesBox).not.toBeNull()
   expect(enteringTabbarBox).not.toBeNull()
@@ -4152,17 +4154,44 @@ test('mobile Preferences toggles the detached settings panel closed', async ({ p
     expect(enteringPanelBox.x + enteringPanelBox.width).toBeCloseTo(enteringTabbarBox.x + enteringTabbarBox.width, 1)
   }
   await expect.poll(() => panel.evaluate((element) => getComputedStyle(element).transform)).toBe('none')
-    const panelBox = await panel.boundingBox()
-    const tabbarBox = await page.getByTestId('mobile-tabbar').boundingBox()
-    expect(panelBox).not.toBeNull()
-    expect(tabbarBox).not.toBeNull()
-    if (panelBox && tabbarBox) {
-      expect(panelBox.x).toBeGreaterThanOrEqual(0)
-      expect(panelBox.x + panelBox.width).toBeLessThanOrEqual(390)
+  const panelBox = await panel.boundingBox()
+  const tabbarBox = await tabbar.boundingBox()
+  expect(panelBox).not.toBeNull()
+  expect(tabbarBox).not.toBeNull()
+  if (panelBox && tabbarBox) {
+    expect(panelBox.x).toBeGreaterThanOrEqual(0)
+    expect(panelBox.x + panelBox.width).toBeLessThanOrEqual(390)
+    expect(Math.abs((panelBox.y + panelBox.height) - tabbarBox.y)).toBeLessThanOrEqual(1)
+  }
+  if (panelBox && preferencesBox) {
+    expect(panelBox.y + panelBox.height).toBeLessThanOrEqual(preferencesBox.y)
+  }
+  const sheetStyles = await panel.evaluate((element) => {
+    const cs = getComputedStyle(element)
+    return {
+      bg: cs.backgroundColor,
+      topLeft: Number.parseFloat(cs.borderTopLeftRadius),
+      topRight: Number.parseFloat(cs.borderTopRightRadius),
+      bottomLeft: Number.parseFloat(cs.borderBottomLeftRadius),
+      bottomRight: Number.parseFloat(cs.borderBottomRightRadius),
     }
-    if (panelBox && preferencesBox) {
-      expect(panelBox.y + panelBox.height).toBeLessThanOrEqual(preferencesBox.y - 6)
+  })
+  const tabbarStyles = await tabbar.evaluate((element) => {
+    const cs = getComputedStyle(element)
+    const activeBtn = element.querySelector('.mobile-tabbar-grid button.active')
+    const before = activeBtn ? getComputedStyle(activeBtn, '::before') : null
+    return {
+      bg: cs.backgroundColor,
+      beforeDisplay: before?.display ?? 'none',
+      beforeContent: before?.content ?? 'none',
     }
+  })
+  expect(sheetStyles.topLeft).toBeGreaterThanOrEqual(15)
+  expect(sheetStyles.topRight).toBeGreaterThanOrEqual(15)
+  expect(sheetStyles.bottomLeft).toBe(0)
+  expect(sheetStyles.bottomRight).toBe(0)
+  expect(sheetStyles.bg).toBe(tabbarStyles.bg)
+  expect(tabbarStyles.beforeDisplay === 'none' || tabbarStyles.beforeContent === 'none').toBe(true)
   await page.getByTestId('settings-layer').locator('.overlay').click({ position: { x: 8, y: 8 } })
   await expect(page.getByTestId('settings-layer')).toBeHidden()
 })
@@ -6091,6 +6120,55 @@ test('branding dialogs fit within the mobile viewport without horizontal overflo
   expect(logoBox).not.toBeNull()
   expect(logoBox!.width).toBeLessThanOrEqual(390)
   await expect.poll(() => page.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth))).toBeLessThanOrEqual(390)
+})
+
+test('branding dialogs preserve vertical spacing and balanced 4x2 logo grid', async ({ page }) => {
+  await signInAsAdmin(page)
+  await mockAdminRoutes(page, { app_name: 'yaemipaste', public_title: 'yaemipaste', upload_access_mode: 'private' })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await openAdminSettings(page)
+
+  await page.getByTestId('logo-open').click()
+  const logoDialog = page.getByRole('dialog', { name: 'Choose site logo' })
+  await expect(logoDialog).toBeVisible()
+  const logoHeaderBox = await logoDialog.locator('.logo-dialog-header').boundingBox()
+  const logoToggleBox = await logoDialog.locator('.logo-mode-toggle').boundingBox()
+  const logoGridBox = await logoDialog.locator('.logo-preset-grid').boundingBox()
+  const logoFooter = logoDialog.locator('.logo-dialog-footer')
+  const logoFooterBox = await logoFooter.boundingBox()
+  expect(logoHeaderBox && logoToggleBox && logoGridBox && logoFooterBox).toBeTruthy()
+  expect(logoToggleBox!.y - (logoHeaderBox!.y + logoHeaderBox!.height)).toBeGreaterThanOrEqual(12)
+  expect(logoGridBox!.y - (logoToggleBox!.y + logoToggleBox!.height)).toBeGreaterThanOrEqual(12)
+  expect(logoFooterBox!.y - (logoGridBox!.y + logoGridBox!.height)).toBeGreaterThanOrEqual(12)
+  expect(await logoFooter.evaluate((el) => Number.parseFloat(getComputedStyle(el).borderTopWidth))).toBeGreaterThanOrEqual(1)
+
+  const presets = logoDialog.locator('.logo-preset')
+  await expect(presets).toHaveCount(8)
+  const presetBoxes = await presets.evaluateAll((els) => els.map((el) => {
+    const r = el.getBoundingClientRect()
+    return { y: r.y, width: r.width }
+  }))
+  for (let i = 1; i < 4; i++) {
+    expect(Math.abs(presetBoxes[i].y - presetBoxes[0].y)).toBeLessThanOrEqual(1)
+    expect(Math.abs(presetBoxes[i + 4].y - presetBoxes[4].y)).toBeLessThanOrEqual(1)
+  }
+  for (const box of presetBoxes) {
+    expect(Math.abs(box.width - presetBoxes[0].width)).toBeLessThanOrEqual(1)
+  }
+  await logoDialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(logoDialog).toBeHidden()
+
+  await page.getByTestId('accent-open').click()
+  const accentDialog = page.getByRole('dialog', { name: 'Choose accent color' })
+  await expect(accentDialog).toBeVisible()
+  const accentHeaderBox = await accentDialog.locator('.accent-dialog-header').boundingBox()
+  const accentBodyBox = await accentDialog.locator('.accent-dialog-body').boundingBox()
+  const accentActions = accentDialog.locator('.accent-dialog-actions')
+  const accentActionsBox = await accentActions.boundingBox()
+  expect(accentHeaderBox && accentBodyBox && accentActionsBox).toBeTruthy()
+  expect(accentBodyBox!.y - (accentHeaderBox!.y + accentHeaderBox!.height)).toBeGreaterThanOrEqual(12)
+  expect(accentActionsBox!.y - (accentBodyBox!.y + accentBodyBox!.height)).toBeGreaterThanOrEqual(12)
+  expect(await accentActions.evaluate((el) => Number.parseFloat(getComputedStyle(el).borderTopWidth))).toBeGreaterThanOrEqual(1)
 })
 
 test('branding dialog close buttons use the squircle icon-close style', async ({ page }) => {

@@ -341,9 +341,9 @@ onBeforeUnmount(() => {
     --settings-panel-left: 0;
     --settings-panel-right: 0;
     --settings-panel-top: auto;
-    --settings-panel-bottom: calc(66px + env(safe-area-inset-bottom, 0px));
+    --settings-panel-bottom: calc(58px + env(safe-area-inset-bottom, 0px));
     --settings-panel-width: 100%;
-    --settings-panel-max-height: calc(100dvh - 82px - env(safe-area-inset-bottom, 0px));
+    --settings-panel-max-height: calc(100dvh - 70px - env(safe-area-inset-bottom, 0px));
   }
 }
 @media (min-width: 601px) and (max-width: 960px) {

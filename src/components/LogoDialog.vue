@@ -97,60 +97,63 @@ watch(() => props.open, (open) => {
     :initial-focus-ref="closeButtonRef"
     @close="cancel"
   >
-    <header class="logo-dialog-header">
-      <h2>Site logo</h2>
-      <button ref="closeButtonRef" class="btn-ghost icon-close" type="button" aria-label="Close logo picker" @click="cancel">✕</button>
-    </header>
+    <div class="logo-dialog-stack">
+      <header class="logo-dialog-header">
+        <h2>Site logo</h2>
+        <button ref="closeButtonRef" class="btn-ghost icon-close" type="button" aria-label="Close logo picker" @click="cancel">✕</button>
+      </header>
 
-    <div class="logo-mode-toggle" role="group" aria-label="Logo source">
-      <button :class="{ selected: mode === 'preset' }" :aria-pressed="mode === 'preset'" type="button" @click="mode = 'preset'">Preset icon</button>
-      <button :class="{ selected: mode === 'upload' }" :aria-pressed="mode === 'upload'" type="button" @click="mode = 'upload'">Upload image</button>
-    </div>
-
-    <div v-if="mode === 'preset'" class="logo-preset-grid">
-      <button
-        v-for="key in presetKeys"
-        :key="key"
-        type="button"
-        class="logo-preset"
-        :class="{ selected: presetSelected === key }"
-        :aria-pressed="presetSelected === key"
-        :aria-label="'Use ' + key + ' icon'"
-        @click="selectPreset(key)"
-      >
-        <svg viewBox="0 0 24 24" aria-hidden="true" v-html="presetInnerSvg(key)"></svg>
-      </button>
-    </div>
-
-    <div v-else class="logo-upload">
-      <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/webp,image/x-icon,image/svg+xml" hidden tabindex="-1" aria-hidden="true" @change="onFileChange" />
-      <div class="logo-upload-preview">
-        <img v-if="uploadDataUrl" :src="uploadDataUrl" alt="Uploaded logo preview" />
-        <span v-else class="logo-upload-placeholder">No image selected</span>
+      <div class="logo-mode-toggle" role="group" aria-label="Logo source">
+        <button :class="{ selected: mode === 'preset' }" :aria-pressed="mode === 'preset'" type="button" @click="mode = 'preset'">Preset icon</button>
+        <button :class="{ selected: mode === 'upload' }" :aria-pressed="mode === 'upload'" type="button" @click="mode = 'upload'">Upload image</button>
       </div>
-      <button class="btn-secondary" type="button" @click="chooseUpload">Choose image…</button>
-      <p v-if="fileName" class="logo-upload-name">{{ fileName }}</p>
+
+      <div v-if="mode === 'preset'" class="logo-preset-grid">
+        <button
+          v-for="key in presetKeys"
+          :key="key"
+          type="button"
+          class="logo-preset"
+          :class="{ selected: presetSelected === key }"
+          :aria-pressed="presetSelected === key"
+          :aria-label="'Use ' + key + ' icon'"
+          @click="selectPreset(key)"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true" v-html="presetInnerSvg(key)"></svg>
+        </button>
+      </div>
+
+      <div v-else class="logo-upload">
+        <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/webp,image/x-icon,image/svg+xml" hidden tabindex="-1" aria-hidden="true" @change="onFileChange" />
+        <div class="logo-upload-preview">
+          <img v-if="uploadDataUrl" :src="uploadDataUrl" alt="Uploaded logo preview" />
+          <span v-else class="logo-upload-placeholder">No image selected</span>
+        </div>
+        <button class="btn-secondary" type="button" @click="chooseUpload">Choose image…</button>
+        <p v-if="fileName" class="logo-upload-name">{{ fileName }}</p>
+      </div>
+
+      <p v-if="error" class="logo-error" role="alert">{{ error }}</p>
+
+      <footer class="logo-dialog-footer">
+        <div class="logo-live-row">
+          <span class="logo-live-label">Preview</span>
+          <span class="logo-live-mark" aria-hidden="true">
+            <svg v-if="draft().type === 'preset'" viewBox="0 0 24 24" v-html="presetInnerSvg(presetSelected)"></svg>
+            <img v-else :src="uploadDataUrl" alt="" />
+          </span>
+        </div>
+        <div class="logo-dialog-actions">
+          <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
+          <button class="btn-primary" type="button" data-testid="logo-save" @click="save">Save</button>
+        </div>
+      </footer>
     </div>
-
-    <p v-if="error" class="logo-error" role="alert">{{ error }}</p>
-
-    <div class="logo-live-row">
-      <span class="logo-live-label">Preview</span>
-      <span class="logo-live-mark" aria-hidden="true">
-        <svg v-if="draft().type === 'preset'" viewBox="0 0 24 24" v-html="presetInnerSvg(presetSelected)"></svg>
-        <img v-else :src="uploadDataUrl" alt="" />
-      </span>
-    </div>
-
-    <footer class="logo-dialog-actions">
-      <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
-      <button class="btn-primary" type="button" data-testid="logo-save" @click="save">Save</button>
-    </footer>
   </BaseModal>
 </template>
 
 <style scoped>
-.logo-dialog {
+.logo-dialog-stack {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -169,8 +172,8 @@ watch(() => props.open, (open) => {
 .logo-mode-toggle {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 2px;
-  padding: 2px;
+  gap: 3px;
+  padding: 3px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg2);
@@ -193,7 +196,7 @@ watch(() => props.open, (open) => {
 .logo-preset-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-2);
+  gap: 10px;
 }
 .logo-preset {
   aspect-ratio: 1;
@@ -303,10 +306,20 @@ watch(() => props.open, (open) => {
   max-height: 80%;
   object-fit: contain;
 }
+.logo-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+}
 .logo-dialog-actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--space-2);
+  margin-left: auto;
 }
 .logo-dialog-actions .btn-primary {
   min-width: 88px;

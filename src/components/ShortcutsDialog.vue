@@ -74,6 +74,7 @@ function groups(): ShortcutGroup[] {
   <BaseModal
     :open="open"
     max-width="640px"
+    max-height="min(84dvh, 720px)"
     :z-index="430"
     backdrop-class="shortcuts-backdrop"
     dialog-class="shortcuts-dialog"
@@ -112,9 +113,6 @@ function groups(): ShortcutGroup[] {
 </template>
 
 <style scoped>
-.shortcuts-dialog {
-  max-height: min(84dvh, 720px);
-}
 .shortcuts-header {
   display: flex;
   align-items: center;

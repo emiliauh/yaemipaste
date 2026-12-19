@@ -5,6 +5,7 @@ import { useDialogFocusTrap } from '../lib/dialogFocus'
 const props = withDefaults(defineProps<{
   open: boolean
   maxWidth?: string
+  maxHeight?: string
   zIndex?: number
   busy?: boolean
   closeOnBackdrop?: boolean
@@ -18,6 +19,7 @@ const props = withDefaults(defineProps<{
   dialogTestId?: string
 }>(), {
   maxWidth: '480px',
+  maxHeight: undefined,
   zIndex: 420,
   busy: false,
   closeOnBackdrop: true,
@@ -72,7 +74,7 @@ function onBackdropClick() {
         ref="dialogRef"
         class="modal base-modal-dialog"
         :class="dialogClass"
-        :style="{ '--modal-max-width': maxWidth }"
+        :style="{ '--modal-max-width': maxWidth, '--modal-max-height': maxHeight }"
         role="dialog"
         aria-modal="true"
         :aria-label="ariaLabel"
@@ -101,8 +103,10 @@ function onBackdropClick() {
 
 .base-modal-dialog {
   position: relative;
+  display: flex;
+  flex-direction: column;
   width: min(var(--modal-max-width, 480px), calc(100vw - 24px));
-  max-height: calc(100dvh - 24px);
+  max-height: var(--modal-max-height, calc(100dvh - 24px));
   overflow-y: auto;
   border: 1px solid var(--border2);
   border-radius: var(--radius-lg);
@@ -118,7 +122,7 @@ function onBackdropClick() {
   }
   .base-modal-dialog {
     padding: var(--space-4);
-    max-height: calc(100dvh - 20px);
+    max-height: min(var(--modal-max-height, calc(100dvh - 20px)), calc(100dvh - 20px));
   }
 }
 </style>

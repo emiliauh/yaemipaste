@@ -97,8 +97,8 @@ const closeButtonRef = ref<HTMLButtonElement | null>(null)
 }
 .action-confirm-close {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  top: var(--space-4);
+  right: var(--space-4);
 }
 .action-confirm-message,
 .action-confirm-detail {
@@ -144,9 +144,6 @@ const closeButtonRef = ref<HTMLButtonElement | null>(null)
   gap: var(--space-2);
 }
 @media (max-width: 600px) {
-  .action-confirm {
-    padding: var(--space-4);
-  }
   .action-confirm-actions {
     display: grid;
     grid-template-columns: 1fr 1fr;

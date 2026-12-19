@@ -206,4 +206,75 @@ describe('UI craft guardrails', () => {
       /\.uploads-table tbody tr:has\(input\[type="checkbox"\]:checked\) td\s*\{\s*background:\s*transparent;/s,
     )
   })
+
+  test('scoped styles never target BaseModal teleported dialog-class or backdrop-class directly', () => {
+    const vueFiles = collectFiles(join(REPO_ROOT, 'src'), new Set(['.vue']))
+    const offenders: Array<{ file: string; className: string; selector: string }> = []
+
+    for (const file of vueFiles) {
+      const src = readFileSync(file, 'utf8')
+      const modalClasses = new Set<string>()
+      for (const tagMatch of src.matchAll(/<BaseModal\b([\s\S]*?)>/g)) {
+        const attrs = tagMatch[1]
+        for (const attrMatch of attrs.matchAll(/\b(?:dialog-class|backdrop-class)="([^"]+)"/g)) {
+          for (const cls of attrMatch[1].split(/\s+/).filter(Boolean)) {
+            modalClasses.add(cls)
+          }
+        }
+      }
+      if (!modalClasses.size) continue
+
+      for (const styleMatch of src.matchAll(/<style\b[^>]*\bscoped\b[^>]*>([\s\S]*?)<\/style>/g)) {
+        const css = styleMatch[1].replace(/\/\*[\s\S]*?\*\//g, '')
+        // Strip declaration blocks carefully by scanning braces so @media blocks are checked too.
+        let i = 0
+        const selectors: string[] = []
+        let buf = ''
+        while (i < css.length) {
+          const ch = css[i]
+          if (ch === '{') {
+            const header = buf.trim()
+            buf = ''
+            if (header.startsWith('@')) {
+              i++
+              continue
+            }
+            if (header) selectors.push(header)
+            // Skip declaration block body.
+            let depth = 1
+            i++
+            while (i < css.length && depth > 0) {
+              if (css[i] === '{') depth++
+              else if (css[i] === '}') depth--
+              i++
+            }
+            continue
+          }
+          if (ch === '}') {
+            buf = ''
+            i++
+            continue
+          }
+          buf += ch
+          i++
+        }
+
+        for (const selector of selectors) {
+          const cleaned = selector.replace(/:deep\([^)]*\)/g, '')
+          for (const className of modalClasses) {
+            const re = new RegExp(`\\.${className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-zA-Z0-9_-])`)
+            if (re.test(cleaned)) {
+              offenders.push({ file, className, selector })
+            }
+          }
+        }
+      }
+    }
+
+    assert.deepEqual(
+      offenders,
+      [],
+      `Found scoped CSS targeting teleported BaseModal classes (move inside slot wrapper or pass props): ${JSON.stringify(offenders)}`,
+    )
+  })
 })

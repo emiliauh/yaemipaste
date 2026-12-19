@@ -74,8 +74,8 @@ const cancelRef = ref<HTMLButtonElement | null>(null)
 }
 .confirm-close {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  top: var(--space-4);
+  right: var(--space-4);
 }
 .confirm-message {
   margin-top: var(--space-2);
