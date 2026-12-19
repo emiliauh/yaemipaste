@@ -10,7 +10,7 @@ const activeUploads = new Map<string, number>()
 const maximumTrackedClients = 10_000
 const aggregateUploadLimitExceeded = Symbol('aggregateUploadLimitExceeded')
 const idleTimeoutMs = 10 * 60_000
-const compressionMinBytes = 512
+const compressionMinBytes = 256
 const brotliAsync = promisify(brotliCompress)
 const gzipAsync = promisify(gzip)
 

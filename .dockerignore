@@ -5,7 +5,6 @@ tests/
 docs/
 tools/
 scripts/
-resolver-server/
 patches/
 docker-compose*.yml
 test-results

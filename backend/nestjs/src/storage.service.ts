@@ -1,21 +1,22 @@
-import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common'
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common'
 import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { basename, extname, join, relative, resolve } from 'node:path'
-import { ConfigService, type RandomUrlConfig } from './config.service.js'
-import { apiError } from './errors.js'
+import { basename, dirname, extname, join, relative, resolve } from 'node:path'
 import { AuthService } from './auth.service.js'
+import { ConfigService, type RandomUrlConfig } from './config.service.js'
+import { DatabaseService } from './database.service.js'
+import { apiError } from './errors.js'
+import { SettingsService } from './settings.service.js'
 import { validateRedirectTarget } from './safe-http.js'
 import { sha256File, tempDirName } from './temp-files.js'
+import { backfillUploadsFromDisk } from './uploads-backfill.js'
 
+export type UploadKind = 'file' | 'url' | 'oneshot' | 'oneshot_url'
 export type UploadMetadata = { keep_file_name: boolean; original_name: string; uploader: string; source: string; password_salt?: string }
-export type LocatedFile = { path: string; root: string; name: string; kind: 'file' | 'url' | 'oneshot' | 'oneshot_url' }
-
-export type StoredFile = { fileName: string; storedName: string; root: string; path: string; size: number }
+export type LocatedFile = { path: string; root: string; name: string; storageKey: string; kind: UploadKind; id: number; userId: number | null; ownerScope: string; fileName: string; displayName: string | null; uploader: string | null; source: string | null; passwordSalt: string | null; sizeBytes: number; mimeType: string; createdAt: number; expiresAt: number | null }
+export type StoredFile = { fileName: string; storedName: string; storageKey: string; root: string; path: string; size: number }
 
 export const previewCacheDirName = '.rpcache'
-const hiddenDirs = new Set(['.rpmeta', previewCacheDirName, tempDirName, 'url', 'oneshot', 'oneshot_url'])
-/** Link targets are read into memory when served, so they stay small. */
 export const maxLinkBytes = 64 * 1024
 
 function parseDuration(value: string | undefined): number | undefined {
@@ -26,12 +27,14 @@ function parseDuration(value: string | undefined): number | undefined {
   return Number(match[1]) * unit
 }
 
+function utcSeconds(value: number): string {
+  return new Date(Math.floor(value / 1000) * 1000).toISOString()
+}
+
 function expiryFromName(name: string): number | undefined {
   const value = name.slice(name.lastIndexOf('.') + 1)
   return /^\d{10,}$/.test(value) ? Number(value) : undefined
 }
-
-function utcSeconds(value: number): string { return new Date(Math.floor(value / 1000) * 1000).toISOString() }
 
 function stripExpiry(name: string): string {
   const expiry = expiryFromName(name)
@@ -60,7 +63,7 @@ function safeChild(root: string, name: string): string {
 }
 
 function mimeFromName(name: string): string {
-  const ext = extname(name).toLowerCase()
+  const ext = extname(stripExpiry(name)).toLowerCase()
   const values: Record<string, string> = {
     '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.svg': 'image/svg+xml', '.bmp': 'image/bmp', '.ico': 'image/x-icon',
     '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.avi': 'video/x-msvideo', '.mkv': 'video/x-matroska', '.ogv': 'video/ogg',
@@ -69,18 +72,32 @@ function mimeFromName(name: string): string {
   return values[ext] ?? 'application/octet-stream'
 }
 
+export interface AdminUploadsQuery {
+  page?: number
+  pageSize?: number
+  q?: string
+  owner?: string
+  kind?: string
+}
+
 @Injectable()
 export class StorageService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(StorageService.name)
   private readonly root: string
   private readonly ensuredDirs = new Set<string>()
+  private readonly consumedExpiries = new Map<string, number | null>()
   private cleanupTimer?: ReturnType<typeof setInterval>
 
-  constructor(private readonly config: ConfigService, private readonly auth: AuthService) {
+  constructor(
+    private readonly config: ConfigService,
+    private readonly auth: AuthService,
+    private readonly settings: SettingsService,
+    private readonly db: DatabaseService,
+  ) {
     this.root = resolve(config.value.uploadPath)
     this.ensureDir(this.root)
     this.ensureDir(this.previewCacheRoot)
     for (const directory of ['', 'url', 'oneshot', 'oneshot_url']) this.ensureDir(join(this.root, directory))
-    // Anything still here was abandoned by a previous process.
     rmSync(this.tempRoot, { recursive: true, force: true })
     mkdirSync(this.tempRoot, { recursive: true })
   }
@@ -96,6 +113,12 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   get previewCacheRoot() { return join(this.root, previewCacheDirName) }
 
   onModuleInit() {
+    const backfill = backfillUploadsFromDisk(this.db, this.root, name => this.contentType(name))
+    if (backfill.inserted > 0 || backfill.orphanedSidecars > 0 || backfill.pinsImported > 0) {
+      this.logger.log(
+        `Uploads backfill: inserted=${backfill.inserted}, skipped=${backfill.skippedExisting}, orphaned_sidecars=${backfill.orphanedSidecars}, pins_imported=${backfill.pinsImported}`,
+      )
+    }
     if (this.config.value.cleanupEnabled) {
       this.cleanupExpired()
       this.cleanupTimer = setInterval(() => this.cleanupExpired(), this.config.value.cleanupIntervalMs)
@@ -103,21 +126,31 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  onModuleDestroy() { if (this.cleanupTimer) clearInterval(this.cleanupTimer) }
+  onModuleDestroy() {
+    if (this.cleanupTimer) clearInterval(this.cleanupTimer)
+  }
 
-  /** Bytes left under the upload quota, or undefined when there is no quota. */
   remainingQuota(): number | undefined {
     const quota = this.config.value.maxUploadDirSize
-    return quota == null ? undefined : quota - this.directorySize(this.root)
+    return quota == null ? undefined : quota - this.totalStoredBytes()
+  }
+
+  totalStoredBytes(): number {
+    const row = this.db.get<{ total: number }>('SELECT COALESCE(SUM(size_bytes), 0) AS total FROM uploads')
+    return Number(row?.total ?? 0)
   }
 
   resolveAdminPath(value: string, allowDotfiles = true): string {
     const clean = value.replaceAll('\\', '/')
     const candidate = resolve(this.root, clean)
-    const path = relative(this.root, candidate)
-    const first = path.split('/')[0]
-    if (path.startsWith('..') || first === tempDirName || first === previewCacheDirName) throw apiError(400, 'invalid upload path')
-    if (!allowDotfiles && path.split('/').some(segment => segment.startsWith('.'))) throw apiError(404, 'File not found')
+    const rel = relative(this.root, candidate)
+    const first = rel.split('/')[0]
+    if (rel.startsWith('..') || first === tempDirName || first === previewCacheDirName) {
+      throw apiError(400, 'invalid upload path')
+    }
+    if (!allowDotfiles && rel.split('/').some(segment => segment.startsWith('.'))) {
+      throw apiError(404, 'File not found')
+    }
     if (existsSync(candidate)) {
       const target = realpathSync(candidate)
       if (relative(realpathSync(this.root), target).startsWith('..')) throw apiError(400, 'invalid upload path')
@@ -125,12 +158,10 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     return candidate
   }
 
-  /** Canonical relative path within `uploadRoot` used for cache keys and preview HMACs. */
   canonicalPathFor(filePath: string): string {
     return relative(this.root, resolve(filePath)).replaceAll('\\', '/')
   }
 
-  /** Removes all cached preview thumbnails/storyboards associated with `filePath`. */
   purgePreviewCacheForPath(filePath: string): void {
     const canonical = this.canonicalPathFor(filePath)
     if (!canonical || canonical.startsWith('..')) return
@@ -178,39 +209,8 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     return extension ? `${stem}.${extension}` : stem
   }
 
-  private metadataPath(root: string, fileName: string) { return join(root, '.rpmeta', `${fileName.replaceAll('/', '_')}.json`) }
-
-  writeMetadata(root: string, storedName: string, metadata: UploadMetadata) {
-    if (!metadata.keep_file_name && !metadata.uploader.trim() && !metadata.source.trim() && !metadata.password_salt?.trim()) return
-    this.ensureDir(join(root, '.rpmeta'))
-    const body = {
-      display_name: metadata.keep_file_name && metadata.original_name.trim() ? metadata.original_name.trim() : undefined,
-      uploader: metadata.uploader.trim() || undefined,
-      source: metadata.source.trim() || undefined,
-      password_salt: metadata.password_salt && /^[A-Za-z0-9_-]{22}$/.test(metadata.password_salt) ? metadata.password_salt : undefined,
-    }
-    writeFileSync(this.metadataPath(root, storedName), JSON.stringify(body))
-  }
-
-  private parseMetadataJson(value: string) {
-    const metadata = JSON.parse(value)
-    if (metadata && metadata.password_salt == null && typeof metadata.passwordSalt === 'string') {
-      metadata.password_salt = metadata.passwordSalt
-    }
-    return metadata
-  }
-
-  readMetadata(root: string, name: string): any | undefined {
-    const candidates = [name, stripExpiry(name)]
-    for (const candidate of candidates) {
-      try { return this.parseMetadataJson(readFileSync(this.metadataPath(root, candidate), 'utf8')) } catch { /* try the next compatible sidecar name */ }
-    }
-    try {
-      const prefix = `${stripExpiry(name)}.`
-      const sidecar = readdirSync(join(root, '.rpmeta')).find(entry => entry.startsWith(prefix) && entry.endsWith('.json'))
-      if (sidecar) return this.parseMetadataJson(readFileSync(join(root, '.rpmeta', sidecar), 'utf8'))
-    } catch { /* metadata is optional */ }
-    return undefined
+  private legacyMetadataPath(root: string, fileName: string) {
+    return join(root, '.rpmeta', `${fileName.replaceAll('/', '_')}.json`)
   }
 
   private isBlacklistedName(name: string): boolean {
@@ -219,7 +219,45 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     return blacklist.includes(this.contentType(name)) || blacklist.includes(mimeFromName(name))
   }
 
-  async store(type: 'file' | 'remote' | 'oneshot' | 'url' | 'oneshot_url', input: Buffer | string | { path: string }, originalName: string, expiry: number | undefined, headerName: string | undefined, metadata: UploadMetadata, token?: string): Promise<StoredFile> {
+  private rowToLocated(row: any): LocatedFile {
+    const storageKey = String(row.storage_key)
+    const fullPath = resolve(this.root, storageKey)
+    const storeRoot = this.storeRootForAdminPath(fullPath)
+    return {
+      id: Number(row.id),
+      userId: row.user_id == null ? null : Number(row.user_id),
+      ownerScope: String(row.owner_scope),
+      fileName: String(row.file_name),
+      storageKey,
+      path: fullPath,
+      root: storeRoot,
+      name: basename(storageKey),
+      kind: row.kind as UploadKind,
+      displayName: row.display_name ?? null,
+      uploader: row.uploader ?? null,
+      source: row.source ?? null,
+      passwordSalt: row.password_salt ?? null,
+      sizeBytes: Number(row.size_bytes),
+      mimeType: String(row.mime_type),
+      createdAt: Number(row.created_at),
+      expiresAt: row.expires_at == null ? null : Number(row.expires_at),
+    }
+  }
+
+  private isLiveFile(located: LocatedFile): boolean {
+    if (located.expiresAt != null && located.expiresAt <= Date.now()) return false
+    return existsSync(located.path)
+  }
+
+  async store(
+    type: 'file' | 'remote' | 'oneshot' | 'url' | 'oneshot_url',
+    input: Buffer | string | { path: string },
+    originalName: string,
+    expiry: number | undefined,
+    headerName: string | undefined,
+    metadata: UploadMetadata,
+    token?: string,
+  ): Promise<StoredFile> {
     let sanitizedHeader: string | undefined
     if (headerName !== undefined) {
       const trimmed = headerName.trim()
@@ -231,12 +269,13 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     const root = this.rootForToken(token)
     const directory = type === 'file' || type === 'remote' ? root : join(root, type)
     this.ensureDir(directory)
+    const kind: UploadKind = type === 'remote' ? 'file' : type
     const source = typeof input === 'object' && !Buffer.isBuffer(input) ? input.path : undefined
     let data = source == null ? Buffer.from(input as Buffer | string) : undefined
     const size = data?.length ?? statSync(source as string).size
     if (this.isBlacklistedName(originalName)) throw apiError(415, 'this file type is not permitted')
     if (size === 0) throw apiError(400, 'invalid file size')
-    const limit = this.auth.fileSizeLimit()
+    const limit = this.settings.fileSizeLimit()
     if (limit != null && size > limit) throw apiError(413, 'file exceeds the configured file size limit')
     if (this.config.value.maxContentLength && size > this.config.value.maxContentLength) throw apiError(413, 'payload too large')
     if ((type === 'url' || type === 'oneshot_url') && size > maxLinkBytes) throw apiError(413, 'url is too long')
@@ -248,114 +287,184 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     }
     if (type === 'remote' && !this.config.value.duplicateFiles && expiry == null) {
       const existing = await this.findDuplicate(data ?? (source as string), size)
-      if (existing) return { fileName: stripExpiry(existing.name), storedName: existing.name, root: existing.root, path: existing.path, size }
-    }
-    if (this.config.value.maxUploadDirSize != null && this.directorySize(this.root) + size > this.config.value.maxUploadDirSize) throw apiError(507, 'upload directory size limit exceeded')
-    let name = type === 'url' || type === 'oneshot_url' ? (sanitizedHeader || (this.config.value.randomUrl ? randomName(this.config.value.randomUrl) : type)) : this.applyNameRules(sanitizedHeader || originalName)
-    if (sanitizedHeader) name = sanitizedHeader
-    if (this.isBlacklistedName(name)) throw apiError(415, 'this file type is not permitted')
-    const path = safeChild(directory, name)
-    if (existsSync(path) && !expiry) throw apiError(409, 'file already exists')
-    const storedName = expiry ? `${name}.${expiry}` : name
-    const storedPath = safeChild(directory, storedName)
-    if (existsSync(storedPath)) throw apiError(409, 'file already exists')
-    if (source == null) writeFileSync(storedPath, data as Buffer)
-    else renameSync(source, storedPath)
-    this.writeMetadata(root, storedName, metadata)
-    return { fileName: name, storedName, root, path: storedPath, size }
-  }
-
-  private async findDuplicate(input: Buffer | string, size: number) {
-    const sameSize = this.allUploadFiles().filter(item => {
-      try { return !expiryFromName(item.name) && statSync(item.path).size === size } catch { return false }
-    })
-    if (!sameSize.length) return undefined
-    const digest = typeof input === 'string' ? await sha256File(input) : createHash('sha256').update(input).digest('hex')
-    for (const item of sameSize) if (await sha256File(item.path).catch(() => undefined) === digest) return item
-    return undefined
-  }
-
-  private candidateNames(directory: string, requested: string): string[] {
-    const clean = basename(requested)
-    if (clean !== requested) return []
-    const found: string[] = []
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (!entry.isFile()) continue
-      if (entry.name === clean || stripExpiry(entry.name) === clean) {
-        const expiry = expiryFromName(entry.name)
-        if (!expiry || expiry > Date.now()) found.push(entry.name)
+      if (existing) {
+        return {
+          fileName: existing.fileName,
+          storedName: existing.name,
+          storageKey: existing.storageKey,
+          root: existing.root,
+          path: existing.path,
+          size: existing.sizeBytes,
+        }
       }
     }
-    return found.sort()
+    if (this.config.value.maxUploadDirSize != null && this.totalStoredBytes() + size > this.config.value.maxUploadDirSize) {
+      throw apiError(507, 'upload directory size limit exceeded')
+    }
+    let name = type === 'url' || type === 'oneshot_url'
+      ? (sanitizedHeader || (this.config.value.randomUrl ? randomName(this.config.value.randomUrl) : type))
+      : this.applyNameRules(sanitizedHeader || originalName)
+    if (sanitizedHeader) name = sanitizedHeader
+    if (this.isBlacklistedName(name)) throw apiError(415, 'this file type is not permitted')
+
+    const { userId, ownerScope } = this.auth.ownerScopeForToken(token)
+    const cleanPath = safeChild(directory, name)
+    let storedPath = cleanPath
+    let storedName = name
+    const existingRow = this.db.get(
+      'SELECT * FROM uploads WHERE storage_key=? LIMIT 1',
+      [relative(this.root, cleanPath).replaceAll('\\', '/')],
+    )
+    if (existingRow) {
+      const existingLocated = this.rowToLocated(existingRow)
+      if (existingLocated.expiresAt != null && existingLocated.expiresAt <= Date.now()) {
+        this.remove(existingLocated)
+      } else if (!expiry) {
+        throw apiError(409, 'file already exists')
+      } else {
+        storedName = `${name}.${expiry}`
+        storedPath = safeChild(directory, storedName)
+      }
+    } else if (existsSync(cleanPath)) {
+      if (!expiry) throw apiError(409, 'file already exists')
+      storedName = `${name}.${expiry}`
+      storedPath = safeChild(directory, storedName)
+    }
+    if (existsSync(storedPath)) throw apiError(409, 'file already exists')
+
+    if (source == null) writeFileSync(storedPath, data as Buffer)
+    else renameSync(source, storedPath)
+
+    const storageKey = relative(this.root, storedPath).replaceAll('\\', '/')
+    const displayName = metadata.keep_file_name && metadata.original_name.trim() ? metadata.original_name.trim() : null
+    const uploader = metadata.uploader.trim() || null
+    const uploadSource = metadata.source.trim() || null
+    const passwordSalt = metadata.password_salt && /^[A-Za-z0-9_-]{22}$/.test(metadata.password_salt)
+      ? metadata.password_salt
+      : null
+    const displayMime = displayName ? this.contentType(displayName) : 'application/octet-stream'
+    const mimeType = displayMime !== 'application/octet-stream' ? displayMime : this.contentType(name)
+    const nowMs = Date.now()
+
+    try {
+      this.db.run(
+        `INSERT INTO uploads (
+          user_id, owner_scope, file_name, storage_key, kind,
+          size_bytes, mime_type, display_name, uploader, source,
+          password_salt, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [userId, ownerScope, name, storageKey, kind, size, mimeType, displayName, uploader, uploadSource, passwordSalt, nowMs, expiry ?? null],
+      )
+    } catch (error) {
+      try { unlinkSync(storedPath) } catch { /* ignore */ }
+      throw error
+    }
+
+    return { fileName: name, storedName, storageKey, root, path: storedPath, size }
+  }
+
+  private async findDuplicate(input: Buffer | string, size: number): Promise<LocatedFile | undefined> {
+    const candidates = this.db.query(
+      'SELECT * FROM uploads WHERE expires_at IS NULL AND size_bytes = ?',
+      [size],
+    ).map(row => this.rowToLocated(row)).filter(item => this.isLiveFile(item))
+    if (!candidates.length) return undefined
+    const digest = typeof input === 'string' ? await sha256File(input) : createHash('sha256').update(input).digest('hex')
+    for (const item of candidates) {
+      if (await sha256File(item.path).catch(() => undefined) === digest) return item
+    }
+    return undefined
   }
 
   locate(requested: string, token?: string): LocatedFile {
     const clean = requested.replace(/^\/+/, '')
-    if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) throw apiError(404, 'file is not found or expired :(')
-    const roots = token ? [this.rootForToken(token)] : [this.root]
-    if (!token) {
-      for (const entry of readdirSync(this.root, { withFileTypes: true })) if (entry.isDirectory() && !hiddenDirs.has(entry.name)) roots.push(join(this.root, entry.name))
+    if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) {
+      throw apiError(404, 'file is not found or expired :(')
     }
-    const locations: Array<[string, 'file' | 'url' | 'oneshot' | 'oneshot_url']> = []
-    for (const root of roots) {
-      const accountRootWithoutToken = !token && root !== this.root
-      const directories = accountRootWithoutToken
-        ? [['', 'file'] as const]
-        : [['', 'file'], ['url', 'url'], ['oneshot', 'oneshot'], ['oneshot_url', 'oneshot_url']] as const
-      for (const [dir, kind] of directories) locations.push([join(root, dir), kind])
-    }
-    for (const [directory, kind] of locations) {
-      if (!existsSync(directory)) continue
-      const matches = this.candidateNames(directory, clean)
-      if (matches.length === 1) {
-        const root = roots.filter(candidate => directory === candidate || directory.startsWith(`${candidate}/`)).sort((a, b) => b.length - a.length)[0] ?? this.root
-        return { path: join(directory, matches[0]), root, name: matches[0], kind }
+    const nowMs = Date.now()
+    if (token) {
+      const { ownerScope } = this.auth.ownerScopeForToken(token)
+      const rows = this.db.query(
+        `SELECT * FROM uploads
+         WHERE owner_scope = ? AND file_name = ? AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY CASE kind WHEN 'file' THEN 0 WHEN 'url' THEN 1 WHEN 'oneshot' THEN 2 ELSE 3 END, id ASC`,
+        [ownerScope, clean, nowMs],
+      )
+      const live = rows.map(row => this.rowToLocated(row)).filter(item => this.isLiveFile(item))
+      if (live.length === 1) return live[0]
+      if (live.length > 1) {
+        const byKind = new Map<UploadKind, LocatedFile[]>()
+        for (const item of live) {
+          const group = byKind.get(item.kind) ?? []
+          group.push(item)
+          byKind.set(item.kind, group)
+        }
+        for (const kind of ['file', 'url', 'oneshot', 'oneshot_url'] as const) {
+          const group = byKind.get(kind)
+          if (group?.length === 1) return group[0]
+        }
       }
+      throw apiError(404, 'file is not found or expired :(')
     }
+
+    const rows = this.db.query(
+      `SELECT * FROM uploads
+       WHERE file_name = ? AND (expires_at IS NULL OR expires_at > ?)
+         AND (owner_scope = 'anon' OR kind = 'file')
+       ORDER BY CASE owner_scope WHEN 'anon' THEN 0 ELSE 1 END,
+                CASE kind WHEN 'file' THEN 0 WHEN 'url' THEN 1 WHEN 'oneshot' THEN 2 ELSE 3 END,
+                id ASC`,
+      [clean, nowMs],
+    ).map(row => this.rowToLocated(row)).filter(item => this.isLiveFile(item))
+
+    const anonMatches = rows.filter(item => item.ownerScope === 'anon')
+    for (const kind of ['file', 'url', 'oneshot', 'oneshot_url'] as const) {
+      const group = anonMatches.filter(item => item.kind === kind)
+      if (group.length === 1) return group[0]
+    }
+    const userFileMatches = rows.filter(item => item.ownerScope !== 'anon' && item.kind === 'file')
+    if (userFileMatches.length === 1) return userFileMatches[0]
     throw apiError(404, 'file is not found or expired :(')
   }
 
-  /** Returns all active stored non-oneshot file candidates matching `requested` across user roots. */
   locateFileCandidates(requested: string): LocatedFile[] {
     const clean = requested.replace(/^\/+/, '')
     if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) return []
-    const roots = [this.root]
-    for (const entry of readdirSync(this.root, { withFileTypes: true })) {
-      if (entry.isDirectory() && !hiddenDirs.has(entry.name)) roots.push(join(this.root, entry.name))
-    }
-    const found: LocatedFile[] = []
-    for (const root of roots) {
-      if (!existsSync(root)) continue
-      const matches = this.candidateNames(root, clean)
-      if (matches.length === 1) {
-        found.push({ path: join(root, matches[0]), root, name: matches[0], kind: 'file' })
-      }
-    }
-    return found
+    const rows = this.db.query(
+      "SELECT * FROM uploads WHERE kind = 'file' AND file_name = ? AND (expires_at IS NULL OR expires_at > ?)",
+      [clean, Date.now()],
+    )
+    return rows.map(row => this.rowToLocated(row)).filter(item => this.isLiveFile(item))
   }
 
   resolveToken(token: string): { fileName: string; rawPath: string; uploader?: string; located: LocatedFile } {
     const clean = token.replace(/^\/+/, '')
-    if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) throw apiError(404, 'file is not found or expired :(')
-    const matches: Array<{ located: LocatedFile; owner?: string }> = []
-    const roots = [this.root]
-    for (const entry of readdirSync(this.root, { withFileTypes: true })) if (entry.isDirectory() && !hiddenDirs.has(entry.name)) roots.push(join(this.root, entry.name))
-    for (const root of roots) {
-      for (const directory of [root, join(root, 'url'), join(root, 'oneshot'), join(root, 'oneshot_url')]) {
-        if (!existsSync(directory)) continue
-        for (const name of readdirSync(directory)) {
-          if (name.startsWith('.')) continue
-          if ((stripExpiry(name) === clean || stripExpiry(name).split('.')[0] === clean) && (!expiryFromName(name) || (expiryFromName(name) as number) > Date.now())) {
-            const located: LocatedFile = { path: join(directory, name), root, name, kind: directory.endsWith('/url') ? 'url' : directory.endsWith('/oneshot') ? 'oneshot' : directory.endsWith('/oneshot_url') ? 'oneshot_url' : 'file' }
-            const ownerToken = root === this.root ? undefined : Buffer.from(root.split('/').pop()!, 'base64url').toString()
-            matches.push({ located, owner: ownerToken ? this.auth.userByToken(ownerToken)?.username : undefined })
-          }
-        }
-      }
+    if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) {
+      throw apiError(404, 'file is not found or expired :(')
     }
+    const rows = this.db.query(
+      `SELECT u.*, usr.username AS owner_username
+       FROM uploads u
+       LEFT JOIN users usr ON usr.id = u.user_id
+       WHERE (u.file_name = ? OR u.file_name LIKE ?)
+         AND (u.expires_at IS NULL OR u.expires_at > ?)`,
+      [clean, `${clean}.%`, Date.now()],
+    )
+    const matches = rows
+      .filter(row => {
+        const fn = String(row.file_name)
+        return fn === clean || fn.split('.')[0] === clean
+      })
+      .map(row => ({ located: this.rowToLocated(row), owner: row.owner_username ?? undefined }))
+      .filter(entry => this.isLiveFile(entry.located))
+
     if (matches.length !== 1) throw apiError(404, 'file is not found or expired :(')
-    const fileName = stripExpiry(matches[0].located.name)
-    return { fileName, rawPath: this.publicPath(fileName), uploader: matches[0].owner, located: matches[0].located }
+    return {
+      fileName: matches[0].located.fileName,
+      rawPath: this.publicPath(matches[0].located.fileName),
+      uploader: matches[0].owner,
+      located: matches[0].located,
+    }
   }
 
   publicPath(fileName: string) {
@@ -364,15 +473,17 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   }
 
   contentType(name: string): string {
-    for (const matcher of this.config.value.mimeOverride) if (matcher.regex?.test(name)) return matcher.mime
+    for (const matcher of this.config.value.mimeOverride) {
+      if (matcher.regex?.test(name)) return matcher.mime
+    }
     return mimeFromName(name)
   }
 
   remove(located: LocatedFile) {
     try { unlinkSync(located.path) } catch { throw apiError(404, 'file is not found or expired :(') }
     this.purgePreviewCacheForPath(located.path)
-    const sidecar = this.metadataPath(located.root, located.name)
-    try { unlinkSync(sidecar) } catch { /* metadata is optional */ }
+    try { unlinkSync(this.legacyMetadataPath(located.root, located.name)) } catch { /* optional */ }
+    this.db.run('DELETE FROM uploads WHERE storage_key = ?', [located.storageKey])
   }
 
   storeRootForAdminPath(filePath: string): string {
@@ -383,6 +494,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   }
 
   removeAdminFile(filePath: string): number {
+    const storageKey = this.canonicalPathFor(filePath)
     let size = 0
     try {
       const stat = statSync(filePath)
@@ -390,100 +502,265 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
       size = stat.size
       unlinkSync(filePath)
     } catch {
+      this.db.run('DELETE FROM uploads WHERE storage_key = ?', [storageKey])
       return 0
     }
     this.purgePreviewCacheForPath(filePath)
     const storeRoot = this.storeRootForAdminPath(filePath)
-    try { unlinkSync(this.metadataPath(storeRoot, basename(filePath))) } catch { /* metadata is optional */ }
+    try { unlinkSync(this.legacyMetadataPath(storeRoot, basename(filePath))) } catch { /* optional */ }
+    this.db.run('DELETE FROM uploads WHERE storage_key = ?', [storageKey])
     return size
   }
 
-  expiresAt(name: string) { return expiryFromName(name) }
-  metadataFor(located: LocatedFile) { return this.readMetadata(located.root, located.name) }
-  fileStat(located: LocatedFile) { return statSync(located.path) }
-  read(located: LocatedFile) { return readFileSync(located.path) }
-  renameForOneshot(located: LocatedFile) { renameSync(located.path, `${located.path}.consumed`) }
-  restoreOneshot(located: LocatedFile) { renameSync(`${located.path}.consumed`, located.path) }
-  listFiles(root: string) {
-    const rows: any[] = []
-    const metaDir = join(root, '.rpmeta')
-    let metaFiles: Set<string> | undefined
-    let metaFileList: string[] | undefined
-    try {
-      metaFileList = readdirSync(metaDir)
-      metaFiles = new Set(metaFileList)
-    } catch {
-      metaFiles = undefined
-    }
-    for (const entry of readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isFile() || entry.name.startsWith('.')) continue
-      const expiry = expiryFromName(entry.name)
-      if (expiry && expiry <= Date.now()) continue
-      let stat: ReturnType<typeof statSync>
-      try { stat = statSync(join(root, entry.name)) } catch { continue }
-      const fileName = stripExpiry(entry.name)
-      let meta: any
-      if (metaFiles) {
-        const direct = `${entry.name.replaceAll('/', '_')}.json`
-        const stripped = `${fileName.replaceAll('/', '_')}.json`
-        const sidecarName = metaFiles.has(direct)
-          ? direct
-          : metaFiles.has(stripped)
-            ? stripped
-            : metaFileList?.find(item => item.startsWith(`${fileName}.`) && item.endsWith('.json'))
-        if (sidecarName) {
-          try { meta = this.parseMetadataJson(readFileSync(join(metaDir, sidecarName), 'utf8')) } catch { /* metadata is optional */ }
-        }
-      }
-      const displayName = meta?.display_name ?? null
-      const displayMime = displayName ? this.contentType(displayName) : 'application/octet-stream'
-      const mimeType = displayMime !== 'application/octet-stream' ? displayMime : this.contentType(fileName)
-      rows.push({
-        file_name: fileName,
-        file_size: stat.size,
-        creation_date_utc: utcSeconds(stat.birthtimeMs),
-        expires_at_utc: expiry ? utcSeconds(expiry) : null,
-        display_name: displayName,
-        source: meta?.source ?? null,
-        mime_type: mimeType,
-        password_salt: meta?.password_salt ?? meta?.passwordSalt ?? null,
-      })
-    }
-    return rows
+  findUploadByPath(filePath: string): LocatedFile | undefined {
+    const storageKey = this.canonicalPathFor(filePath)
+    const row = this.db.get('SELECT * FROM uploads WHERE storage_key = ? LIMIT 1', [storageKey])
+    return row ? this.rowToLocated(row) : undefined
   }
 
-  metadataForPath(path: string, root: string, requested: string) { return this.readMetadata(root, basename(path)) ?? this.readMetadata(root, requested) }
-  private directorySize(path: string): number {
-    if (!existsSync(path)) return 0
-    return readdirSync(path, { withFileTypes: true }).reduce((total, entry) => {
-      const child = join(path, entry.name)
-      // In-flight temp and preview cache files are not user uploads.
-      if (entry.isDirectory()) return entry.name === tempDirName || entry.name === previewCacheDirName ? total : total + this.directorySize(child)
-      try { return total + statSync(child).size } catch { return total }
-    }, 0)
+  expiresAt(locatedOrName: LocatedFile | string) {
+    if (typeof locatedOrName === 'string') return expiryFromName(locatedOrName)
+    return locatedOrName.expiresAt ?? undefined
+  }
+
+  metadataFor(located: LocatedFile) {
+    return {
+      display_name: located.displayName ?? undefined,
+      uploader: located.uploader ?? undefined,
+      source: located.source ?? undefined,
+      password_salt: located.passwordSalt ?? undefined,
+    }
+  }
+
+  fileStat(located: LocatedFile) { return statSync(located.path) }
+  read(located: LocatedFile) { return readFileSync(located.path) }
+
+  renameForOneshot(located: LocatedFile) {
+    this.consumedExpiries.set(located.storageKey, located.expiresAt)
+    renameSync(located.path, `${located.path}.consumed`)
+    this.db.run('UPDATE uploads SET expires_at = 0 WHERE storage_key = ?', [located.storageKey])
+  }
+
+  restoreOneshot(located: LocatedFile) {
+    const prevExpiry = this.consumedExpiries.get(located.storageKey) ?? null
+    this.consumedExpiries.delete(located.storageKey)
+    renameSync(`${located.path}.consumed`, located.path)
+    this.db.run('UPDATE uploads SET expires_at = ? WHERE storage_key = ?', [prevExpiry, located.storageKey])
+  }
+
+  listFiles(token?: string) {
+    const { ownerScope } = this.auth.ownerScopeForToken(token)
+    const rows = this.db.query(
+      `SELECT file_name, size_bytes, created_at, expires_at, display_name, source, mime_type, password_salt
+       FROM uploads
+       WHERE owner_scope = ? AND kind = 'file' AND (expires_at IS NULL OR expires_at > ?)
+       ORDER BY created_at DESC, id DESC`,
+      [ownerScope, Date.now()],
+    )
+    return rows.map(row => {
+      const item: Record<string, any> = {
+        file_name: row.file_name,
+        file_size: Number(row.size_bytes),
+        creation_date_utc: utcSeconds(Number(row.created_at)),
+        mime_type: row.mime_type,
+      }
+      if (row.expires_at != null) item.expires_at_utc = utcSeconds(Number(row.expires_at))
+      if (row.display_name) item.display_name = row.display_name
+      if (row.source) item.source = row.source
+      if (row.password_salt) item.password_salt = row.password_salt
+      return item
+    })
+  }
+
+  private mapAdminRow(row: any, nowMs: number) {
+    const expiresMs = row.expires_at == null ? null : Number(row.expires_at)
+    const owner = row.user_id != null ? (row.owner_username ?? null) : (row.uploader ?? null)
+    const item: Record<string, any> = {
+      path: row.storage_key,
+      owner,
+      file_name: basename(String(row.storage_key)),
+      size_bytes: Number(row.size_bytes),
+      created_at: Math.floor(Number(row.created_at) / 1000),
+      expired: expiresMs != null && expiresMs <= nowMs,
+      content_type: row.mime_type,
+    }
+    if (row.display_name) item.display_name = row.display_name
+    if (row.uploader) item.uploader = row.uploader
+    if (row.source) item.source = row.source
+    if (expiresMs != null) item.expires_at = Math.floor(expiresMs / 1000)
+    if (row.password_salt) item.password_salt = row.password_salt
+    return item
+  }
+
+  listAdminUploads(query: AdminUploadsQuery = {}) {
+    const nowMs = Date.now()
+    const conditions: string[] = []
+    const params: any[] = []
+    const q = query.q?.trim().toLowerCase()
+    if (q) {
+      const like = `%${q}%`
+      conditions.push("(LOWER(u.file_name) LIKE ? OR LOWER(COALESCE(u.display_name,'')) LIKE ? OR LOWER(COALESCE(usr.username, u.uploader, '')) LIKE ? OR LOWER(COALESCE(u.source,'')) LIKE ? OR LOWER(u.storage_key) LIKE ?)")
+      params.push(like, like, like, like, like)
+    }
+    const owner = query.owner?.trim().toLowerCase()
+    if (owner && owner !== 'all') {
+      if (owner === '__anonymous__') {
+        conditions.push("u.user_id IS NULL AND (u.uploader IS NULL OR LOWER(u.uploader) IN ('', 'anonymous'))")
+      } else {
+        conditions.push("LOWER(COALESCE(usr.username, u.uploader, '')) = ?")
+        params.push(owner)
+      }
+    }
+    const kind = query.kind?.trim().toLowerCase()
+    if (kind && kind !== 'all') {
+      if (kind === 'image') conditions.push("u.mime_type LIKE 'image/%'")
+      else if (kind === 'video') conditions.push("u.mime_type LIKE 'video/%'")
+      else if (kind === 'encrypted') conditions.push("(LOWER(u.file_name) LIKE '%.rpenc' OR LOWER(COALESCE(u.display_name,'')) LIKE '%.rpenc' OR u.password_salt IS NOT NULL)")
+      else if (kind === 'text') conditions.push("(u.mime_type LIKE 'text/%' OR u.mime_type IN ('application/json','application/xml','application/javascript'))")
+      else if (kind === 'expired') {
+        conditions.push('u.expires_at IS NOT NULL AND u.expires_at <= ?')
+        params.push(nowMs)
+      }
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    if (query.page != null || query.pageSize != null) {
+      const pageSize = Math.min(200, Math.max(1, query.pageSize ?? 15))
+      const page = Math.max(1, query.page ?? 1)
+      const total = Number(
+        this.db.get<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM uploads u LEFT JOIN users usr ON usr.id = u.user_id ${where}`,
+          params,
+        )?.count ?? 0,
+      )
+      const offset = (page - 1) * pageSize
+      const rows = this.db.query(
+        `SELECT u.*, usr.username AS owner_username
+         FROM uploads u LEFT JOIN users usr ON usr.id = u.user_id
+         ${where}
+         ORDER BY u.created_at DESC, u.id DESC
+         LIMIT ? OFFSET ?`,
+        [...params, pageSize, offset],
+      )
+      const owners = this.db.query<{ owner: string }>(
+        `SELECT DISTINCT COALESCE(usr.username, u.uploader) AS owner
+         FROM uploads u LEFT JOIN users usr ON usr.id = u.user_id
+         WHERE COALESCE(usr.username, u.uploader) IS NOT NULL AND COALESCE(usr.username, u.uploader) != ''
+         ORDER BY owner`,
+      ).map(r => r.owner)
+      return {
+        items: rows.map(row => this.mapAdminRow(row, nowMs)),
+        total,
+        owners,
+        page,
+        page_size: pageSize,
+      }
+    }
+
+    const rows = this.db.query(
+      `SELECT u.*, usr.username AS owner_username
+       FROM uploads u LEFT JOIN users usr ON usr.id = u.user_id
+       ${where}
+       ORDER BY u.created_at DESC, u.id DESC`,
+      params,
+    )
+    return rows.map(row => this.mapAdminRow(row, nowMs))
+  }
+
+  uploadsByUsername(username: string) {
+    const nowMs = Date.now()
+    const clean = username.trim().toLowerCase()
+    const rows = this.db.query(
+      `SELECT u.*, usr.username AS owner_username
+       FROM uploads u LEFT JOIN users usr ON usr.id = u.user_id
+       WHERE LOWER(COALESCE(usr.username, u.uploader, '')) = ?
+       ORDER BY u.created_at DESC, u.id DESC`,
+      [clean],
+    )
+    return rows.map(row => this.mapAdminRow(row, nowMs))
+  }
+
+  adminUploadStats() {
+    const row = this.db.get<{ upload_count: number; total_bytes: number }>(
+      'SELECT COUNT(*) AS upload_count, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM uploads',
+    )
+    return {
+      upload_count: Number(row?.upload_count ?? 0),
+      total_disk_usage_bytes: Number(row?.total_bytes ?? 0),
+    }
+  }
+
+  recentAdminUploads(limit = 10) {
+    const nowMs = Date.now()
+    const rows = this.db.query(
+      `SELECT u.*, usr.username AS owner_username
+       FROM uploads u LEFT JOIN users usr ON usr.id = u.user_id
+       ORDER BY u.created_at DESC, u.id DESC
+       LIMIT ?`,
+      [limit],
+    )
+    return rows.map(row => this.mapAdminRow(row, nowMs))
+  }
+
+  userUploadStatsMap(): Map<number, { count: number; bytes: number }> {
+    const rows = this.db.query<{ user_id: number; count: number; bytes: number }>(
+      'SELECT user_id, COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS bytes FROM uploads WHERE user_id IS NOT NULL GROUP BY user_id',
+    )
+    const map = new Map<number, { count: number; bytes: number }>()
+    for (const row of rows) {
+      map.set(Number(row.user_id), { count: Number(row.count), bytes: Number(row.bytes) })
+    }
+    return map
+  }
+
+  purgeExpiredAdmin(): { deleted: number; bytes_removed: number } {
+    const expiredRows = this.db.query(
+      'SELECT * FROM uploads WHERE expires_at IS NOT NULL AND expires_at <= ?',
+      [Date.now()],
+    ).map(row => this.rowToLocated(row))
+    let deleted = 0
+    let bytes = 0
+    for (const located of expiredRows) {
+      bytes += located.sizeBytes
+      const removed = this.removeAdminFile(located.path)
+      if (removed > 0 || !existsSync(located.path)) deleted += 1
+    }
+    return { deleted, bytes_removed: bytes }
   }
 
   cleanupExpired() {
-    for (const item of this.allUploadFiles()) {
-      const expiry = expiryFromName(item.name)
-      if (!expiry || expiry > Date.now()) continue
-      try { unlinkSync(item.path) } catch { continue }
+    const expiredRows = this.db.query(
+      'SELECT * FROM uploads WHERE expires_at IS NOT NULL AND expires_at <= ?',
+      [Date.now()],
+    ).map(row => this.rowToLocated(row))
+    for (const item of expiredRows) {
+      try { unlinkSync(item.path) } catch { /* may already be consumed/deleted */ }
+      try { unlinkSync(`${item.path}.consumed`) } catch { /* optional */ }
       this.purgePreviewCacheForPath(item.path)
-      try { unlinkSync(this.metadataPath(item.root, item.name)) } catch { /* metadata is optional */ }
+      try { unlinkSync(this.legacyMetadataPath(item.root, item.name)) } catch { /* optional */ }
+      this.db.run('DELETE FROM uploads WHERE id = ?', [item.id])
     }
   }
 
   allUploadFiles() {
-    const roots = [this.root, ...readdirSync(this.root, { withFileTypes: true }).filter(entry => entry.isDirectory() && !hiddenDirs.has(entry.name)).map(entry => join(this.root, entry.name))]
-    return roots.flatMap(root => [root, join(root, 'oneshot'), join(root, 'url'), join(root, 'oneshot_url')]).flatMap(directory => {
-      if (!existsSync(directory)) return []
-      const root = roots.filter(candidate => directory === candidate || directory.startsWith(`${candidate}/`)).sort((a, b) => b.length - a.length)[0] ?? this.root
-      return readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isFile() && !entry.name.startsWith('.')).map(entry => ({ path: join(directory, entry.name), root, name: entry.name }))
+    return this.db.query('SELECT * FROM uploads').map(row => {
+      const located = this.rowToLocated(row)
+      return { path: located.path, root: located.root, name: located.name }
     })
   }
 
-  /** Load the pinned filenames for a user's upload token (persisted per-user). */
   readPins(token: string | undefined): string[] {
+    if (!token) return []
+    const user = this.auth.userByToken(token)
+    if (user) {
+      const row = this.db.get<{ pins: string | null }>('SELECT pins FROM users WHERE id=?', [user.id])
+      if (!row?.pins) return []
+      try {
+        const parsed = JSON.parse(row.pins)
+        return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string') : []
+      } catch {
+        return []
+      }
+    }
     const pinsFile = join(this.rootForToken(token), '.pins.json')
     try {
       const parsed = JSON.parse(readFileSync(pinsFile, 'utf8'))
@@ -493,9 +770,15 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** Persist a user's pinned filenames. */
   writePins(token: string | undefined, pins: string[]) {
+    const clean = Array.from(new Set(pins)).filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+    if (!token) return
+    const user = this.auth.userByToken(token)
+    if (user) {
+      this.db.run('UPDATE users SET pins=? WHERE id=?', [JSON.stringify(clean), user.id])
+      return
+    }
     const pinsFile = join(this.rootForToken(token), '.pins.json')
-    writeFileSync(pinsFile, JSON.stringify(Array.from(new Set(pins)).filter((value): value is string => typeof value === 'string' && value.trim() !== '')), 'utf8')
+    writeFileSync(pinsFile, JSON.stringify(clean), 'utf8')
   }
 }

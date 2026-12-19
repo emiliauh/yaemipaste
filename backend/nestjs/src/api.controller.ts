@@ -8,11 +8,14 @@ import { basename } from 'node:path'
 import { AuthService } from './auth.service.js'
 import { ConfigService } from './config.service.js'
 import { apiError } from './errors.js'
+import { MediaPreviewService, type PreviewTokenKind } from './media-preview.service.js'
+import { previewImageHeaders, previewStoryboardHeaders, runWithDisconnectAbort } from './preview-http.js'
 import { requestPinnedHttp, assertSafeRedirect, validateRedirectTarget } from './safe-http.js'
 import { safeRawFileHeaders, sendJsonWithEtag, streamFile } from './serve-file.js'
-import { isPreviewAbortError, MediaPreviewService, type PreviewTokenKind } from './media-preview.service.js'
+import { accentThemeColor, SettingsService } from './settings.service.js'
 import { StorageService, maxLinkBytes, type LocatedFile, type StoredFile, type UploadMetadata } from './storage.service.js'
 import { diskFull, maxUploadFiles, removeTempFile, saveRemoteBody, sha256File, tempFilePath, uploadOverheadBytes, uploadSizeLimit } from './temp-files.js'
+import { WebhookService } from './webhook.service.js'
 
 function flag(value: unknown) { return ['1', 'true', 'yes'].includes(String(value ?? '').trim().toLowerCase()) }
 function jsonBody(value: unknown): Record<string, any> {
@@ -22,17 +25,6 @@ function jsonBody(value: unknown): Record<string, any> {
 
 function html(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character] ?? character))
-}
-
-/** Normalize a stored accent color into a 6-digit lowercase hex (#rrggbb) usable by
- *  crawler theme-color tags (Discord ignores non-hex or short values). Returns '' when absent/invalid. */
-function accentThemeColor(value: unknown): string {
-  let v = String(value ?? '').trim()
-  if (!v) return ''
-  v = v.replace(/^#/, '')
-  if (/^[0-9a-f]{3}$/i.test(v)) v = v.split('').map(c => c + c).join('')
-  if (!/^[0-9a-f]{6}$/i.test(v)) return ''
-  return '#' + v.toLowerCase()
 }
 
 type UploadPart = { fieldname: string; buffer?: Buffer; path?: string; originalname: string }
@@ -87,17 +79,20 @@ async function fetchRemoteFile(start: URL, path: string, timeoutMs: number, maxi
   throw apiError(502, 'too many remote upload redirects')
 }
 
-/** Runs before Multer so a rejected client never gets a byte onto disk. Length checks only reject what can't possibly fit; store() has the exact ones. */
 @Injectable()
 class UploadAccessGuard implements CanActivate {
-  constructor(private readonly auth: AuthService, private readonly storage: StorageService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly settings: SettingsService,
+    private readonly storage: StorageService,
+  ) {}
 
   canActivate(context: ExecutionContext) {
     const http = context.switchToHttp()
     const request = http.getRequest<Request & { [uploadSizeLimit]?: number }>()
     try {
       this.auth.requireUploadAccess(request)
-      const limit = this.auth.fileSizeLimit()
+      const limit = this.settings.fileSizeLimit()
       const length = Number(request.headers['content-length'])
       if (limit != null && length > limit * maxUploadFiles + uploadOverheadBytes) throw apiError(413, 'file exceeds the configured file size limit')
       const remaining = this.storage.remainingQuota()
@@ -105,7 +100,6 @@ class UploadAccessGuard implements CanActivate {
       request[uploadSizeLimit] = limit
       return true
     } catch (error) {
-      // The body stays unread, so don't let it hold the connection open.
       http.getResponse<Response>().set('Connection', 'close')
       throw error
     }
@@ -117,6 +111,8 @@ export class ApiController {
   constructor(
     private readonly config: ConfigService,
     private readonly auth: AuthService,
+    private readonly settings: SettingsService,
+    private readonly webhooks: WebhookService,
     private readonly storage: StorageService,
     private readonly mediaPreview: MediaPreviewService,
   ) {}
@@ -143,14 +139,14 @@ export class ApiController {
     const token = this.auth.uploadToken(request)
     if (!token) throw apiError(401, 'Unauthorized')
     if (!this.config.value.exposeList) throw apiError(404, '')
-    return sendJsonWithEtag(request, response, this.storage.listFiles(this.storage.rootForToken(token)))
+    return sendJsonWithEtag(request, response, this.storage.listFiles(token))
   }
 
   @Get('pins')
-  pins(@Req() request: Request) {
+  pins(@Req() request: Request, @Res() response: Response) {
     const token = this.auth.uploadToken(request)
     if (!token) throw apiError(401, 'Unauthorized')
-    return { pins: this.storage.readPins(token) }
+    return sendJsonWithEtag(request, response, { pins: this.storage.readPins(token) })
   }
 
   @Put('pins')
@@ -213,8 +209,6 @@ export class ApiController {
     if ((mode === 'raw' || mode === 'download') && resolved.fileName.endsWith('.rpenc') && acceptsHtml && !_request.headers.range) {
       return response.redirect(302, `/file/${_request.params.token}/preview`)
     }
-    // Keep canonical raw links direct. This makes /file/<token>/raw usable by
-    // media crawlers and clients that do not follow SPA redirects (Discord).
     if (mode === 'raw') return this.serve(_request, response, resolved.fileName, '1', '')
     if (mode === 'preview' && (flag(previewEmbed) || flag(embed) || String(_request.headers.accept ?? '').includes('text/html'))) {
       return this.previewEmbed(response, token, resolved.fileName, resolved.uploader, resolved.located)
@@ -222,16 +216,13 @@ export class ApiController {
     return response.redirect(302, this.storage.publicPath(resolved.fileName))
   }
 
-  private previewEmbed(response: Response, token: string, fileName: string, uploader: string | undefined, located: ReturnType<StorageService['locate']>) {
+  private previewEmbed(response: Response, token: string, fileName: string, uploader: string | undefined, located: LocatedFile) {
     const metadata = this.storage.metadataFor(located)
     const stat = this.storage.fileStat(located)
     const displayName = metadata?.display_name ?? fileName
     const contentType = this.storage.contentType(displayName)
     const origin = this.config.value.publicUrl
     const previewUrl = `${origin}/file/${encodeURIComponent(token)}/preview`
-    // Social crawlers need a public URL that resolves directly to the media.
-    // The canonical token route works through both the bundled Nginx proxy
-    // and split-host reverse proxies without a query-string redirect.
     const rawUrl = `${origin}/file/${encodeURIComponent(token)}/raw`
     const description = `${contentType} · ${stat.size.toLocaleString('en-US')} bytes${uploader ? ` · ${uploader}` : ''}`
     const isImage = contentType.startsWith('image/')
@@ -247,7 +238,7 @@ export class ApiController {
     const audioMeta = isAudio
       ? `<meta property="og:audio" content="${html(rawUrl)}"><meta property="og:audio:secure_url" content="${html(rawUrl)}"><meta property="og:audio:type" content="${html(contentType)}">`
       : ''
-    const themeColor = accentThemeColor(this.auth.settings().accent_color)
+    const themeColor = accentThemeColor(this.settings.raw().accent_color)
     const themeColorMeta = themeColor ? `<meta name="theme-color" content="${themeColor}">` : ''
     const body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${html(displayName)} · yaemipaste</title>${themeColorMeta}<meta name="description" content="${html(description)}"><link rel="canonical" href="${html(previewUrl)}"><meta property="og:type" content="${mediaType}"><meta property="og:title" content="${html(displayName)}"><meta property="og:description" content="${html(description)}"><meta property="og:url" content="${html(previewUrl)}">${imageMeta}${videoMeta}${audioMeta}<meta name="twitter:card" content="${isImage ? 'summary_large_image' : 'summary'}"><meta name="twitter:title" content="${html(displayName)}"><meta name="twitter:description" content="${html(description)}">${isImage ? `<meta name="twitter:image" content="${html(rawUrl)}">` : ''}</head><body><main><h1>${html(displayName)}</h1><p>${html(description)}</p><p><a href="${html(previewUrl)}">Open preview</a></p></main></body></html>`
     return response.status(200).set({
@@ -259,51 +250,19 @@ export class ApiController {
     }).send(body)
   }
 
-  private async runWithDisconnectAbort<T>(
-    response: Response,
-    task: (signal: AbortSignal) => Promise<T>,
-  ): Promise<{ completed: true; value: T } | { completed: false }> {
-    const controller = new AbortController()
-    const onClose = () => {
-      if (!response.writableEnded) controller.abort()
-    }
-    response.on('close', onClose)
-    try {
-      const value = await task(controller.signal)
-      return { completed: true, value }
-    } catch (error) {
-      if (controller.signal.aborted || isPreviewAbortError(error)) {
-        if (!response.headersSent && !response.writableEnded && !response.destroyed) {
-          response.status(499).end()
-        }
-        return { completed: false }
-      }
-      throw error
-    } finally {
-      response.off('close', onClose)
-    }
-  }
-
   @Get('preview/thumb/:file')
   async previewThumb(@Req() request: Request, @Res() response: Response, @Query('pt') pt?: string) {
     const requested = String(request.params.file ?? '')
     const located = this.locateForPreview(request, requested, 'thumb', pt)
     const meta = this.storage.metadataFor(located)
     const displayName = meta?.display_name ?? requested
-    const outcome = await this.runWithDisconnectAbort(response, signal =>
+    const outcome = await runWithDisconnectAbort(response, signal =>
       this.mediaPreview.getImageThumbnail(located.path, displayName, { signal, priority: 'high' }),
     )
     if (!outcome.completed) return
     const result = outcome.value
     if (result.kind === 'unsupported') throw apiError(501, 'Thumbnail preview unavailable')
-    response.set({
-      'Content-Type': result.contentType,
-      'Cache-Control': 'private, max-age=3600',
-      Vary: 'Authorization',
-      'Referrer-Policy': 'no-referrer',
-      'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; sandbox",
-    })
+    response.set(previewImageHeaders(result.contentType))
     return streamFile(request, response, result.path)
   }
 
@@ -311,20 +270,13 @@ export class ApiController {
   async previewStoryboardSprite(@Req() request: Request, @Res() response: Response, @Query('pt') pt?: string) {
     const requested = String(request.params.file ?? '')
     const located = this.locateForPreview(request, requested, 'sprite', pt)
-    const outcome = await this.runWithDisconnectAbort(response, signal =>
+    const outcome = await runWithDisconnectAbort(response, signal =>
       this.mediaPreview.getVideoStoryboardSprite(located.path, { signal, priority: 'normal' }),
     )
     if (!outcome.completed) return
     const spritePath = outcome.value
     if (!spritePath) throw apiError(404, 'Storyboard preview unavailable')
-    response.set({
-      'Content-Type': 'image/jpeg',
-      'Cache-Control': 'private, max-age=3600',
-      Vary: 'Authorization',
-      'Referrer-Policy': 'no-referrer',
-      'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; sandbox",
-    })
+    response.set(previewImageHeaders('image/jpeg'))
     return streamFile(request, response, spritePath)
   }
 
@@ -333,13 +285,11 @@ export class ApiController {
     const requested = String(request.params.file ?? '')
     if (!request.headers.authorization) throw apiError(401, 'Unauthorized')
     const located = this.locateForPreview(request, requested, 'storyboard')
-    const outcome = await this.runWithDisconnectAbort(response, signal =>
+    const outcome = await runWithDisconnectAbort(response, signal =>
       this.mediaPreview.getVideoStoryboard(located.path, requested, undefined, { signal, priority: 'normal' }),
     )
     if (!outcome.completed) return
-    response.set({
-      'Cache-Control': 'private, no-store',
-    })
+    response.set(previewStoryboardHeaders())
     return response.json(outcome.value)
   }
 
@@ -389,7 +339,7 @@ export class ApiController {
     const located = this.storage.locate(requested, this.auth.uploadToken(request))
     const forceRaw = flag(raw)
     const forceDownload = flag(download)
-    if ((located.kind === 'url' || located.kind === 'oneshot_url')) {
+    if (located.kind === 'url' || located.kind === 'oneshot_url') {
       const destination = validateRedirectTarget(this.storage.read(located).toString('utf8'))
       if (located.kind === 'oneshot_url' && request.method !== 'HEAD') this.storage.renameForOneshot(located)
       return response.redirect(302, destination)
@@ -398,7 +348,7 @@ export class ApiController {
     if (!forceRaw && !forceDownload && acceptsHtml && !located.name.endsWith('.rpenc')) {
       const dot = requested.indexOf('.')
       const fileToken = encodeURIComponent(dot < 0 ? requested : requested.slice(0, dot))
-      return response.status(302).set({ 'Location': `${this.config.value.publicUrl}/file/${fileToken}/preview`, 'Cache-Control': 'no-store', Vary: 'Accept' }).send()
+      return response.status(302).set({ Location: `${this.config.value.publicUrl}/file/${fileToken}/preview`, 'Cache-Control': 'no-store', Vary: 'Accept' }).send()
     }
     const meta = this.storage.metadataFor(located)
     const rawMime = this.storage.contentType(meta?.display_name ?? requested)
@@ -407,12 +357,11 @@ export class ApiController {
     return streamFile(request, response, located.path, located.kind === 'oneshot' ? this.oneshotDelivery(located) : undefined)
   }
 
-  /** These run outside any request handler, and a concurrent download may have got there first. */
-  private oneshotDelivery(located: ReturnType<StorageService['locate']>) {
+  private oneshotDelivery(located: LocatedFile) {
     let consumed = false
     return {
-      sending: () => { try { this.storage.renameForOneshot(located); consumed = true } catch { /* already consumed or removed */ } },
-      failed: () => { try { if (consumed) this.storage.restoreOneshot(located) } catch { /* removed meanwhile */ } },
+      sending: () => { try { this.storage.renameForOneshot(located); consumed = true } catch { /* already consumed */ } },
+      failed: () => { try { if (consumed) this.storage.restoreOneshot(located) } catch { /* removed */ } },
     }
   }
 
@@ -422,7 +371,6 @@ export class ApiController {
   @UseInterceptors(AnyFilesInterceptor())
   async upload(@Req() request: Request, @Res() response: Response, @UploadedFiles() files?: UploadPart[]) {
     const tempPaths = (files ?? []).flatMap(file => file.path ?? [])
-    // The body is in. The client now just waits, which may be a long, silent remote fetch or hash.
     request.socket.setTimeout(0)
     try {
       const token = this.auth.requireUploadAccess(request)
@@ -441,7 +389,9 @@ export class ApiController {
       const rawHeaderName = Array.isArray(request.headers.filename) ? request.headers.filename[0] : request.headers.filename
       const headerName = rawHeaderName ? String(rawHeaderName) : undefined
       const results: string[] = []
-      const candidates: UploadPart[] = files?.length ? files : Object.entries(body).filter(([key]) => ['file', 'remote', 'url', 'oneshot', 'oneshot_url'].includes(key)).map(([fieldname, value]) => ({ fieldname, buffer: Buffer.from(String(value)), originalname: fieldname }))
+      const candidates: UploadPart[] = files?.length
+        ? files
+        : Object.entries(body).filter(([key]) => ['file', 'remote', 'url', 'oneshot', 'oneshot_url'].includes(key)).map(([fieldname, value]) => ({ fieldname, buffer: Buffer.from(String(value)), originalname: fieldname }))
       if (!candidates.length) throw apiError(400, 'file data not present')
       for (const file of candidates) {
         const field = String(file.fieldname)
@@ -453,7 +403,7 @@ export class ApiController {
           const url = await remoteTarget(file)
           const remotePath = tempFilePath(this.storage.tempRoot)
           tempPaths.push(remotePath)
-          name = await fetchRemoteFile(url, remotePath, this.config.value.timeoutMs, Math.min(this.auth.fileSizeLimit() ?? Infinity, this.config.value.maxContentLength ?? Infinity))
+          name = await fetchRemoteFile(url, remotePath, this.config.value.timeoutMs, Math.min(this.settings.fileSizeLimit() ?? Infinity, this.config.value.maxContentLength ?? Infinity))
           input = { path: remotePath }
         }
         const stored = await this.storage.store(type, input, name, expiry, headerName, metadata, token)
@@ -469,11 +419,10 @@ export class ApiController {
     }
   }
 
-  /** Hashing a large file takes a while, so this never holds up the upload response. */
   private notifyUploaded(stored: StoredFile, metadata: UploadMetadata, owner: string) {
     void (async () => {
-      if (!this.auth.hasWebhookFor('file.uploaded')) return
-      this.auth.dispatchWebhook('file.uploaded', {
+      if (!this.webhooks.hasWebhookFor('file.uploaded')) return
+      this.webhooks.dispatchWebhook('file.uploaded', {
         file: stored.fileName,
         url: `${this.config.value.publicUrl}${this.storage.publicPath(stored.fileName)}`,
         uploader: metadata.uploader || owner,
@@ -481,7 +430,7 @@ export class ApiController {
         size_bytes: stored.size,
         sha256: await sha256File(stored.path).catch(() => null),
       })
-    })().catch(() => { /* webhook delivery is best-effort */ })
+    })().catch(() => { /* best-effort */ })
   }
 
   @Delete('*file')
@@ -504,7 +453,7 @@ export class ApiController {
     const located = this.storage.locate(requested, token)
     const bytes = this.storage.fileStat(located).size
     this.storage.remove(located)
-    this.auth.dispatchWebhook('file.deleted', { file: rawPath, owner: this.auth.userByToken(token)?.username ?? null, bytes_removed: bytes })
+    this.webhooks.dispatchWebhook('file.deleted', { file: rawPath, owner: this.auth.userByToken(token)?.username ?? null, bytes_removed: bytes })
     return 'file deleted\n'
   }
 }

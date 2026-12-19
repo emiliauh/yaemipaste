@@ -461,14 +461,10 @@ compose() {
       die "Environment file not found at ${env_path}. Run the install action first so secrets are generated."
     fi
   fi
-  local resolver_enabled profiles profile image_mode project_name
+  local profiles profile image_mode project_name
   local -a profile_list
   local -a profile_args
-  resolver_enabled="$(env_get RESOLVER_ENABLED "0")"
   profile_args=()
-  if [[ "$resolver_enabled" != "0" ]]; then
-    profile_args=(--profile with-resolver)
-  fi
   profiles="$(env_get COMPOSE_PROFILES "ui,api")"
   IFS=',' read -r -a profile_list <<< "$profiles"
   for profile in "${profile_list[@]}"; do
@@ -832,7 +828,7 @@ configure_env() {
     run chmod 0600 "$env_path"
   fi
 
-  local ui_port public_url api_base auth_base sharex_enabled auth_enabled turnstile_key turnstile_secret jwt_secret admin_base bootstrap_path token_create_path token_revoke_path claim_init_path claim_status_path register_url admin_bearer passkeys_enabled passkey_rp_name passkey_rp_id passkey_origins resolver_enabled resolve_base deployment_mode split_role api_origin ui_bind cors_origins csp_connect auth_admin_origin internal_admin_origin configure_features turnstile_enabled direct_ip_access api_port image_tag
+  local ui_port public_url api_base auth_base sharex_enabled auth_enabled turnstile_key turnstile_secret jwt_secret admin_base bootstrap_path token_create_path token_revoke_path claim_init_path claim_status_path register_url admin_bearer passkeys_enabled passkey_rp_name passkey_rp_id passkey_origins resolve_base deployment_mode split_role api_origin ui_bind cors_origins csp_connect auth_admin_origin internal_admin_origin configure_features turnstile_enabled direct_ip_access api_port image_tag
   deployment_mode="$(prompt "Deployment mode (same or split)" "${DEPLOYMENT_MODE_OVERRIDE:-$(env_get DEPLOYMENT_MODE "same")}")"
   [[ "$deployment_mode" =~ ^(same|split)$ ]] || die "Deployment mode must be same or split."
   split_role="$(env_get SPLIT_ROLE "")"
@@ -899,7 +895,6 @@ configure_env() {
   passkey_rp_name="$(env_get PASSKEY_RP_NAME "yaemipaste")"
   passkey_rp_id="$(env_get PASSKEY_RP_ID "")"
   passkey_origins="$(env_get PASSKEY_ORIGINS "")"
-  resolver_enabled="$(env_get RESOLVER_ENABLED "0")"
   configure_features="$(prompt "Configure optional features (1=yes, 0=no)" "0")"
 
   if [[ ! "$configure_features" =~ ^[01]$ ]]; then
@@ -956,18 +951,9 @@ configure_env() {
     warn "Invalid passkeys toggle '${passkeys_enabled}', defaulting to 0"
     passkeys_enabled="0"
   fi
-  if [[ ! "$resolver_enabled" =~ ^[01]$ ]]; then
-    warn "Invalid resolver toggle '${resolver_enabled}', defaulting to 0"
-    resolver_enabled="0"
-  fi
   resolve_base="${resolve_base:-$(env_get VITE_FILE_RESOLVE_BASE "/api/resolve")}"
-  if [[ "$resolver_enabled" == "0" ]]; then
-    if [[ -z "$resolve_base" ]]; then
-      resolve_base="/api/resolve"
-    fi
-    log "Resolver disabled: expecting compatible NestJS backend routes at ${resolve_base}."
-  elif [[ -z "$resolve_base" ]]; then
-    resolve_base="/resolve"
+  if [[ -z "$resolve_base" ]]; then
+    resolve_base="/api/resolve"
   fi
   if [[ "$auth_enabled" == "0" ]]; then
     if [[ -n "$turnstile_key" || -n "$turnstile_secret" || "$passkeys_enabled" == "1" ]]; then
@@ -1034,8 +1020,7 @@ configure_env() {
   upsert_env PASSKEY_RP_NAME "$passkey_rp_name"
   upsert_env PASSKEY_RP_ID "$passkey_rp_id"
   upsert_env PASSKEY_ORIGINS "$passkey_origins"
-  upsert_env RESOLVER_ENABLED "$resolver_enabled"
-  if [[ "$deployment_mode" == "split" || "$resolver_enabled" != "0" ]]; then
+  if [[ "$deployment_mode" == "split" ]]; then
     upsert_env DEPLOYMENT_IMAGE_MODE "build"
   else
     upsert_env DEPLOYMENT_IMAGE_MODE "$(env_get DEPLOYMENT_IMAGE_MODE "pull")"
