@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { useDialogFocusTrap } from '../lib/dialogFocus'
+import BaseModal from './BaseModal.vue'
 
 const props = defineProps<{
   title: string
@@ -15,86 +15,58 @@ const props = defineProps<{
 const acknowledged = defineModel<boolean>('acknowledged', { default: false })
 const emit = defineEmits<{ close: []; confirm: [] }>()
 
-const dialogRef = ref<HTMLElement | null>(null)
 const closeButtonRef = ref<HTMLButtonElement | null>(null)
-
-useDialogFocusTrap({
-  open: true,
-  containerRef: dialogRef,
-  busy: () => Boolean(props.busy),
-  initialFocusRef: closeButtonRef,
-  onClose: () => emit('close'),
-})
 </script>
 
 <template>
-  <Teleport to="body">
-    <div class="modal-backdrop action-confirm-backdrop" @click.self="!busy && emit('close')">
-      <div
-        ref="dialogRef"
-        class="modal action-confirm"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="action-confirm-title"
-        aria-describedby="action-confirm-message"
+  <BaseModal
+    :open="true"
+    max-width="460px"
+    :z-index="460"
+    :busy="busy"
+    backdrop-class="action-confirm-backdrop"
+    dialog-class="action-confirm"
+    aria-labelledby="action-confirm-title"
+    aria-describedby="action-confirm-message"
+    :initial-focus-ref="closeButtonRef"
+    @close="emit('close')"
+  >
+    <div class="action-confirm-icon" :class="{ danger }" aria-hidden="true">!</div>
+    <div class="action-confirm-header">
+      <h2 id="action-confirm-title">{{ title }}</h2>
+      <button
+        ref="closeButtonRef"
+        type="button"
+        class="btn-ghost action-confirm-close icon-close"
+        :disabled="busy"
+        aria-label="Close confirmation"
+        @click="emit('close')"
       >
-        <div class="action-confirm-icon" :class="{ danger }" aria-hidden="true">!</div>
-        <div class="action-confirm-header">
-          <h2 id="action-confirm-title">{{ title }}</h2>
-          <button
-            ref="closeButtonRef"
-            type="button"
-            class="btn-ghost action-confirm-close icon-close"
-            :disabled="busy"
-            aria-label="Close confirmation"
-            @click="emit('close')"
-          >
-            ✕
-          </button>
-        </div>
-        <p id="action-confirm-message" class="action-confirm-message">{{ message }}</p>
-        <div v-if="detail" class="action-confirm-detail">{{ detail }}</div>
-        <label class="action-confirm-ack">
-          <input v-model="acknowledged" type="checkbox" :disabled="busy" />
-          <span>{{ acknowledgement ?? 'I understand that this action cannot be undone.' }}</span>
-        </label>
-        <div class="action-confirm-actions">
-          <button type="button" class="btn-ghost" :disabled="busy" @click="emit('close')">Cancel</button>
-          <button
-            type="button"
-            :class="danger ? 'btn-danger-solid' : 'btn-primary'"
-            :disabled="busy || !acknowledged"
-            @click="emit('confirm')"
-          >
-            <span v-if="busy" class="action-confirm-busy">Working…</span>
-            <span v-else>{{ confirmLabel ?? 'Confirm' }}</span>
-          </button>
-        </div>
-      </div>
+        ✕
+      </button>
     </div>
-  </Teleport>
+    <p id="action-confirm-message" class="action-confirm-message">{{ message }}</p>
+    <div v-if="detail" class="action-confirm-detail">{{ detail }}</div>
+    <label class="action-confirm-ack">
+      <input v-model="acknowledged" type="checkbox" :disabled="busy" />
+      <span>{{ acknowledgement ?? 'I understand that this action cannot be undone.' }}</span>
+    </label>
+    <div class="action-confirm-actions">
+      <button type="button" class="btn-ghost" :disabled="busy" @click="emit('close')">Cancel</button>
+      <button
+        type="button"
+        :class="danger ? 'btn-danger-solid' : 'btn-primary'"
+        :disabled="busy || !acknowledged"
+        @click="emit('confirm')"
+      >
+        <span v-if="busy" class="action-confirm-busy">Working…</span>
+        <span v-else>{{ confirmLabel ?? 'Confirm' }}</span>
+      </button>
+    </div>
+  </BaseModal>
 </template>
 
 <style scoped>
-.action-confirm-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 360;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-4);
-  background: var(--modal-bg);
-}
-.action-confirm {
-  position: relative;
-  width: min(460px, calc(100vw - 24px));
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-lg);
-  background: var(--bg1);
-  padding: var(--space-5);
-  box-shadow: var(--shadow-lg), var(--card-inset);
-}
 .action-confirm-icon {
   width: 34px;
   height: 34px;

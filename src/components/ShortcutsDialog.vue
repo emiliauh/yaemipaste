@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { useDialogFocusTrap } from '../lib/dialogFocus'
+import BaseModal from './BaseModal.vue'
 import { formatShortcut } from '../lib/shortcuts'
 
 const props = defineProps<{
@@ -10,15 +10,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ close: [] }>()
-const dialogRef = ref<HTMLElement | null>(null)
 const closeButtonRef = ref<HTMLButtonElement | null>(null)
-
-useDialogFocusTrap({
-  open: () => props.open,
-  containerRef: dialogRef,
-  initialFocusRef: closeButtonRef,
-  onClose: () => emit('close'),
-})
 
 interface ShortcutItem {
   keys: string[]
@@ -79,67 +71,49 @@ function groups(): ShortcutGroup[] {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="modal-backdrop shortcuts-backdrop" @click.self="emit('close')">
-      <div
-        ref="dialogRef"
-        class="modal shortcuts-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="shortcuts-dialog-title"
-        data-testid="shortcuts-dialog"
+  <BaseModal
+    :open="open"
+    max-width="640px"
+    :z-index="430"
+    backdrop-class="shortcuts-backdrop"
+    dialog-class="shortcuts-dialog"
+    dialog-test-id="shortcuts-dialog"
+    aria-labelledby="shortcuts-dialog-title"
+    :initial-focus-ref="closeButtonRef"
+    @close="emit('close')"
+  >
+    <header class="shortcuts-header">
+      <h2 id="shortcuts-dialog-title">Keyboard shortcuts</h2>
+      <button
+        ref="closeButtonRef"
+        class="btn-ghost icon-close"
+        type="button"
+        aria-label="Close keyboard shortcuts"
+        @click="emit('close')"
       >
-        <header class="shortcuts-header">
-          <h2 id="shortcuts-dialog-title">Keyboard shortcuts</h2>
-          <button
-            ref="closeButtonRef"
-            class="btn-ghost icon-close"
-            type="button"
-            aria-label="Close keyboard shortcuts"
-            @click="emit('close')"
-          >
-            ✕
-          </button>
-        </header>
+        ✕
+      </button>
+    </header>
 
-        <div class="shortcuts-grid">
-          <section v-for="group in groups()" :key="group.title" class="shortcuts-section">
-            <h3>{{ group.title }}</h3>
-            <ul>
-              <li v-for="item in group.items" :key="item.description">
-                <span class="shortcut-desc">{{ item.description }}</span>
-                <span class="shortcut-keys">
-                  <kbd v-for="key in item.keys" :key="key">{{ formatShortcut(key) }}</kbd>
-                </span>
-              </li>
-            </ul>
-          </section>
-        </div>
-      </div>
+    <div class="shortcuts-grid">
+      <section v-for="group in groups()" :key="group.title" class="shortcuts-section">
+        <h3>{{ group.title }}</h3>
+        <ul>
+          <li v-for="item in group.items" :key="item.description">
+            <span class="shortcut-desc">{{ item.description }}</span>
+            <span class="shortcut-keys">
+              <kbd v-for="key in item.keys" :key="key">{{ formatShortcut(key) }}</kbd>
+            </span>
+          </li>
+        </ul>
+      </section>
     </div>
-  </Teleport>
+  </BaseModal>
 </template>
 
 <style scoped>
-.shortcuts-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 420;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-4);
-  background: var(--modal-bg);
-}
 .shortcuts-dialog {
-  width: min(640px, calc(100vw - 24px));
   max-height: min(84dvh, 720px);
-  overflow: auto;
-  padding: var(--space-5);
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-lg);
-  background: var(--bg1);
-  box-shadow: var(--shadow-lg), var(--card-inset);
 }
 .shortcuts-header {
   display: flex;

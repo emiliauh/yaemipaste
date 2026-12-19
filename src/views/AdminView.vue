@@ -49,6 +49,7 @@ import {
 } from '../lib/api'
 import ActionConfirmDialog from '../components/ActionConfirmDialog.vue'
 import AccentColorDialog from '../components/AccentColorDialog.vue'
+import BaseModal from '../components/BaseModal.vue'
 import CustomSelect, { type SelectOption } from '../components/CustomSelect.vue'
 import FilePreview from '../components/FilePreview.vue'
 import InfoTip from '../components/InfoTip.vue'
@@ -57,10 +58,9 @@ import ShareXBadge from '../components/ShareXBadge.vue'
 import StatusBadge, { type StatusVariant } from '../components/StatusBadge.vue'
 import { loadAdminScope, peekAdminScope, refreshAdminScopes, updateCachedAdminUploads, type AdminDataSnapshot, type AdminScope } from '../lib/adminData'
 import { applyAccent, applyLogo, DEFAULT_ACCENT, effectiveLogo, normalizeHex, presetInnerSvg, type BrandingLogo } from '../lib/branding'
-import { useDialogFocusTrap } from '../lib/dialogFocus'
 import { computeStoryboardTimestamps, formatMediaTime, prefersReducedMotion, supportsDesktopHover } from '../lib/mediaPreview'
 import { usePublicSettings } from '../lib/publicSettings'
-import { useShortcuts } from '../lib/shortcuts'
+import { hasOpenModalDialog, useShortcuts } from '../lib/shortcuts'
 import { useNotificationStore } from '../stores/notifications'
 
 const router = useRouter()
@@ -171,7 +171,6 @@ const confirmationAcknowledged = ref(false)
 const confirmationBusy = ref(false)
 
 const tokenDialog = ref<{ username: string; token: string; kind: 'upload' | 'registration'; expiresAt: number | null } | null>(null)
-const tokenDialogRef = ref<HTMLElement | null>(null)
 const tokenCopied = ref(false)
 const copiedUploadPath = ref<string | null>(null)
 let copiedUploadTimer: ReturnType<typeof setTimeout> | null = null
@@ -191,9 +190,21 @@ const activeRegistrationTokenCount = computed(() => registrationTokens.value.fil
 const hasRegistrationTokenHistory = computed(() => registrationTokens.value.some((token) => token.status !== 'available'))
 
 const newUser = ref({ username: '', password: '', upload_token: '', is_admin: false })
-const webhookForm = ref({ url: '', events: DEFAULT_WEBHOOK_EVENTS, secret: '', enabled: true })
+const webhookModalMode = ref<'create' | 'edit' | null>(null)
 const editingWebhookId = ref<number | null>(null)
-const editWebhookForm = ref({ url: '', events: [] as string[], secret: '', enabled: true })
+const webhookModalOpen = computed(() => webhookModalMode.value !== null)
+const webhookModalForm = ref({ url: '', events: DEFAULT_WEBHOOK_EVENTS.split(','), secret: '', enabled: true })
+const webhookModalInitial = ref({ url: '', events: [] as string[], secret: '', enabled: true })
+const webhookModalUrlInput = ref<HTMLInputElement | null>(null)
+const webhookModalDirty = computed(() => {
+  if (!webhookModalOpen.value) return false
+  const currentEvents = [...webhookModalForm.value.events].sort().join(',')
+  const initialEvents = [...webhookModalInitial.value.events].sort().join(',')
+  return webhookModalForm.value.url.trim() !== webhookModalInitial.value.url.trim()
+    || currentEvents !== initialEvents
+    || webhookModalForm.value.secret !== webhookModalInitial.value.secret
+    || webhookModalForm.value.enabled !== webhookModalInitial.value.enabled
+})
 
 const initialForm = createSettingsFormState(initialSnapshot.settings)
 const settingsForm = ref(initialForm)
@@ -269,18 +280,12 @@ let lastVisibilityRefresh = 0
 const currentUser = getAuthUsername()
 const { refreshPublicSettings } = usePublicSettings()
 
-useDialogFocusTrap({
-  open: computed(() => Boolean(tokenDialog.value)),
-  containerRef: tokenDialogRef,
-  onClose: () => { tokenDialog.value = null },
-})
-
 useShortcuts([
   {
     keys: 'Mod+S',
     description: 'Save admin settings',
     allowInInput: true,
-    when: () => tab.value === 'Settings' && !actionBusy.value && !confirmationRequest.value && !accentDialogOpen.value && !logoDialogOpen.value,
+    when: () => tab.value === 'Settings' && !actionBusy.value && !confirmationRequest.value && !accentDialogOpen.value && !logoDialogOpen.value && !webhookModalOpen.value,
     handler: () => {
       if (settingsDirty.value) void saveSettings()
     },
@@ -351,7 +356,6 @@ function webhookEventLabel(event: string): string {
 const testingWebhookId = ref<number | null>(null)
 const dismissingWebhookId = ref<number | 'all' | null>(null)
 
-const webhookEventsList = computed(() => webhookForm.value.events.split(',').map((v) => v.trim()).filter(Boolean))
 const enabledWebhookCount = computed(() => (Array.isArray(webhooks.value) ? webhooks.value : []).filter((hook) => hook.enabled).length)
 
 function webhookHealthFromDeliveries(webhookId: number) {
@@ -540,61 +544,75 @@ function deliveryResultText(delivery: WebhookDelivery): string {
   return '-'
 }
 
-function toggleFormEvent(eventValue: string, checked: boolean) {
-  const current = new Set(webhookEventsList.value)
+function toggleWebhookModalEvent(eventValue: string, checked: boolean) {
+  const current = new Set(webhookModalForm.value.events)
   if (checked) current.add(eventValue)
   else current.delete(eventValue)
-  webhookForm.value.events = Array.from(current).join(',')
+  webhookModalForm.value.events = Array.from(current)
 }
 
-function toggleEditWebhookEvent(eventValue: string, checked: boolean) {
-  const current = new Set(editWebhookForm.value.events)
-  if (checked) current.add(eventValue)
-  else current.delete(eventValue)
-  editWebhookForm.value.events = Array.from(current)
+function openCreateWebhookModal() {
+  hideUploadHover()
+  const initial = {
+    url: '',
+    events: DEFAULT_WEBHOOK_EVENTS.split(','),
+    secret: '',
+    enabled: true,
+  }
+  editingWebhookId.value = null
+  webhookModalForm.value = { ...initial, events: [...initial.events] }
+  webhookModalInitial.value = { ...initial, events: [...initial.events] }
+  webhookModalMode.value = 'create'
 }
 
 function startEditWebhook(hook: AdminWebhook) {
-  editingWebhookId.value = hook.id
-  editWebhookForm.value = {
+  hideUploadHover()
+  const initial = {
     url: hook.url,
     events: [...hook.events],
     secret: '',
     enabled: hook.enabled,
   }
+  editingWebhookId.value = hook.id
+  webhookModalForm.value = { ...initial, events: [...initial.events] }
+  webhookModalInitial.value = { ...initial, events: [...initial.events] }
+  webhookModalMode.value = 'edit'
 }
 
-function cancelEditWebhook() {
+function closeWebhookModal() {
+  if (actionBusy.value) return
+  webhookModalMode.value = null
   editingWebhookId.value = null
 }
 
-async function createWebhook() {
-  const url = webhookForm.value.url.trim()
-  const events = [...webhookEventsList.value]
+async function submitWebhookModal() {
+  const url = webhookModalForm.value.url.trim()
+  const events = [...webhookModalForm.value.events]
   if (!url || !events.length || actionBusy.value) return
+  if (webhookModalMode.value === 'edit' && editingWebhookId.value !== null) {
+    const id = editingWebhookId.value
+    await runAction(async () => {
+      await adminUpdateWebhook(id, {
+        url,
+        events,
+        secret: webhookModalForm.value.secret.trim() || undefined,
+        enabled: webhookModalForm.value.enabled,
+      })
+      webhookModalMode.value = null
+      editingWebhookId.value = null
+    }, 'Webhook updated', affectedScopes(['webhooks', 'overview', 'audit']))
+    return
+  }
   await runAction(async () => {
     await adminCreateWebhook({
       url,
       events,
-      secret: webhookForm.value.secret.trim() || undefined,
-      enabled: webhookForm.value.enabled,
+      secret: webhookModalForm.value.secret.trim() || undefined,
+      enabled: webhookModalForm.value.enabled,
     })
-    webhookForm.value = { url: '', events: DEFAULT_WEBHOOK_EVENTS, secret: '', enabled: true }
-  }, 'Webhook created', affectedScopes(['webhooks', 'overview', 'audit']))
-}
-
-async function saveWebhookEdit(id: number) {
-  const url = editWebhookForm.value.url.trim()
-  if (!url || !editWebhookForm.value.events.length || actionBusy.value) return
-  await runAction(async () => {
-    await adminUpdateWebhook(id, {
-      url,
-      events: [...editWebhookForm.value.events],
-      secret: editWebhookForm.value.secret.trim() || undefined,
-      enabled: editWebhookForm.value.enabled,
-    })
+    webhookModalMode.value = null
     editingWebhookId.value = null
-  }, 'Webhook updated', affectedScopes(['webhooks', 'overview', 'audit']))
+  }, 'Webhook created', affectedScopes(['webhooks', 'overview', 'audit']))
 }
 
 const previewUploadFile = computed<PasteFile | null>(() => {
@@ -1076,18 +1094,43 @@ function onAdminHoverVideoMetadata() {
   startUploadHoverCycle()
 }
 
-function onUploadRowPointerEnter(event: PointerEvent) {
+function isUploadHoverBlocked(): boolean {
+  return Boolean(
+    uploadRowMenuOpen.value
+    || uploadsActionsOpen.value
+    || userRowMenuOpen.value
+    || previewUpload.value
+    || confirmationRequest.value
+    || tokenDialog.value
+    || webhookModalOpen.value
+    || hasOpenModalDialog(),
+  )
+}
+
+function onUploadLinkPointerEnter(event: PointerEvent) {
   if (event.pointerType) lastPointerType = event.pointerType
   if (event.pointerType === 'touch') hideUploadHover()
 }
 
-function onUploadRowPointerMove(event: PointerEvent) {
+function onUploadLinkPointerMove(event: PointerEvent) {
   if (event.pointerType) lastPointerType = event.pointerType
   if (event.pointerType === 'touch') {
     hideUploadHover()
     return
   }
   moveUploadHover(event)
+}
+
+function showUploadHoverForFocus(upload: AdminUpload, event: FocusEvent) {
+  if (!supportsDesktopHover() || lastPointerType === 'touch' || isUploadHoverBlocked()) return
+  const target = event.currentTarget
+  if (!(target instanceof HTMLElement) || !target.matches(':focus-visible')) return
+  const rect = target.getBoundingClientRect()
+  scheduleUploadHover(upload, rect.right, rect.top + rect.height / 2)
+}
+
+function onAdminWindowKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') hideUploadHover()
 }
 
 async function loadAdminImageHover(
@@ -1322,7 +1365,12 @@ async function loadAdminVideoHover(
 }
 
 function showUploadHover(upload: AdminUpload, event: MouseEvent) {
-  if (!supportsDesktopHover() || lastPointerType === 'touch') return
+  if (!supportsDesktopHover() || lastPointerType === 'touch' || isUploadHoverBlocked()) return
+  scheduleUploadHover(upload, event.clientX, event.clientY)
+}
+
+function scheduleUploadHover(upload: AdminUpload, clientX: number, clientY: number) {
+  if (!supportsDesktopHover() || lastPointerType === 'touch' || isUploadHoverBlocked()) return
   if (hoverShowTimer) {
     clearTimeout(hoverShowTimer)
     hoverShowTimer = null
@@ -1338,13 +1386,13 @@ function showUploadHover(upload: AdminUpload, event: MouseEvent) {
   const kind = adminHoverKind(upload)
   if (kind === 'none') return
 
-  hoverClientX = event.clientX
-  hoverClientY = event.clientY
+  hoverClientX = clientX
+  hoverClientY = clientY
   const token = ++hoverToken
 
   hoverShowTimer = setTimeout(async () => {
     hoverShowTimer = null
-    if (token !== hoverToken || isUnmounted) return
+    if (token !== hoverToken || isUnmounted || isUploadHoverBlocked()) return
 
     const coords = uploadHoverPosition(hoverClientX, hoverClientY)
     if (kind === 'image') {
@@ -1431,7 +1479,7 @@ function showUploadHover(upload: AdminUpload, event: MouseEvent) {
         }
 
     const applyUploadHoverState = (next: UploadHoverPreview) => {
-      if (token !== hoverToken || isUnmounted) {
+      if (token !== hoverToken || isUnmounted || isUploadHoverBlocked()) {
         clearUploadHoverObjectUrl(next)
         return
       }
@@ -1500,6 +1548,7 @@ function ts(value: number | string | null | undefined): string {
 }
 
 function requestConfirmation(request: ConfirmationRequest) {
+  hideUploadHover()
   confirmationRequest.value = request
   confirmationAcknowledged.value = false
   confirmationBusy.value = false
@@ -1525,6 +1574,7 @@ async function submitConfirmation() {
 }
 
 function showTokenDialog(username: string, token: string, options: { kind?: 'upload' | 'registration'; expiresAt?: number | null } = {}) {
+  hideUploadHover()
   tokenDialog.value = { username, token, kind: options.kind ?? 'upload', expiresAt: options.expiresAt ?? null }
   tokenCopied.value = false
 }
@@ -1768,7 +1818,7 @@ async function deleteWebhookWithConfirmation(hook: AdminWebhook) {
     scopes: affectedScopes(['webhooks', 'overview', 'audit']),
     work: async () => {
       await adminDeleteWebhook(hook.id)
-      if (editingWebhookId.value === hook.id) editingWebhookId.value = null
+      if (editingWebhookId.value === hook.id) closeWebhookModal()
     },
   })
 }
@@ -1998,6 +2048,7 @@ function closeAdminMenusOnUserScroll(event: Event) {
 }
 
 function toggleUploadsActions() {
+  hideUploadHover()
   uploadsActionsOpen.value = !uploadsActionsOpen.value
   if (uploadsActionsOpen.value) lastAdminMenuOpen = performance.now()
 }
@@ -2033,6 +2084,7 @@ function closeUploadRowMenu(restoreFocus = false) {
 }
 
 async function toggleUploadRowMenu(path: string, event: MouseEvent) {
+  hideUploadHover()
   if (uploadRowMenuOpen.value === path) {
     closeUploadRowMenu(true)
     return
@@ -2073,6 +2125,10 @@ function repositionFloatingMenus() {
   if (userRowMenuOpen.value) positionUserRowMenu()
   if (uploadRowMenuOpen.value) positionUploadRowMenu()
 }
+
+watch(() => route.fullPath, () => {
+  hideUploadHover()
+})
 
 watch(tab, async (nextTab) => {
   closeUserRowMenu()
@@ -2123,6 +2179,7 @@ onMounted(() => {
   document.addEventListener('pointerdown', closeUploadMenusOnOutsidePointer)
   window.addEventListener('blur', hideUploadHover)
   window.addEventListener('scroll', hideUploadHover, true)
+  window.addEventListener('keydown', onAdminWindowKeydown)
   window.addEventListener('resize', repositionFloatingMenus)
   window.addEventListener('resize', updateAdminTabsScrollState)
   window.addEventListener('wheel', closeAdminMenusOnUserScroll, { passive: true, capture: true })
@@ -2137,6 +2194,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', closeUploadMenusOnOutsidePointer)
   window.removeEventListener('blur', hideUploadHover)
   window.removeEventListener('scroll', hideUploadHover, true)
+  window.removeEventListener('keydown', onAdminWindowKeydown)
   window.removeEventListener('resize', repositionFloatingMenus)
   window.removeEventListener('resize', updateAdminTabsScrollState)
   window.removeEventListener('wheel', closeAdminMenusOnUserScroll, { capture: true })
@@ -2372,12 +2430,12 @@ onBeforeUnmount(() => {
 
             <section v-if="tab === 'Users'" class="stack">
               <div class="card create-user-card">
-                <div class="card-heading">
-                  <h2>Create user</h2>
-                </div>
-                <div class="create-mode-tabs" role="tablist" aria-label="Create user or token">
-                  <button class="btn-ghost" :class="{ active: createMode === 'user' }" type="button" role="tab" :aria-selected="createMode === 'user'" @click="createMode = 'user'">User</button>
-                  <button class="btn-ghost" :class="{ active: createMode === 'token' }" type="button" role="tab" :aria-selected="createMode === 'token'" @click="createMode = 'token'">Token</button>
+                <div class="card-heading create-user-heading">
+                  <h2>{{ createMode === 'user' ? 'Create user' : 'Registration token' }}</h2>
+                  <div class="create-mode-tabs" role="tablist" aria-label="Create user or token">
+                    <button class="btn-ghost" :class="{ active: createMode === 'user' }" type="button" role="tab" :aria-selected="createMode === 'user'" @click="createMode = 'user'">User</button>
+                    <button class="btn-ghost" :class="{ active: createMode === 'token' }" type="button" role="tab" :aria-selected="createMode === 'token'" @click="createMode = 'token'">Token</button>
+                  </div>
                 </div>
                 <form class="form-grid" @submit.prevent="submitCreateMode">
                   <Transition name="panel-fade" mode="out-in">
@@ -2439,13 +2497,15 @@ onBeforeUnmount(() => {
                             />
                           </label>
                         </div>
-                        <label class="inline-check">
-                          <input v-model="newUser.is_admin" type="checkbox" />
-                          <span>Administrator</span>
-                        </label>
-                        <button class="btn-primary form-submit-btn" type="submit" :disabled="actionBusy">
-                          {{ actionBusy ? 'Creating…' : 'Create user' }}
-                        </button>
+                        <div class="create-user-footer">
+                          <label class="inline-check">
+                            <input v-model="newUser.is_admin" type="checkbox" />
+                            <span>Administrator</span>
+                          </label>
+                          <button class="btn-primary form-submit-btn" type="submit" :disabled="actionBusy">
+                            {{ actionBusy ? 'Creating…' : 'Create user' }}
+                          </button>
+                        </div>
                       </template>
                       <template v-else>
                         <div class="create-token-fields">
@@ -2459,16 +2519,18 @@ onBeforeUnmount(() => {
                             />
                           </label>
                           <div class="field-group">
+                            <span class="field-label" aria-hidden="true">Token expiration</span>
                             <CustomSelect
                               v-model="newRegistrationToken.ttl_seconds"
                               label="Token expiration"
+                              variant="field"
                               :options="registrationTokenExpiryOptions"
                             />
                           </div>
+                          <button class="btn-primary create-token-submit" type="submit" :disabled="actionBusy">
+                            {{ actionBusy ? 'Generating…' : 'Generate token' }}
+                          </button>
                         </div>
-                        <button class="btn-primary form-submit-btn" type="submit" :disabled="actionBusy">
-                          {{ actionBusy ? 'Generating…' : 'Generate token' }}
-                        </button>
                       </template>
                     </div>
                   </Transition>
@@ -2517,7 +2579,7 @@ onBeforeUnmount(() => {
                         <th scope="col">Status</th>
                         <th scope="col">Uploads</th>
                         <th scope="col">Storage</th>
-                        <th scope="col">Actions</th>
+                        <th scope="col" class="actions-col">Actions</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2745,18 +2807,27 @@ onBeforeUnmount(() => {
                       <tr
                         v-for="upload in pagedUploads"
                         :key="upload.path"
-                        @pointerenter="onUploadRowPointerEnter"
-                        @pointermove="onUploadRowPointerMove"
-                        @mouseenter="showUploadHover(upload, $event)"
-                        @mousemove="moveUploadHover"
-                        @mouseleave="hideUploadHover"
                       >
                         <td class="select-col"><input type="checkbox" :checked="selectedUploads.has(upload.path)" :aria-label="`Select ${upload.path}`" @change="toggleSelection(upload.path, ($event.target as HTMLInputElement).checked)" /></td>
                         <td class="upload-name-cell">
                           <span class="upload-file-icon" aria-hidden="true">
                             <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>
                           </span>
-                          <button class="upload-name-link" type="button" :aria-label="uploadDisplayName(upload)" :title="uploadDisplayName(upload)" @click="openUploadPreview(upload)">
+                          <button
+                            class="upload-name-link"
+                            type="button"
+                            :aria-label="uploadDisplayName(upload)"
+                            :title="uploadDisplayName(upload)"
+                            @pointerenter="onUploadLinkPointerEnter"
+                            @pointermove="onUploadLinkPointerMove"
+                            @pointerleave="hideUploadHover"
+                            @mouseenter="showUploadHover(upload, $event)"
+                            @mousemove="moveUploadHover"
+                            @mouseleave="hideUploadHover"
+                            @focus="showUploadHoverForFocus(upload, $event)"
+                            @blur="hideUploadHover"
+                            @click="openUploadPreview(upload)"
+                          >
                             <span class="upload-filename-base">{{ splitUploadDisplayName(upload).base }}</span>
                             <span v-if="splitUploadDisplayName(upload).ext" class="upload-filename-ext">{{ splitUploadDisplayName(upload).ext }}</span>
                           </button>
@@ -2771,7 +2842,7 @@ onBeforeUnmount(() => {
                           <StatusBadge v-if="upload.expired" variant="warning" label="Expired" />
                           <span v-else>{{ upload.expires_at ? ts(upload.expires_at) : 'Never' }}</span>
                         </td>
-                        <td class="upload-row-actions">
+                        <td class="upload-row-actions" @pointerenter="hideUploadHover" @mouseenter="hideUploadHover">
                           <a class="btn-ghost upload-action" :href="uploadDownloadUrl(upload)" aria-label="Download">
                             <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                             <span>Download</span>
@@ -2790,6 +2861,8 @@ onBeforeUnmount(() => {
                               aria-label="More"
                               :aria-controls="`upload-actions-${upload.path}`"
                               :aria-expanded="uploadRowMenuOpen === upload.path ? 'true' : 'false'"
+                              @pointerenter="hideUploadHover"
+                              @mouseenter="hideUploadHover"
                               @click="toggleUploadRowMenu(upload.path, $event)"
                             >⋯</button>
                           </div>
@@ -3204,89 +3277,6 @@ onBeforeUnmount(() => {
             />
 
             <section v-if="tab === 'Webhooks'" class="stack">
-              <form class="card form-grid webhook-create" @submit.prevent="createWebhook">
-                <h2>Create webhook</h2>
-                <label class="field-group" for="webhook-url">
-                  <span>Endpoint URL</span>
-                  <input
-                    id="webhook-url"
-                    v-model="webhookForm.url"
-                    type="url"
-                    autocomplete="off"
-                    data-bwignore="true"
-                    data-1p-ignore
-                    data-lpignore="true"
-                    data-protonpass-ignore="true"
-                    data-form-type="other"
-                    placeholder="https://example.com/webhook"
-                    required
-                  />
-                </label>
-                <fieldset class="webhook-events-fieldset">
-                  <legend>Subscribed events</legend>
-                  <div class="webhook-events">
-                    <label v-for="event in webhookEventOptions" :key="event.value" class="event-option">
-                      <input
-                        :checked="webhookEventsList.includes(event.value)"
-                        type="checkbox"
-                        @change="toggleFormEvent(event.value, ($event.target as HTMLInputElement).checked)"
-                      />
-                      <span>
-                        <strong>{{ event.label }}</strong>
-                      </span>
-                    </label>
-                  </div>
-                </fieldset>
-                <div class="field-group">
-                  <div class="setting-label-row">
-                    <span class="setting-label-group">
-                      <label for="webhook-secret">Signing secret (optional)</label>
-                      <InfoTip text="Write-only HMAC secret used to sign webhook payloads." />
-                    </span>
-                  </div>
-                  <input
-                    id="webhook-secret"
-                    v-model="webhookForm.secret"
-                    type="text"
-                    class="secret-masked"
-                    autocomplete="off"
-                    spellcheck="false"
-                    autocapitalize="off"
-                    autocorrect="off"
-                    data-bwignore="true"
-                    data-1p-ignore
-                    data-lpignore="true"
-                    data-protonpass-ignore="true"
-                    data-form-type="other"
-                    placeholder="Optional HMAC signing secret"
-                  />
-                </div>
-                <div class="webhook-enable-row">
-                  <div class="setting-toggle-copy">
-                    <strong id="webhook-create-enabled-label">Enabled</strong>
-                  </div>
-                  <div class="setting-toggle-control">
-                    <button
-                      type="button"
-                      class="toggle-switch"
-                      role="switch"
-                      :aria-checked="webhookForm.enabled ? 'true' : 'false'"
-                      aria-labelledby="webhook-create-enabled-label"
-                      @click="webhookForm.enabled = !webhookForm.enabled"
-                    >
-                      <span class="toggle-switch-thumb" aria-hidden="true"></span>
-                    </button>
-                  </div>
-                </div>
-                <button
-                  class="btn-primary form-submit-btn"
-                  type="submit"
-                  :disabled="!webhookForm.url.trim() || !webhookEventsList.length || actionBusy"
-                >
-                  {{ actionBusy ? 'Creating…' : 'Create webhook' }}
-                </button>
-              </form>
-
               <div class="card">
                 <div class="card-heading webhook-section-heading">
                   <h2>Endpoints</h2>
@@ -3301,6 +3291,15 @@ onBeforeUnmount(() => {
                       @click="dismissResolvedWebhookFailures"
                     >
                       {{ dismissingWebhookId === 'all' ? 'Dismissing…' : 'Dismiss resolved' }}
+                    </button>
+                    <button
+                      class="btn-primary btn-sm"
+                      type="button"
+                      data-testid="webhook-create-open"
+                      :disabled="actionBusy"
+                      @click="openCreateWebhookModal"
+                    >
+                      New webhook
                     </button>
                   </div>
                 </div>
@@ -3390,7 +3389,7 @@ onBeforeUnmount(() => {
                             class="btn-ghost btn-sm"
                             type="button"
                             :disabled="actionBusy"
-                            @click="editingWebhookId === hook.id ? cancelEditWebhook() : startEditWebhook(hook)"
+                            @click="startEditWebhook(hook)"
                           >Edit</button>
 
                           <button
@@ -3417,89 +3416,6 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
                     </div>
-
-                    <form v-if="editingWebhookId === hook.id" class="webhook-edit-drawer" @submit.prevent="saveWebhookEdit(hook.id)">
-                      <label class="field-group" :for="`edit-webhook-url-${hook.id}`">
-                        <span>Endpoint URL</span>
-                        <input
-                          :id="`edit-webhook-url-${hook.id}`"
-                          v-model="editWebhookForm.url"
-                          type="url"
-                          autocomplete="off"
-                          data-bwignore="true"
-                          data-1p-ignore
-                          data-lpignore="true"
-                          data-protonpass-ignore="true"
-                          data-form-type="other"
-                          placeholder="https://example.com/webhook"
-                          required
-                        />
-                      </label>
-                      <fieldset class="webhook-events-fieldset">
-                        <legend>Subscribed events</legend>
-                        <div class="webhook-events">
-                          <label v-for="event in webhookEventOptions" :key="event.value" class="event-option">
-                            <input
-                              :checked="editWebhookForm.events.includes(event.value)"
-                              type="checkbox"
-                              @change="toggleEditWebhookEvent(event.value, ($event.target as HTMLInputElement).checked)"
-                            />
-                            <span>
-                              <strong>{{ event.label }}</strong>
-                            </span>
-                          </label>
-                        </div>
-                      </fieldset>
-                      <div class="field-group">
-                        <div class="setting-label-row">
-                          <span class="setting-label-group">
-                            <label :for="`edit-webhook-secret-${hook.id}`">Signing secret (optional)</label>
-                            <InfoTip text="Write-only HMAC secret used to sign webhook payloads." />
-                          </span>
-                        </div>
-                        <input
-                          :id="`edit-webhook-secret-${hook.id}`"
-                          v-model="editWebhookForm.secret"
-                          type="text"
-                          class="secret-masked"
-                          autocomplete="off"
-                          spellcheck="false"
-                          autocapitalize="off"
-                          autocorrect="off"
-                          data-bwignore="true"
-                          data-1p-ignore
-                          data-lpignore="true"
-                          data-protonpass-ignore="true"
-                          data-form-type="other"
-                          placeholder="Leave blank to keep current secret"
-                        />
-                      </div>
-                      <div class="webhook-enable-row">
-                        <div class="setting-toggle-copy">
-                          <strong :id="`edit-webhook-enabled-${hook.id}`">Enabled</strong>
-                        </div>
-                        <div class="setting-toggle-control">
-                          <button
-                            type="button"
-                            class="toggle-switch"
-                            role="switch"
-                            :aria-checked="editWebhookForm.enabled ? 'true' : 'false'"
-                            :aria-labelledby="`edit-webhook-enabled-${hook.id}`"
-                            @click="editWebhookForm.enabled = !editWebhookForm.enabled"
-                          >
-                            <span class="toggle-switch-thumb" aria-hidden="true"></span>
-                          </button>
-                        </div>
-                      </div>
-                      <div class="webhook-edit-actions">
-                        <button
-                          class="btn-primary btn-sm"
-                          type="submit"
-                          :disabled="!editWebhookForm.url.trim() || !editWebhookForm.events.length || actionBusy"
-                        >Save changes</button>
-                        <button class="btn-ghost btn-sm" type="button" :disabled="actionBusy" @click="cancelEditWebhook">Cancel</button>
-                      </div>
-                    </form>
                   </article>
                 </div>
                 <p v-if="!pagedWebhooks.length && !loading" class="empty-state">No webhooks configured yet.</p>
@@ -3632,26 +3548,145 @@ onBeforeUnmount(() => {
       @confirm="submitConfirmation"
     />
 
-    <Teleport to="body">
-      <div v-if="tokenDialog" class="token-dialog-backdrop" @click.self="tokenDialog = null">
-        <div ref="tokenDialogRef" class="token-dialog" role="dialog" aria-modal="true" aria-labelledby="token-dialog-title">
-          <div class="token-dialog-header">
-            <div>
-              <p class="eyebrow">One-time credential</p>
-              <h2 id="token-dialog-title">{{ tokenDialog.kind === 'registration' ? 'Registration token ready' : 'Upload token ready' }}</h2>
-            </div>
-            <button class="btn-ghost icon-close" type="button" aria-label="Close token dialog" @click="tokenDialog = null">✕</button>
+    <BaseModal
+      :open="webhookModalOpen"
+      max-width="560px"
+      :z-index="430"
+      :busy="actionBusy"
+      :close-on-backdrop="!webhookModalDirty && !actionBusy"
+      :initial-focus-ref="webhookModalUrlInput"
+      backdrop-test-id="webhook-modal-backdrop"
+      dialog-test-id="webhook-modal"
+      dialog-class="webhook-modal"
+      aria-labelledby="webhook-modal-title"
+      @close="closeWebhookModal"
+    >
+      <div class="webhook-modal-header">
+        <h2 id="webhook-modal-title">{{ webhookModalMode === 'edit' ? 'Edit webhook' : 'Create webhook' }}</h2>
+        <button
+          class="btn-ghost icon-close"
+          type="button"
+          :disabled="actionBusy"
+          aria-label="Close webhook dialog"
+          @click="closeWebhookModal"
+        >✕</button>
+      </div>
+      <form class="form-grid webhook-modal-form" @submit.prevent="submitWebhookModal">
+        <label class="field-group" for="webhook-url">
+          <span>Endpoint URL</span>
+          <input
+            id="webhook-url"
+            ref="webhookModalUrlInput"
+            v-model="webhookModalForm.url"
+            type="url"
+            autocomplete="off"
+            data-bwignore="true"
+            data-1p-ignore
+            data-lpignore="true"
+            data-protonpass-ignore="true"
+            data-form-type="other"
+            placeholder="https://example.com/webhook"
+            required
+          />
+        </label>
+        <fieldset class="webhook-events-fieldset">
+          <legend>Subscribed events</legend>
+          <div class="webhook-events">
+            <label v-for="event in webhookEventOptions" :key="event.value" class="event-option">
+              <input
+                :checked="webhookModalForm.events.includes(event.value)"
+                type="checkbox"
+                @change="toggleWebhookModalEvent(event.value, ($event.target as HTMLInputElement).checked)"
+              />
+              <span>
+                <strong>{{ event.label }}</strong>
+              </span>
+            </label>
           </div>
-          <p class="subtle">{{ tokenDialog.kind === 'registration' ? 'Single-use registration token.' : `Token for ${tokenDialog.username}.` }} Save it now; it will not be shown again.</p>
-          <p v-if="tokenDialog.expiresAt" class="subtle token-expiry">Expires {{ ts(tokenDialog.expiresAt) }}</p>
-          <code class="token-value">{{ tokenDialog.token }}</code>
-          <div class="token-dialog-actions">
-            <button class="btn-ghost" type="button" @click="copyToken">{{ tokenCopied ? 'Copied' : 'Copy token' }}</button>
-            <button class="btn-primary" type="button" @click="tokenDialog = null">Done</button>
+        </fieldset>
+        <div class="field-group">
+          <div class="setting-label-row">
+            <span class="setting-label-group">
+              <label for="webhook-secret">Signing secret (optional)</label>
+              <InfoTip text="Write-only HMAC secret used to sign webhook payloads." />
+            </span>
+          </div>
+          <input
+            id="webhook-secret"
+            v-model="webhookModalForm.secret"
+            type="text"
+            class="secret-masked"
+            autocomplete="off"
+            spellcheck="false"
+            autocapitalize="off"
+            autocorrect="off"
+            data-bwignore="true"
+            data-1p-ignore
+            data-lpignore="true"
+            data-protonpass-ignore="true"
+            data-form-type="other"
+            :placeholder="webhookModalMode === 'edit' ? 'Leave blank to keep current secret' : 'Optional HMAC signing secret'"
+          />
+        </div>
+        <div class="webhook-enable-row">
+          <div class="setting-toggle-copy">
+            <strong id="webhook-modal-enabled-label">Enabled</strong>
+          </div>
+          <div class="setting-toggle-control">
+            <button
+              type="button"
+              class="toggle-switch"
+              role="switch"
+              :aria-checked="webhookModalForm.enabled ? 'true' : 'false'"
+              aria-labelledby="webhook-modal-enabled-label"
+              @click="webhookModalForm.enabled = !webhookModalForm.enabled"
+            >
+              <span class="toggle-switch-thumb" aria-hidden="true"></span>
+            </button>
           </div>
         </div>
-      </div>
-    </Teleport>
+        <div class="webhook-modal-actions">
+          <button class="btn-ghost" type="button" :disabled="actionBusy" @click="closeWebhookModal">Cancel</button>
+          <button
+            class="btn-primary"
+            type="submit"
+            :disabled="!webhookModalForm.url.trim() || !webhookModalForm.events.length || actionBusy"
+          >
+            {{
+              webhookModalMode === 'edit'
+                ? (actionBusy ? 'Saving…' : 'Save changes')
+                : (actionBusy ? 'Creating…' : 'Create webhook')
+            }}
+          </button>
+        </div>
+      </form>
+    </BaseModal>
+
+    <BaseModal
+      :open="Boolean(tokenDialog)"
+      max-width="460px"
+      :z-index="450"
+      dialog-class="token-dialog"
+      aria-labelledby="token-dialog-title"
+      @close="tokenDialog = null"
+    >
+      <template v-if="tokenDialog">
+        <div class="token-dialog-header">
+          <div>
+            <p class="eyebrow">One-time credential</p>
+            <h2 id="token-dialog-title">{{ tokenDialog.kind === 'registration' ? 'Registration token ready' : 'Upload token ready' }}</h2>
+          </div>
+          <button class="btn-ghost icon-close" type="button" aria-label="Close token dialog" @click="tokenDialog = null">✕</button>
+        </div>
+        <p class="subtle">{{ tokenDialog.kind === 'registration' ? 'Single-use registration token.' : `Token for ${tokenDialog.username}.` }} Save it now; it will not be shown again.</p>
+        <p v-if="tokenDialog.expiresAt" class="subtle token-expiry">Expires {{ ts(tokenDialog.expiresAt) }}</p>
+        <code class="token-value">{{ tokenDialog.token }}</code>
+        <div class="token-dialog-actions">
+          <button class="btn-ghost" type="button" @click="copyToken">{{ tokenCopied ? 'Copied' : 'Copy token' }}</button>
+          <button class="btn-primary" type="button" @click="tokenDialog = null">Done</button>
+        </div>
+      </template>
+    </BaseModal>
   </div>
 </template>
 
@@ -3911,11 +3946,16 @@ onBeforeUnmount(() => {
 }
 .form-submit-btn {
   justify-self: start;
+  height: 40px;
+  min-height: 40px;
   min-width: 156px;
 }
 .create-user-card {
   display: grid;
   gap: var(--space-3);
+}
+.create-user-heading {
+  margin-bottom: 0;
 }
 .create-mode-tabs {
   display: inline-flex;
@@ -3928,6 +3968,7 @@ onBeforeUnmount(() => {
 }
 .create-mode-tabs button {
   min-width: 84px;
+  min-height: 32px;
   border-color: transparent;
 }
 .create-mode-tabs button.active {
@@ -3935,21 +3976,49 @@ onBeforeUnmount(() => {
   background: var(--surface2);
   color: var(--text);
 }
-.create-user-fields,
-.create-token-fields {
+.create-user-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
+}
+.create-user-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+.create-token-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(200px, 0.9fr) auto;
+  align-items: end;
+  gap: var(--space-3);
+}
+.create-token-submit {
+  height: 40px;
+  min-height: 40px;
+  min-width: 156px;
+  align-self: end;
 }
 .field-group {
   display: grid;
   gap: var(--space-1);
   margin: 0;
 }
-.field-group > span {
+.field-group > span,
+.field-group > .field-label {
+  display: block;
   color: var(--text);
   font-size: var(--fs-sm);
   font-weight: 500;
+  line-height: 1.35;
+}
+.create-user-card .field-group > input {
+  width: 100%;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 12px;
+  box-sizing: border-box;
 }
 .token-help {
   margin: 0;
@@ -4039,10 +4108,16 @@ onBeforeUnmount(() => {
   gap: var(--space-2);
   min-width: 124px;
 }
+.users-table th.actions-col,
+.users-table td.user-actions-cell {
+  text-align: right;
+  padding-right: var(--space-3);
+  width: 1%;
+  white-space: nowrap;
+}
 .user-actions-cell {
   display: table-cell;
   vertical-align: middle;
-  padding-right: var(--space-3);
 }
 .user-more {
   display: inline-flex;
@@ -4478,9 +4553,6 @@ onBeforeUnmount(() => {
   text-transform: capitalize;
 }
 
-.webhook-create > .subtle {
-  margin-top: calc(var(--space-2) * -1);
-}
 .webhook-events-fieldset {
   border: 0;
   margin: 0;
@@ -4642,16 +4714,31 @@ onBeforeUnmount(() => {
   justify-items: end;
   gap: var(--space-2);
 }
-.webhook-edit-drawer {
+.webhook-modal {
   display: grid;
-  gap: var(--space-3);
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--border);
+  gap: var(--space-4);
 }
-.webhook-edit-actions {
+.webhook-modal-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.webhook-modal-header h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-h2);
+  font-weight: 600;
+}
+.webhook-modal-form {
+  gap: var(--space-4);
+}
+.webhook-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
   gap: var(--space-2);
+  padding-top: var(--space-1);
 }
 .delivery-endpoint {
   font-family: var(--font-mono);
@@ -4969,24 +5056,9 @@ onBeforeUnmount(() => {
   opacity: 0.4;
 }
 
-.token-dialog-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 950;
-  display: grid;
-  place-items: center;
-  padding: var(--space-4);
-  background: color-mix(in srgb, #000 58%, transparent);
-}
 .token-dialog {
-  width: min(460px, 100%);
   display: grid;
   gap: var(--space-3);
-  padding: var(--space-5);
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
 }
 .token-dialog-header {
   display: flex;
@@ -5310,6 +5382,13 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 760px) {
+  .create-token-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .create-token-submit {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
   .admin-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tabs button { padding: var(--space-2) var(--space-4); }
   .webhook-endpoint-row {
@@ -5380,8 +5459,20 @@ onBeforeUnmount(() => {
   .settings-fields {
     grid-template-columns: 1fr;
   }
-  .form-submit-btn {
+  .form-submit-btn,
+  .create-token-submit {
     justify-self: stretch;
+    width: 100%;
+  }
+  .create-user-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .webhook-modal-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .webhook-modal-actions button {
     width: 100%;
   }
   .setting-toggle-row,
@@ -5647,10 +5738,13 @@ onBeforeUnmount(() => {
     font-weight: 600;
     overflow-wrap: anywhere;
   }
-  .users-table .user-actions-cell {
+  .users-table td.user-actions-cell {
     display: block;
+    width: 100%;
+    text-align: left;
     margin-top: var(--space-1);
     padding-top: var(--space-3);
+    padding-right: 0;
     border-top: 1px solid var(--border);
   }
   .users-table .user-actions {

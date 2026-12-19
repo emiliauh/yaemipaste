@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { useDialogFocusTrap } from '../lib/dialogFocus'
+import BaseModal from './BaseModal.vue'
 
 const props = withDefaults(defineProps<{
   open: boolean
@@ -16,63 +16,36 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{ close: [], confirm: [] }>()
 
-const dialogRef = ref<HTMLElement | null>(null)
 const cancelRef = ref<HTMLButtonElement | null>(null)
-
-useDialogFocusTrap({
-  open: () => props.open,
-  containerRef: dialogRef,
-  initialFocusRef: cancelRef,
-  onClose: () => emit('close'),
-})
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="modal-backdrop confirm-backdrop" data-testid="account-logout-confirm" @click.self="emit('close')">
-      <div
-        ref="dialogRef"
-        class="modal confirm-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="account-logout-title"
-        aria-describedby="account-logout-message"
-      >
-        <div class="confirm-icon" aria-hidden="true">!</div>
-        <div class="confirm-header">
-          <h2 id="account-logout-title">{{ title ?? `Log out of ${appName}?` }}</h2>
-          <button class="btn-ghost confirm-close icon-close" type="button" aria-label="Close confirmation" @click="emit('close')">✕</button>
-        </div>
-        <p id="account-logout-message" class="confirm-message">{{ message }}</p>
-        <div class="confirm-actions">
-          <button ref="cancelRef" class="btn-ghost" type="button" data-testid="account-logout-confirm-cancel" @click="emit('close')">Cancel</button>
-          <button class="btn-danger-solid" type="button" data-testid="account-logout-confirm-submit" @click="emit('confirm')">{{ confirmLabel }}</button>
-        </div>
-      </div>
+  <BaseModal
+    :open="open"
+    max-width="440px"
+    :z-index="460"
+    backdrop-class="confirm-backdrop"
+    dialog-class="confirm-dialog"
+    backdrop-test-id="account-logout-confirm"
+    aria-labelledby="account-logout-title"
+    aria-describedby="account-logout-message"
+    :initial-focus-ref="cancelRef"
+    @close="emit('close')"
+  >
+    <div class="confirm-icon" aria-hidden="true">!</div>
+    <div class="confirm-header">
+      <h2 id="account-logout-title">{{ title ?? `Log out of ${appName}?` }}</h2>
+      <button class="btn-ghost confirm-close icon-close" type="button" aria-label="Close confirmation" @click="emit('close')">✕</button>
     </div>
-  </Teleport>
+    <p id="account-logout-message" class="confirm-message">{{ message }}</p>
+    <div class="confirm-actions">
+      <button ref="cancelRef" class="btn-ghost" type="button" data-testid="account-logout-confirm-cancel" @click="emit('close')">Cancel</button>
+      <button class="btn-danger-solid" type="button" data-testid="account-logout-confirm-submit" @click="emit('confirm')">{{ confirmLabel }}</button>
+    </div>
+  </BaseModal>
 </template>
 
 <style scoped>
-.confirm-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 360;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-4);
-  background: var(--modal-bg);
-}
-.confirm-dialog {
-  position: relative;
-  width: min(440px, calc(100vw - 24px));
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-lg);
-  background: var(--bg1);
-  padding: var(--space-5);
-  box-shadow: var(--shadow-lg), var(--card-inset);
-}
 .confirm-icon {
   width: 34px;
   height: 34px;
