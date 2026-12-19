@@ -30,6 +30,7 @@ playwright-report
 *.zip
 /backups/
 *.tar.gz
+docker-compose.override.yml
 
 # Editor directories and files
 .vscode/*

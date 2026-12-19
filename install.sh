@@ -23,6 +23,8 @@ DEPLOYMENT_MODE_OVERRIDE=""
 API_ORIGIN_OVERRIDE=""
 SPLIT_ROLE_OVERRIDE=""
 UI_BIND_OVERRIDE=""
+UI_PORT_OVERRIDE=""
+IMAGE_MODE_OVERRIDE=""
 
 COMPOSE_CMD=()
 HTTP_STATUS=""
@@ -111,7 +113,7 @@ print_banner() {
   print_box_line "$top"
   print_box_line "$(style "$UI_ACCENT" "$(box_row "yaemipaste")")"
   print_box_line "$(style "$UI_DIM" "$(box_row "install script + runtime manager")")"
-  print_box_line "$(style "$UI_DIM" "$(box_row "working, but still evolving")")"
+  print_box_line "$(style "$UI_DIM" "$(box_row "self-hosted file sharing + paste stack")")"
   print_box_line "$bottom"
   printf '\n'
 }
@@ -477,6 +479,9 @@ compose() {
   if [[ "$image_mode" == "build" ]]; then
     compose_files+=(-f "${INSTALL_DIR}/docker-compose.build.yml")
   fi
+  if [[ -f "${INSTALL_DIR}/docker-compose.override.yml" ]]; then
+    compose_files+=(-f "${INSTALL_DIR}/docker-compose.override.yml")
+  fi
   run "${COMPOSE_CMD[@]}" "${compose_args[@]}" "${compose_files[@]}" --project-name "$project_name" "${profile_args[@]}" "$@"
 }
 
@@ -626,6 +631,14 @@ ensure_repo_present() {
   die "No installed stack found at ${INSTALL_DIR}. Run install first."
 }
 
+ensure_docker_daemon() {
+  [[ "$DRY_RUN" -eq 1 ]] && return 0
+  command_exists docker || return 0
+  if ! docker info >/dev/null 2>&1; then
+    die "Cannot reach the Docker daemon. Start Docker (sudo systemctl start docker) or re-run with sudo / add your user to the docker group."
+  fi
+}
+
 ensure_runtime_prereqs() {
   if ! command_exists git && command_exists apt-get && [[ "$DRY_RUN" -eq 0 ]]; then
     log "Installing missing prerequisite: git"
@@ -644,6 +657,7 @@ ensure_runtime_prereqs() {
   require_command sed
   require_command awk
   detect_compose_cmd
+  ensure_docker_daemon
 }
 
 env_get() {
@@ -697,7 +711,10 @@ upsert_env() {
     awk -v key="$key" -v value="$value" 'index($0, key "=") == 1 { print key "=" value; next } { print }' "$file" > "$temp_file"
     run mv "$temp_file" "$file"
   else
-    printf '\n%s=%s\n' "$key" "$value" >> "$file"
+    if [[ -s "$file" && "$(tail -c 1 "$file" | wc -l)" -eq 0 ]]; then
+      printf '\n' >> "$file"
+    fi
+    printf '%s=%s\n' "$key" "$value" >> "$file"
   fi
   run chmod 0600 "$file"
 }
@@ -828,17 +845,25 @@ configure_env() {
     run chmod 0600 "$env_path"
   fi
 
-  local ui_port public_url api_base auth_base sharex_enabled auth_enabled turnstile_key turnstile_secret jwt_secret admin_base bootstrap_path token_create_path token_revoke_path claim_init_path claim_status_path register_url admin_bearer passkeys_enabled passkey_rp_name passkey_rp_id passkey_origins resolve_base deployment_mode split_role api_origin ui_bind cors_origins csp_connect auth_admin_origin internal_admin_origin configure_features turnstile_enabled direct_ip_access api_port image_tag
-  deployment_mode="$(prompt "Deployment mode (same or split)" "${DEPLOYMENT_MODE_OVERRIDE:-$(env_get DEPLOYMENT_MODE "same")}")"
+  local ui_port public_url api_base auth_base sharex_enabled auth_enabled turnstile_key turnstile_secret jwt_secret admin_base bootstrap_path token_create_path token_revoke_path claim_init_path claim_status_path register_url admin_bearer passkeys_enabled passkey_rp_name passkey_rp_id passkey_origins resolve_base deployment_mode split_role api_origin ui_bind cors_origins csp_connect auth_admin_origin internal_admin_origin configure_features turnstile_enabled direct_ip_access api_port image_tag image_mode
+  local old_deployment_mode old_split_role old_ui_port old_api_port old_paste_url old_api_origin old_admin_origin old_admin_base old_register_base old_register_url existing_admin_base existing_register_url
+  old_deployment_mode="$(env_get DEPLOYMENT_MODE "same")"
+  old_split_role="$(env_get SPLIT_ROLE "")"
+  old_ui_port="$(env_get UI_PORT "$DEFAULT_UI_PORT")"
+  old_api_port="$(env_get API_PUBLISH_PORT "8000")"
+  old_paste_url="$(env_get_nonempty PASTE_URL "")"
+  old_api_origin="$(env_get_nonempty PASTE_PUBLIC_API "")"
+
+  deployment_mode="$(prompt "Deployment mode (same or split)" "${DEPLOYMENT_MODE_OVERRIDE:-$old_deployment_mode}")"
   [[ "$deployment_mode" =~ ^(same|split)$ ]] || die "Deployment mode must be same or split."
-  split_role="$(env_get SPLIT_ROLE "")"
+  split_role="$old_split_role"
   if [[ "$deployment_mode" == "split" ]]; then
     split_role="$(prompt "Split deployment role (ui or api)" "${SPLIT_ROLE_OVERRIDE:-${split_role:-ui}}")"
     [[ "$split_role" =~ ^(ui|api)$ ]] || die "Split deployment role must be ui or api."
   else
     split_role=""
   fi
-  ui_port="$(env_get UI_PORT "$DEFAULT_UI_PORT")"
+  ui_port="${UI_PORT_OVERRIDE:-$old_ui_port}"
   [[ "$ui_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( ui_port <= 65535 )) || die "UI port must be between 1 and 65535."
   public_url="$(prompt "Public site URL (HTTPS preferred; HTTP/IP supported)" "${PUBLIC_URL_OVERRIDE:-$(env_get_nonempty PASTE_URL "$(default_public_url "$ui_port")")}")"
   valid_origin "$public_url" || die "Public site URL must be an origin such as https://paste.example.com or http://192.0.2.10:8080."
@@ -930,13 +955,36 @@ configure_env() {
   fi
 
   jwt_secret="$(env_get JWT_SECRET "")"
-  admin_base="$(env_get_nonempty AUTH_ADMIN_BASE_URL "${internal_admin_origin%/}/auth/admin")"
+  old_admin_origin="http://127.0.0.1:${old_ui_port}"
+  if [[ "$old_deployment_mode" == "split" && "$old_split_role" == "api" ]]; then
+    old_admin_origin="http://127.0.0.1:${old_api_port}"
+  fi
+  old_admin_base="${old_admin_origin%/}/auth/admin"
+  old_register_base="$old_paste_url"
+  if [[ "$old_deployment_mode" == "split" && -n "$old_api_origin" ]]; then
+    old_register_base="$old_api_origin"
+  fi
+  old_register_url=""
+  if [[ -n "$old_register_base" ]]; then
+    old_register_url="${old_register_base%/}/auth/register"
+  fi
+  existing_admin_base="$(env_get_nonempty AUTH_ADMIN_BASE_URL "")"
+  if [[ -z "$existing_admin_base" || "$existing_admin_base" == "$old_admin_base" || "$existing_admin_base" == "${internal_admin_origin%/}/auth/admin" || "$existing_admin_base" == "http://localhost:${old_ui_port}/auth/admin" ]]; then
+    admin_base=""
+  else
+    admin_base="$existing_admin_base"
+  fi
   bootstrap_path="$(env_get AUTH_BOOTSTRAP_PATH "/bootstrap")"
   token_create_path="$(env_get AUTH_TOKEN_CREATE_PATH "/tokens")"
   token_revoke_path="$(env_get AUTH_TOKEN_REVOKE_PATH "/tokens/%s")"
   claim_init_path="$(env_get AUTH_ADMIN_CLAIM_INIT_PATH "/claim/init")"
   claim_status_path="$(env_get AUTH_ADMIN_CLAIM_STATUS_PATH "/claim/status")"
-  register_url="$(env_get_nonempty AUTH_REGISTER_URL "${auth_admin_origin%/}/auth/register")"
+  existing_register_url="$(env_get_nonempty AUTH_REGISTER_URL "")"
+  if [[ -z "$existing_register_url" || ( -n "$old_register_url" && "$existing_register_url" == "$old_register_url" ) || "$existing_register_url" == "${auth_admin_origin%/}/auth/register" ]]; then
+    register_url=""
+  else
+    register_url="$existing_register_url"
+  fi
   admin_bearer="$(env_get_nonempty AUTH_ADMIN_BEARER "")"
 
   if [[ ! "$sharex_enabled" =~ ^[01]$ ]]; then
@@ -1020,11 +1068,15 @@ configure_env() {
   upsert_env PASSKEY_RP_NAME "$passkey_rp_name"
   upsert_env PASSKEY_RP_ID "$passkey_rp_id"
   upsert_env PASSKEY_ORIGINS "$passkey_origins"
-  if [[ "$deployment_mode" == "split" ]]; then
-    upsert_env DEPLOYMENT_IMAGE_MODE "build"
+  if [[ -n "$IMAGE_MODE_OVERRIDE" ]]; then
+    [[ "$IMAGE_MODE_OVERRIDE" =~ ^(pull|build)$ ]] || die "Image mode must be pull or build."
+    image_mode="$IMAGE_MODE_OVERRIDE"
+  elif [[ "$deployment_mode" == "split" ]]; then
+    image_mode="build"
   else
-    upsert_env DEPLOYMENT_IMAGE_MODE "$(env_get DEPLOYMENT_IMAGE_MODE "pull")"
+    image_mode="$(env_get DEPLOYMENT_IMAGE_MODE "pull")"
   fi
+  upsert_env DEPLOYMENT_IMAGE_MODE "$image_mode"
   image_tag="$(env_get_nonempty YAEMIPASTE_IMAGE_TAG "")"
   # Move existing installs from the retired branch tag to main. Preserve an
   # explicit custom or SHA tag because production operators may pin images.
@@ -1038,6 +1090,9 @@ configure_env() {
     upsert_env MAX_UPLOAD_DIR_SIZE "0"
     warn "Removed the former default 10GiB upload quota. Set MAX_UPLOAD_DIR_SIZE in ${ENV_FILE} to enforce one."
   fi
+  if [[ "$(env_get RESOLVER_ENABLED "0")" == "1" ]]; then
+    warn "Legacy RESOLVER_ENABLED=1 detected in ${ENV_FILE}. resolver-server/ was removed; /api/resolve is now served natively by paste-api."
+  fi
   upsert_env AUTH_ADMIN_BASE_URL "$admin_base"
   upsert_env AUTH_BOOTSTRAP_PATH "$bootstrap_path"
   upsert_env AUTH_TOKEN_CREATE_PATH "$token_create_path"
@@ -1048,6 +1103,27 @@ configure_env() {
   upsert_env AUTH_ADMIN_BEARER "$admin_bearer"
 }
 
+copy_backend_without_artifacts() {
+  local src_root="$1"
+  local dst_root="$2"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[DRY-RUN] copy backend from %s to %s (excluding node_modules and dist)\n' "$src_root" "$dst_root"
+    return 0
+  fi
+  if command_exists tar; then
+    tar -C "$src_root" \
+      --exclude='backend/node_modules' \
+      --exclude='backend/dist' \
+      --exclude='backend/nestjs/node_modules' \
+      --exclude='backend/nestjs/dist' \
+      -cf - backend | tar -C "$dst_root" -xf -
+  else
+    cp -a "$src_root/backend" "$dst_root/"
+    rm -rf "$dst_root/backend/node_modules" "$dst_root/backend/dist" \
+      "$dst_root/backend/nestjs/node_modules" "$dst_root/backend/nestjs/dist"
+  fi
+}
+
 clone_or_update_repo() {
   if [[ "$REPO_URL" == /* && -d "$REPO_URL" ]]; then
     log "Syncing local source from ${REPO_URL}"
@@ -1055,13 +1131,24 @@ clone_or_update_repo() {
       die "Install directory is not empty: ${INSTALL_DIR}"
     fi
     run mkdir -p "$INSTALL_DIR"
-    # Keep local configuration and Git metadata while matching the source tree.
-    run find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name '.git' ! -name '.env' ! -name '.env.*' -exec rm -rf {} +
+    # Keep local configuration, backups, Compose overrides, and Git metadata while matching the source tree.
+    run find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name '.git' ! -name '.env' ! -name '.env.*' ! -name 'backups' ! -name 'docker-compose.override.yml' -exec rm -rf {} +
     local source_entry source_name
     shopt -s dotglob nullglob
     for source_entry in "$REPO_URL"/*; do
       source_name="${source_entry##*/}"
-      [[ "$source_name" == '.git' || "$source_name" == '.env' || ( "$source_name" == .env.* && "$source_name" != '.env.example' ) ]] && continue
+      case "$source_name" in
+        .git|.env|backups|docker-compose.override.yml|node_modules|dist|test-results|playwright-report)
+          continue
+          ;;
+        .env.*)
+          [[ "$source_name" == ".env.example" ]] || continue
+          ;;
+        backend)
+          copy_backend_without_artifacts "$REPO_URL" "$INSTALL_DIR"
+          continue
+          ;;
+      esac
       run cp -a "$source_entry" "$INSTALL_DIR/"
     done
     shopt -u dotglob nullglob
@@ -1070,6 +1157,15 @@ clone_or_update_repo() {
 
   if [[ -d "${INSTALL_DIR}/.git" ]]; then
     log "Updating existing repository at ${INSTALL_DIR}"
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      local dirty_files
+      dirty_files="$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)"
+      if [[ -n "$dirty_files" ]]; then
+        error "Local modifications detected in ${INSTALL_DIR}:"
+        printf '%s\n' "$dirty_files" >&2
+        die "Move host-specific Compose overrides (such as mem_limit) into docker-compose.override.yml, or stash/revert local changes before upgrading."
+      fi
+    fi
     ensure_internet_access "update the repository"
     run git -C "$INSTALL_DIR" fetch --prune origin
     run git -C "$INSTALL_DIR" checkout "$BRANCH"
@@ -1127,6 +1223,75 @@ ensure_data_volume_permissions() {
   run chown -R 1000:1000 "${chown_targets[@]}"
 }
 
+backup_existing_database() {
+  local deployment_mode split_role project_name mountpoint db_file backup_dir backup_file api_cid tmp_in_container old_backup
+  deployment_mode="$(env_get DEPLOYMENT_MODE "same")"
+  split_role="$(env_get SPLIT_ROLE "")"
+  [[ "$deployment_mode" == "split" && "$split_role" == "ui" ]] && return 0
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[DRY-RUN] would back up existing SQLite database before upgrade"
+    return 0
+  fi
+
+  command_exists docker || return 0
+  project_name="$(compose_project_name)"
+  mountpoint="$(docker volume inspect --format '{{.Mountpoint}}' "${project_name}_yaemipaste-auth" 2>/dev/null || true)"
+  [[ -n "$mountpoint" && -d "$mountpoint" ]] || return 0
+  db_file="${mountpoint}/users.db"
+  [[ -s "$db_file" ]] || return 0
+
+  backup_dir="${INSTALL_DIR}/backups"
+  run mkdir -p "$backup_dir"
+  run chmod 0700 "$backup_dir"
+  backup_file="${backup_dir}/pre-upgrade-$(date +%Y%m%d-%H%M%S).db"
+  step "Backing up existing SQLite database to ${backup_file}"
+
+  if command_exists sqlite3; then
+    run sqlite3 -cmd ".timeout 5000" "$db_file" ".backup '${backup_file//\'/\'\'}'"
+  else
+    api_cid="$(docker ps -q --filter "label=com.docker.compose.project=${project_name}" --filter "label=com.docker.compose.service=paste-api" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$api_cid" ]]; then
+      tmp_in_container="/var/lib/yaemipaste-auth/.pre-upgrade-backup.db"
+      docker exec "$api_cid" node -e '
+        const { DatabaseSync } = require("node:sqlite");
+        const fs = require("node:fs");
+        const dst = process.argv[1];
+        if (fs.existsSync(dst)) fs.unlinkSync(dst);
+        const db = new DatabaseSync(process.env.DB_PATH || "/var/lib/yaemipaste-auth/users.db", { readOnly: true });
+        db.exec("VACUUM INTO \x27" + dst.replace(/\x27/g, "\x27\x27") + "\x27");
+        db.close();
+      ' "$tmp_in_container"
+      run mv "${mountpoint}/.pre-upgrade-backup.db" "$backup_file"
+    else
+      run cp -p "$db_file" "$backup_file"
+      if [[ -s "${db_file}-wal" ]]; then
+        run cp -p "${db_file}-wal" "${backup_file}-wal"
+      fi
+      if [[ -s "${db_file}-shm" ]]; then
+        run cp -p "${db_file}-shm" "${backup_file}-shm"
+      fi
+    fi
+  fi
+  [[ -f "$backup_file" ]] && run chmod 0600 "$backup_file"
+
+  # Prune automatic pre-upgrade backups, keeping the 5 newest.
+  local -a existing_backups=()
+  local candidate
+  shopt -s nullglob
+  for candidate in "${backup_dir}"/pre-upgrade-*.db; do
+    existing_backups+=("$candidate")
+  done
+  shopt -u nullglob
+  if (( ${#existing_backups[@]} > 5 )); then
+    local -a sorted_backups=()
+    mapfile -t sorted_backups < <(printf '%s\n' "${existing_backups[@]}" | sort -r)
+    for old_backup in "${sorted_backups[@]:5}"; do
+      run rm -f "$old_backup" "${old_backup}-wal" "${old_backup}-shm"
+    done
+  fi
+}
+
 stack_install_or_update() {
   section "Yaemipaste Install"
   ensure_runtime_prereqs
@@ -1144,12 +1309,17 @@ stack_install_or_update() {
     ensure_internet_access "build Docker images and download build dependencies"
     compose build
     ensure_data_volume_permissions
+    backup_existing_database
     STACK_STARTED_THIS_RUN=1
     compose up -d --no-build
   else
     ensure_internet_access "pull Docker images"
-    compose pull
+    if ! compose pull; then
+      error "Could not pull Docker images. Verify YAEMIPASTE_IMAGE_TAG ($(env_get YAEMIPASTE_IMAGE_TAG "main")) exists in GHCR, or re-run with --image-mode build to build locally."
+      exit 1
+    fi
     ensure_data_volume_permissions
+    backup_existing_database
     STACK_STARTED_THIS_RUN=1
     compose up -d
   fi
@@ -1161,11 +1331,17 @@ stack_install_or_update() {
   probe_host="127.0.0.1"
   if [[ "$deployment_mode" == "split" && "$split_role" == "api" ]]; then
     wait_for_http "http://${probe_host}:${api_port}/auth/admin/public-settings" "API auth endpoint" '^200$' 60 2 || die "API endpoint failed readiness check."
+    wait_for_http "http://${probe_host}:${api_port}/auth/admin/branding-meta" "API branding metadata endpoint" '^204$' 30 2 || die "API branding endpoint failed readiness check."
+    if [[ "$(env_get VITE_ENABLE_AUTH "1")" == "1" ]]; then
+      log "Split API node is healthy. Run --action admin-claim on the API host after connecting the UI host if this is a fresh database."
+    fi
   else
     wait_for_http "http://${probe_host}:${ui_port}/" "UI endpoint" '^200$' 60 2 || die "UI endpoint failed readiness check."
     for route in /files /history /login /register /admin; do
       wait_for_http "http://${probe_host}:${ui_port}${route}" "UI route ${route}" '^200$' 30 2 || die "UI route ${route} failed readiness check."
     done
+    wait_for_http "http://${probe_host}:${ui_port}/auth/admin/public-settings" "Auth public settings endpoint" '^200$' 30 2 || die "Auth public settings endpoint failed readiness check."
+    wait_for_http "http://${probe_host}:${ui_port}/auth/admin/branding-meta" "Branding metadata endpoint" '^204$' 30 2 || die "Branding metadata endpoint failed readiness check."
     wait_for_http "http://${probe_host}:${ui_port}/auth/sharex" "Auth endpoint" '^(200|400|401)$' 30 2 || die "Auth endpoint failed readiness check."
     wait_for_http "http://${probe_host}:${ui_port}/api/" "Paste endpoint" '^(200|400|401|405)$' 30 2 || die "Paste endpoint failed readiness check."
   fi
@@ -1212,15 +1388,19 @@ stack_status() {
 }
 
 read_auth_settings() {
-  local inferred_public_url deployment_mode split_role ui_port api_port inferred_admin_origin
+  local inferred_public_url inferred_register_origin deployment_mode split_role ui_port api_port inferred_admin_origin
   inferred_public_url="$(env_get_nonempty PASTE_URL "$(default_public_url "$(env_get UI_PORT "$DEFAULT_UI_PORT")")")"
   deployment_mode="$(env_get DEPLOYMENT_MODE "same")"
   split_role="$(env_get SPLIT_ROLE "")"
   ui_port="$(env_get UI_PORT "$DEFAULT_UI_PORT")"
   inferred_admin_origin="http://127.0.0.1:${ui_port}"
-  if [[ "$deployment_mode" == "split" && "$split_role" == "api" ]]; then
-    api_port="$(env_get API_PUBLISH_PORT "8000")"
-    inferred_admin_origin="http://127.0.0.1:${api_port}"
+  inferred_register_origin="$inferred_public_url"
+  if [[ "$deployment_mode" == "split" ]]; then
+    inferred_register_origin="$(env_get_nonempty PASTE_PUBLIC_API "$inferred_public_url")"
+    if [[ "$split_role" == "api" ]]; then
+      api_port="$(env_get API_PUBLISH_PORT "8000")"
+      inferred_admin_origin="http://127.0.0.1:${api_port}"
+    fi
   fi
   AUTH_ADMIN_BASE_URL_VALUE="$(env_get_nonempty AUTH_ADMIN_BASE_URL "${inferred_admin_origin%/}/auth/admin")"
   AUTH_BOOTSTRAP_PATH_VALUE="$(env_get AUTH_BOOTSTRAP_PATH "/bootstrap")"
@@ -1228,7 +1408,7 @@ read_auth_settings() {
   AUTH_TOKEN_REVOKE_PATH_VALUE="$(env_get AUTH_TOKEN_REVOKE_PATH "/tokens/%s")"
   AUTH_ADMIN_CLAIM_INIT_PATH_VALUE="$(env_get AUTH_ADMIN_CLAIM_INIT_PATH "/claim/init")"
   AUTH_ADMIN_CLAIM_STATUS_PATH_VALUE="$(env_get AUTH_ADMIN_CLAIM_STATUS_PATH "/claim/status")"
-  AUTH_REGISTER_URL_VALUE="$(env_get_nonempty AUTH_REGISTER_URL "${inferred_public_url%/}/auth/register")"
+  AUTH_REGISTER_URL_VALUE="$(env_get_nonempty AUTH_REGISTER_URL "${inferred_register_origin%/}/auth/register")"
   AUTH_ADMIN_BEARER_VALUE="$(env_get_nonempty AUTH_ADMIN_BEARER "")"
 }
 
@@ -1542,9 +1722,11 @@ Options:
   --interactive          Launch the guided shell menu (default when no action is supplied)
   --install-dir <path>   Default: ${DEFAULT_INSTALL_DIR}
   --repo-url <url>       Default: ${DEFAULT_REPO_URL}
-  --branch <name>        Default: ${DEFAULT_BRANCH} (custom NestJS backend branch)
+  --branch <name>        Default: ${DEFAULT_BRANCH} (repository branch)
   --public-url <url>     Public UI origin; HTTPS DNS is preferred, HTTP/IP is supported
   --ui-bind <address>    UI bind address; use 0.0.0.0 for direct IP access
+  --ui-port <port>       Host port for the UI container (default: ${DEFAULT_UI_PORT})
+  --image-mode <mode>    pull (default for same-host) or build (default for split)
   --deployment <mode>    same (default) or split
   --api-origin <url>     Required public API origin for split --yes installs
   --split-role <role>    ui or api for split --yes installs
@@ -1588,6 +1770,16 @@ parse_args() {
       --ui-bind)
         [[ $# -ge 2 ]] || die "--ui-bind requires an address"
         UI_BIND_OVERRIDE="$2"
+        shift 2
+        ;;
+      --ui-port)
+        [[ $# -ge 2 ]] || die "--ui-port requires a port"
+        UI_PORT_OVERRIDE="$2"
+        shift 2
+        ;;
+      --image-mode)
+        [[ $# -ge 2 ]] || die "--image-mode requires pull or build"
+        IMAGE_MODE_OVERRIDE="$2"
         shift 2
         ;;
       --deployment)

@@ -4,8 +4,9 @@ set -euo pipefail
 # Bootstrap installer endpoint for curl|bash usage.
 # Try the GitHub contents API first (avoids raw CDN cache staleness) and fall
 # back to raw.githubusercontent.com if the API is rate-limited or unreachable.
-API_URL="${YAEMIPASTE_INSTALLER_API_URL:-https://api.github.com/repos/emiliauh/yaemipaste/contents/install.sh?ref=main}"
-RAW_URL="${YAEMIPASTE_INSTALLER_RAW_URL:-https://raw.githubusercontent.com/emiliauh/yaemipaste/main/install.sh}"
+INSTALLER_REF="${YAEMIPASTE_INSTALLER_REF:-main}"
+API_URL="${YAEMIPASTE_INSTALLER_API_URL:-https://api.github.com/repos/emiliauh/yaemipaste/contents/install.sh?ref=${INSTALLER_REF}}"
+RAW_URL="${YAEMIPASTE_INSTALLER_RAW_URL:-https://raw.githubusercontent.com/emiliauh/yaemipaste/${INSTALLER_REF}/install.sh}"
 
 if ! command -v curl >/dev/null 2>&1; then
   printf 'curl is required to run the Yaemipaste installer.\n' >&2
@@ -50,7 +51,7 @@ if ! curl -fsSL \
     --max-time 60 \
     "$(cache_busted_url "$RAW_URL")" \
     -o "$TMP_SCRIPT" || ! is_valid_installer_script "$TMP_SCRIPT"; then
-    printf 'Failed to download a valid Yaemipaste installer script.\n' >&2
+    printf 'Failed to download a valid Yaemipaste installer script (ref: %s).\nCheck DNS/network access or clone https://github.com/emiliauh/yaemipaste and run ./install.sh directly.\n' "$INSTALLER_REF" >&2
     exit 1
   fi
 fi

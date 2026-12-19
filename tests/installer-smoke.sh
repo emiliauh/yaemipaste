@@ -459,4 +459,207 @@ grep -q "$vol_test_dir/upload" "$chown_log"
 )
 [[ ! -s "$chown_log" ]]
 
+# Validate compose() automatically appends docker-compose.override.yml when present.
+override_dir="$temp_dir/override-install"
+mkdir -p "$override_dir"
+printf 'services: {}\n' > "$override_dir/docker-compose.yml"
+printf 'services: {}\n' > "$override_dir/docker-compose.override.yml"
+printf 'COMPOSE_PROFILES=ui,api\nDEPLOYMENT_IMAGE_MODE=pull\nCOMPOSE_PROJECT_NAME=ovtest\n' > "$override_dir/.env"
+override_cmd_log="$temp_dir/override-cmd.log"
+(
+  INSTALL_DIR="$override_dir"
+  DRY_RUN=0
+  COMPOSE_CMD=(mock-compose)
+  run() {
+    printf '%s\n' "$*" > "$override_cmd_log"
+  }
+  compose config
+)
+grep -q "docker-compose.override.yml" "$override_cmd_log"
+
+# Validate configure_env() supports UI_PORT_OVERRIDE, IMAGE_MODE_OVERRIDE,
+# keeps auto-derived AUTH_ADMIN_BASE_URL/AUTH_REGISTER_URL dynamic across URL/port
+# changes, preserves explicit custom overrides, and warns on legacy RESOLVER_ENABLED=1.
+dyn_dir="$temp_dir/dynamic-env-install"
+mkdir -p "$dyn_dir"
+cp "$ROOT/.env.example" "$dyn_dir/.env.example"
+resolver_warn_log="$temp_dir/resolver-warn.log"
+(
+  INSTALL_DIR="$dyn_dir"
+  YES=1
+  run() { "$@"; }
+  prompt() { printf '%s' "${2:-}"; }
+  PUBLIC_URL_OVERRIDE="http://one.example.test:9001"
+  UI_PORT_OVERRIDE="9001"
+  IMAGE_MODE_OVERRIDE="build"
+  DEPLOYMENT_MODE_OVERRIDE="same"
+  configure_env >/dev/null 2>&1
+  [[ "$(env_get UI_PORT "")" == "9001" ]]
+  [[ "$(env_get DEPLOYMENT_IMAGE_MODE "")" == "build" ]]
+  [[ "$(env_get AUTH_ADMIN_BASE_URL "")" == "" ]]
+  [[ "$(env_get AUTH_REGISTER_URL "")" == "" ]]
+  read_auth_settings
+  [[ "$AUTH_ADMIN_BASE_URL_VALUE" == "http://127.0.0.1:9001/auth/admin" ]]
+  [[ "$AUTH_REGISTER_URL_VALUE" == "http://one.example.test:9001/auth/register" ]]
+
+  # Change port and URL; dynamic endpoints follow automatically.
+  PUBLIC_URL_OVERRIDE="https://two.example.test"
+  UI_PORT_OVERRIDE="9443"
+  IMAGE_MODE_OVERRIDE="pull"
+  upsert_env RESOLVER_ENABLED "1"
+  configure_env >/dev/null 2>"$resolver_warn_log"
+  [[ "$(env_get UI_PORT "")" == "9443" ]]
+  [[ "$(env_get DEPLOYMENT_IMAGE_MODE "")" == "pull" ]]
+  read_auth_settings
+  [[ "$AUTH_ADMIN_BASE_URL_VALUE" == "http://127.0.0.1:9443/auth/admin" ]]
+  [[ "$AUTH_REGISTER_URL_VALUE" == "https://two.example.test/auth/register" ]]
+
+  # Explicit operator override is preserved across re-runs.
+  upsert_env AUTH_ADMIN_BASE_URL "https://custom-admin.example.test/auth/admin"
+  configure_env >/dev/null 2>&1
+  [[ "$(env_get AUTH_ADMIN_BASE_URL "")" == "https://custom-admin.example.test/auth/admin" ]]
+
+  # Split mode defaults AUTH_REGISTER_URL_VALUE to PASTE_PUBLIC_API.
+  upsert_env AUTH_REGISTER_URL ""
+  DEPLOYMENT_MODE_OVERRIDE="split"
+  SPLIT_ROLE_OVERRIDE="ui"
+  API_ORIGIN_OVERRIDE="https://api.example.test"
+  configure_env >/dev/null 2>&1
+  read_auth_settings
+  [[ "$AUTH_REGISTER_URL_VALUE" == "https://api.example.test/auth/register" ]]
+)
+grep -q "RESOLVER_ENABLED=1" "$resolver_warn_log"
+
+# Validate clone_or_update_repo() local sync preserves .env, backups/, and
+# docker-compose.override.yml while excluding node_modules and dist.
+sync_src="$temp_dir/sync-src"
+sync_dst="$temp_dir/sync-dst"
+mkdir -p "$sync_src/backend/nestjs/node_modules/pkg" "$sync_src/backend/nestjs/dist" "$sync_src/node_modules/pkg" "$sync_src/dist" "$sync_dst/backups"
+printf 'services: {}\n' > "$sync_src/docker-compose.yml"
+printf 'keep=1\n' > "$sync_src/.env.example"
+printf 'ok=1\n' > "$sync_src/backend/nestjs/package.json"
+printf 'junk\n' > "$sync_src/backend/nestjs/node_modules/pkg/index.js"
+printf 'junk\n' > "$sync_src/backend/nestjs/dist/main.js"
+printf 'junk\n' > "$sync_src/node_modules/pkg/index.js"
+printf 'junk\n' > "$sync_src/dist/app.js"
+printf 'services: {}\n' > "$sync_dst/docker-compose.yml"
+printf 'LOCAL_SECRET=keep\n' > "$sync_dst/.env"
+printf 'backup-bytes\n' > "$sync_dst/backups/pre-upgrade-test.db"
+printf 'services:\n  ui:\n    mem_limit: 256m\n' > "$sync_dst/docker-compose.override.yml"
+(
+  REPO_URL="$sync_src"
+  INSTALL_DIR="$sync_dst"
+  DRY_RUN=0
+  run() { "$@"; }
+  clone_or_update_repo >/dev/null 2>&1
+)
+[[ "$(cat "$sync_dst/.env")" == "LOCAL_SECRET=keep" ]]
+[[ -f "$sync_dst/backups/pre-upgrade-test.db" ]]
+[[ -f "$sync_dst/docker-compose.override.yml" ]]
+[[ -f "$sync_dst/backend/nestjs/package.json" ]]
+[[ ! -e "$sync_dst/backend/nestjs/node_modules" ]]
+[[ ! -e "$sync_dst/backend/nestjs/dist" ]]
+[[ ! -e "$sync_dst/node_modules" ]]
+[[ ! -e "$sync_dst/dist" ]]
+
+# Validate clone_or_update_repo() refuses dirty tracked git checkouts with override hint.
+dirty_repo="$temp_dir/dirty-repo"
+mkdir -p "$dirty_repo"
+git -C "$dirty_repo" init -q
+git -C "$dirty_repo" config user.name "Test"
+git -C "$dirty_repo" config user.email "test@example.test"
+printf 'services: {}\n' > "$dirty_repo/docker-compose.yml"
+git -C "$dirty_repo" add docker-compose.yml
+git -C "$dirty_repo" commit -qm "init"
+printf 'services:\n  ui:\n    mem_limit: 128m\n' > "$dirty_repo/docker-compose.yml"
+dirty_err="$temp_dir/dirty-err.log"
+if (
+  REPO_URL="https://example.test/repo.git"
+  INSTALL_DIR="$dirty_repo"
+  DRY_RUN=0
+  clone_or_update_repo > /dev/null 2>"$dirty_err"
+); then
+  printf 'Expected dirty git checkout upgrade to fail\n' >&2
+  exit 1
+fi
+grep -q "docker-compose.override.yml" "$dirty_err"
+
+# Validate backup_existing_database() writes 0600 backups, prunes beyond 5, and
+# skips UI-only split nodes and DRY_RUN=1.
+bak_vol="$temp_dir/bak-vol"
+bak_install="$temp_dir/bak-install"
+mkdir -p "$bak_vol" "$bak_install/backups"
+printf 'fake-sqlite-bytes\n' > "$bak_vol/users.db"
+for n in 1 2 3 4 5; do
+  printf 'old-%s\n' "$n" > "$bak_install/backups/pre-upgrade-2025010${n}-000000.db"
+done
+printf 'COMPOSE_PROJECT_NAME=baktest\nDEPLOYMENT_MODE=same\n' > "$bak_install/.env"
+(
+  INSTALL_DIR="$bak_install"
+  DRY_RUN=0
+  docker() {
+    case "${1:-}" in
+      volume)
+        [[ "${2:-}" == "inspect" ]] && printf '%s\n' "$bak_vol"
+        ;;
+      ps)
+        printf ''
+        ;;
+    esac
+  }
+  sqlite3() {
+    return 1
+  }
+  command_exists() {
+    [[ "$1" != "sqlite3" ]] && command -v "$1" >/dev/null 2>&1
+  }
+  run() { "$@"; }
+  backup_existing_database >/dev/null 2>&1
+)
+bak_count="$(find "$bak_install/backups" -maxdepth 1 -name 'pre-upgrade-*.db' | wc -l)"
+[[ "$bak_count" -eq 5 ]]
+[[ ! -e "$bak_install/backups/pre-upgrade-20250101-000000.db" ]]
+newest_bak="$(find "$bak_install/backups" -maxdepth 1 -name 'pre-upgrade-*.db' | sort | tail -n 1)"
+[[ "$(stat -c '%a' "$newest_bak")" == "600" ]]
+
+# UI-only split node skips backup.
+bak_ui_install="$temp_dir/bak-ui-install"
+mkdir -p "$bak_ui_install"
+printf 'COMPOSE_PROJECT_NAME=baktest\nDEPLOYMENT_MODE=split\nSPLIT_ROLE=ui\n' > "$bak_ui_install/.env"
+(
+  INSTALL_DIR="$bak_ui_install"
+  DRY_RUN=0
+  backup_existing_database >/dev/null 2>&1
+)
+[[ ! -e "$bak_ui_install/backups" ]]
+
+# DRY_RUN skips backup creation.
+bak_dry_install="$temp_dir/bak-dry-install"
+mkdir -p "$bak_dry_install"
+printf 'COMPOSE_PROJECT_NAME=baktest\nDEPLOYMENT_MODE=same\n' > "$bak_dry_install/.env"
+(
+  INSTALL_DIR="$bak_dry_install"
+  DRY_RUN=1
+  backup_existing_database >/dev/null 2>&1
+)
+[[ ! -e "$bak_dry_install/backups" ]]
+
+# Validate public/install.sh honors YAEMIPASTE_INSTALLER_REF.
+: > "$bootstrap_trace"
+bootstrap_out="$(
+  PATH="$bootstrap_dir/bin:$PATH" \
+  YAEMIPASTE_INSTALLER_REF="feature-ref-test" \
+  FAKE_CURL_MODE="api-ok" \
+  bash "$SMOKE_REPO_ROOT/public/install.sh" --help </dev/null
+)"
+[[ "$bootstrap_out" == "RAN:--help" ]]
+grep -q "ref=feature-ref-test" "$bootstrap_trace"
+
+# Validate parse_args accepts --ui-port and --image-mode and rejects missing args.
+(
+  parse_args --ui-port 9123 --image-mode build --action status --yes
+  [[ "$UI_PORT_OVERRIDE" == "9123" ]]
+  [[ "$IMAGE_MODE_OVERRIDE" == "build" ]]
+)
+
 printf 'installer smoke tests passed\n'

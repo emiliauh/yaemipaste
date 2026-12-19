@@ -5,8 +5,9 @@ supports previews, downloads, upload history, expiry rules, user accounts,
 ShareX, webhooks, and an administrator panel.
 
 The supported backend is the native NestJS service in `backend/nestjs`. It
-stores account, session, administrator, and audit data in SQLite. It stores
-uploaded files and metadata on the filesystem.
+stores account, session, administrator, upload metadata (schema v1 `uploads`
+table), binary avatars/branding logo, and audit data in SQLite. It stores
+uploaded file bytes on the filesystem.
 
 ## Features
 
@@ -19,7 +20,8 @@ uploaded files and metadata on the filesystem.
 - Generate ShareX settings for a signed-in account
 - Manage users, uploads, settings, webhooks, and audit events as an
   administrator
-- Store authentication data in SQLite and upload data on the filesystem
+- Store authentication data, upload metadata, and branding assets in SQLite
+  and uploaded file bytes on the filesystem
 
 ## Install
 
@@ -114,9 +116,10 @@ The backend reads `CONFIG` when it is set. It uses `DB_PATH` for SQLite and
 
 ## CI and images
 
-GitHub Actions checks pushes and pull requests for `main`. The checks
-include the installer smoke test, NestJS API build and security tests, frontend
-build, and Playwright tests.
+GitHub Actions checks pushes and pull requests for `main` with a fast core
+gate: frontend build, unit tests, NestJS API build and security tests, and the
+installer smoke test. The full Playwright end-to-end suite runs on demand or
+weekly.
 
 The image workflow publishes branch and commit-SHA tags to GHCR:
 

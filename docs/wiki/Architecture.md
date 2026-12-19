@@ -15,10 +15,13 @@ logic.
 
 The backend uses two persistent stores:
 
-- SQLite at `DB_PATH` for users, password hashes, upload tokens, sessions,
-  passkeys, administrator settings, registration and claim tokens, webhooks,
-  and audit records
-- The directory at `SERVER__UPLOAD_PATH` for file bytes and file metadata
+- SQLite at `DB_PATH` (schema v1) for users, password hashes, upload tokens,
+  sessions, passkeys, upload metadata/index (`uploads` table), binary user
+  avatars and branding logo, administrator settings, unified `tokens`
+  (registration, revoked, and admin claim tokens), webhooks, webhook delivery
+  logs, and audit records
+- The directory at `SERVER__UPLOAD_PATH` for uploaded file bytes and generated
+  preview caches
 
 Use persistent volumes for both stores. Back up both stores together. Replacing
 the backend container must not replace either volume.
@@ -52,10 +55,5 @@ Browser pages use paths, not query-string tabs:
 On the same host, the frontend proxies `/api/*` to the backend root and
 `/auth/*` to backend auth routes. Public file links use `/<id>/file` or
 `/<id>/file.<ext>`. Normal navigation stays in the preview UI. Explicit raw
-and download requests go to the backend.
-
-## Migration-only resolver
-
-`resolver-server/` is an optional compatibility service for migrations that
-need older token resolution. It is disabled by default. New deployments should
-use the native backend and bundled UI without enabling this service.
+and download requests go to the backend. Extension-free link resolution is
+served natively by the NestJS backend at `/api/resolve`.

@@ -22,9 +22,11 @@ The standard same-host setup pulls prebuilt UI and API images. Use
 `DEPLOYMENT_IMAGE_MODE=build` when you change compile-time `VITE_*` UI settings
 or use a split deployment.
 
-The API service is the backend in `backend/nestjs`. It stores auth and
-administrator state in SQLite at `DB_PATH`. It stores upload bytes and
-metadata under `SERVER__UPLOAD_PATH`.
+The API service is the backend in `backend/nestjs`. It stores auth, users,
+sessions, passkeys, upload metadata (schema v1 `uploads` table), binary
+avatars and branding logo, administrator settings, webhooks, and audit records
+in SQLite at `DB_PATH`. It stores uploaded file bytes and generated preview
+caches under `SERVER__UPLOAD_PATH`.
 
 ## Core Frontend Variables
 
@@ -82,10 +84,11 @@ metadata under `SERVER__UPLOAD_PATH`.
 | `API_UPSTREAM` | UI container API/raw upstream | `http://paste-api:8000` |
 | `MAX_CONCURRENT_UPLOADS_PER_CLIENT` | Maximum in-flight multipart uploads per trusted client IP | `4` |
 | `MAX_UPLOAD_DIR_SIZE` | Total upload-directory quota in bytes or with a unit such as `500GiB`; `0` disables it. Overrides `max_upload_dir_size` in `config.toml`, which also ships as `0` | `0` in Docker Compose, otherwise `10GiB` |
-| `RESOLVER_ENABLED` | Enable the optional migration-only compatibility resolver | `0` |
-| `RESOLVER_PORT` | Migration resolver loopback port | `3101` |
-| `RESOLVER_PUBLIC_ORIGIN` | Public origin used by migration resolver redirects | `http://localhost:8080` |
-| `RESOLVER_CACHE_TTL_MS` | Migration resolver cache TTL | `30000` |
+
+For host-specific Docker Compose overrides (such as per-service `mem_limit`
+settings), place them in a gitignored `docker-compose.override.yml` alongside
+`docker-compose.yml`. `install.sh` automatically includes that file when
+present and preserves it across upgrades.
 
 ## Installer / Admin Variables
 
@@ -106,21 +109,9 @@ For a new deployment, use these values:
 - keep `VITE_PASTE_API=/api`
 - keep `VITE_AUTH_API=/auth`
 - use `VITE_FILE_RESOLVE_BASE=/api/resolve`
-- keep `RESOLVER_ENABLED=0`
 - keep `PASTE_URL` aligned with the frontend origin
 - set `JWT_SECRET` and `AUTH_ADMIN_BEARER` with `openssl rand -hex 32`
 - set upload policy flags before upgrading an existing deployment
-
-## Migration-Only Resolver
-
-`resolver-server/` is not part of the default backend. Enable it only while
-migrating an installation that needs its older token-resolution behavior. New
-installations and completed NestJS migrations must keep `RESOLVER_ENABLED=0`.
-
-If you enable it:
-- set `RESOLVER_ENABLED=1`
-- set `VITE_FILE_RESOLVE_BASE=/resolve`
-- proxy `/resolve/*` to the Node resolver
 
 ## Backend Contract
 

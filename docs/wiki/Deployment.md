@@ -23,8 +23,12 @@ COMPOSE_PROFILES=ui,api DEPLOYMENT_IMAGE_MODE=build docker compose up --build -d
 ```
 
 Use persistent volumes for `DB_PATH` and `SERVER__UPLOAD_PATH`. Keep both
-volumes during an upgrade. They contain users, authentication data, metadata,
-and uploads.
+volumes during an upgrade. They contain users, authentication data, upload
+metadata (SQLite `uploads` table), binary avatars/branding logo, and uploaded
+file bytes. `install.sh` automatically creates a timestamped pre-upgrade
+SQLite backup under `backups/` (retaining the 5 newest) before recreating
+containers, and honors a gitignored `docker-compose.override.yml` for
+host-specific overrides such as `mem_limit`.
 
 ## Reverse proxy contract
 
@@ -60,6 +64,3 @@ Run these checks after each deployment:
    tunnel is present.
 8. Restore SQLite and upload backups in an isolated environment at regular
    intervals.
-
-The optional service in `resolver-server/` is for migrations. Do not enable it
-for a normal NestJS deployment.

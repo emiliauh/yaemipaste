@@ -31,9 +31,11 @@ is not suspended.
 
 ## History shows the stored name
 
-History display names come from metadata beside each upload. Migrate the
-upload volume and metadata sidecars together. Do not cache `/api/meta/*`.
-Stale edge metadata can hide a backend fix.
+History display names and upload metadata are stored in the SQLite `uploads`
+table (automatically backfilled from legacy `.rpmeta/` sidecars during the
+schema v1 migration). Back up and migrate `DB_PATH` and `SERVER__UPLOAD_PATH`
+together, and do not cache `/api/meta/*`. Stale edge metadata can hide a
+backend fix.
 
 ## Public preview or download fails
 
@@ -42,10 +44,8 @@ Check UI handling for `/file/<token>/preview`, `/file/<token>/raw`, and
 `/<id>/file.<ext>`.
 
 Explicit raw and download requests must reach the backend. Normal public-link
-navigation must stay in the SPA.
-
-`resolver-server/` is for migrations that need older resolution behavior. It
-is not required by the native backend.
+navigation must stay in the SPA. Link resolution is handled natively at
+`/api/resolve`.
 
 ## Passkeys fail
 
