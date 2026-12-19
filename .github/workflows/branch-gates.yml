@@ -9,7 +9,7 @@ on:
 jobs:
   production-pr-source:
     if: github.event_name == 'pull_request' && github.base_ref == 'production'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Require development as PR source branch
         run: |
@@ -20,7 +20,7 @@ jobs:
 
   production-lineage:
     if: github.event_name == 'push' && github.ref == 'refs/heads/production'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,7 +34,7 @@ jobs:
           }
 
   validate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
