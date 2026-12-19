@@ -4351,7 +4351,21 @@ onBeforeUnmount(() => {
   min-width: 32px;
   min-height: 30px;
   padding: 5px !important;
+  border-radius: var(--radius-sm);
   white-space: nowrap;
+}
+
+.action-btn:hover:not(:disabled),
+.action-btn:focus-visible:not(:disabled),
+.action-btn:active:not(:disabled),
+.row-more-btn[aria-expanded="true"] {
+  border-radius: var(--radius-sm);
+}
+
+.row-more-btn[aria-expanded="true"] {
+  border-color: var(--border);
+  background: var(--surface2);
+  color: var(--text);
 }
 
 .action-btn svg { flex: 0 0 auto; }
@@ -4838,6 +4852,11 @@ onBeforeUnmount(() => {
 
   .file-table tr.file-row.active-row {
     background: color-mix(in srgb, var(--accent) 8%, var(--bg1));
+  }
+
+  .file-table tr.file-row:hover td,
+  .file-table tr.file-row.active-row td {
+    background: transparent;
   }
 
   .file-table tr.file-row td.select-col {

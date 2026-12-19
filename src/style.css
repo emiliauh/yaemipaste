@@ -628,6 +628,7 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 .btn-ghost {
   background: transparent;
   border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   color: var(--text2);
   font-weight: 500;
 }

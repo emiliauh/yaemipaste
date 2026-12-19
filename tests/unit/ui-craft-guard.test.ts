@@ -163,4 +163,24 @@ describe('UI craft guardrails', () => {
       assert.equal(snippet.includes('data-bwignore="true"'), true, `${marker} in ${file} must opt out of Bitwarden autofill`)
     }
   })
+
+  test('file-list row action buttons stay rounded and mobile grid cells do not paint square hover/active boxes', () => {
+    const cssSrc = readFileSync(join(REPO_ROOT, 'src', 'style.css'), 'utf8')
+    assert.match(cssSrc, /\.btn-ghost\s*\{[^}]*border-radius:\s*var\(--radius-sm\);/s)
+
+    const historySrc = readFileSync(join(REPO_ROOT, 'src', 'components', 'HistoryTab.vue'), 'utf8')
+    assert.match(historySrc, /\.action-btn\s*\{[^}]*border-radius:\s*var\(--radius-sm\);/s)
+    assert.match(
+      historySrc,
+      /\.file-table tr\.file-row:hover td,\s*\.file-table tr\.file-row\.active-row td\s*\{\s*background:\s*transparent;/s,
+    )
+
+    const adminSrc = readFileSync(join(REPO_ROOT, 'src', 'views', 'AdminView.vue'), 'utf8')
+    assert.match(adminSrc, /\.user-more\s*\{[^}]*border-radius:\s*var\(--radius-sm\);/s)
+    assert.match(adminSrc, /\.upload-more\[aria-expanded="true"\]\s*\{[^}]*background:\s*var\(--surface2\);/s)
+    assert.match(
+      adminSrc,
+      /\.uploads-table tbody tr:has\(input\[type="checkbox"\]:checked\) td\s*\{\s*background:\s*transparent;/s,
+    )
+  })
 })

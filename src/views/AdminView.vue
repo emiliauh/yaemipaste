@@ -4051,8 +4051,14 @@ onBeforeUnmount(() => {
   padding-inline: var(--space-2);
   min-width: 36px;
   min-height: 34px;
+  border-radius: var(--radius-sm);
   font-size: var(--fs-h2);
   line-height: 1;
+}
+.user-more[aria-expanded="true"] {
+  border-color: var(--border);
+  background: var(--surface2);
+  color: var(--text);
 }
 .user-more-label { display: none; }
 .user-row-menu-panel {
@@ -5253,6 +5259,11 @@ onBeforeUnmount(() => {
   font-size: var(--fs-h2);
   line-height: 1;
 }
+.upload-more[aria-expanded="true"] {
+  border-color: var(--border);
+  background: var(--surface2);
+  color: var(--text);
+}
 .upload-row-menu-panel {
   position: fixed;
   z-index: 1000;
@@ -5426,8 +5437,13 @@ onBeforeUnmount(() => {
     bottom: auto;
   }
 
-  .admin-table tbody tr:hover:not(:has(input[type="checkbox"]:checked)) td {
+  .admin-table tbody tr:hover:not(:has(input[type="checkbox"]:checked)) td,
+  .uploads-table tbody tr:has(input[type="checkbox"]:checked) td {
     background: transparent;
+  }
+  .uploads-table tbody tr:has(input[type="checkbox"]:checked) {
+    border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg1));
   }
   .webhook-section-heading {
     align-items: flex-start;
