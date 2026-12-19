@@ -5549,8 +5549,10 @@ test('admin upload library keeps ShareX provenance beside the name and exposes r
 
   await page.goto('/admin')
   await page.getByRole('button', { name: 'Uploads', exact: true }).click()
+  await expect(page).toHaveURL(/\/admin\/uploads$/)
+  await expect(page.locator('.admin-content-panel.admin-content-enter-active, .admin-content-panel.admin-content-leave-active')).toHaveCount(0)
 
-  const row = page.locator('.admin-table tbody tr').filter({ hasText: 'ShareX screenshot.png' }).first()
+  const row = page.locator('.uploads-table tbody tr').filter({ hasText: 'ShareX screenshot.png' }).first()
   const nameCell = row.locator('.upload-name-cell')
   const nameButton = row.getByRole('button', { name: 'ShareX screenshot.png', exact: true })
   const ownerCell = row.locator('.upload-owner-cell')
@@ -5560,6 +5562,7 @@ test('admin upload library keeps ShareX provenance beside the name and exposes r
   await expect(nameButton).toBeVisible()
   await expect(shareXBadge).toHaveAttribute('title', 'Uploaded with ShareX')
 
+  await expect(page.locator('.admin-content-panel.admin-content-enter-active, .admin-content-panel.admin-content-leave-active')).toHaveCount(0)
   const nameBox = await nameCell.boundingBox()
   const ownerBox = await ownerCell.boundingBox()
   const badgeBox = await shareXBadge.boundingBox()
@@ -5573,6 +5576,7 @@ test('admin upload library keeps ShareX provenance beside the name and exposes r
   }
 
   const hoverPreview = page.locator('.upload-hover-preview')
+  await page.mouse.move(0, 0)
   await nameButton.locator('.upload-filename-base').hover()
   await expect(nameButton.locator('.upload-filename-base')).toHaveCSS('color', 'rgb(163, 71, 7)')
   await expect(nameButton.locator('.upload-filename-ext')).toHaveCSS('color', 'rgb(105, 98, 90)')

@@ -49,3 +49,16 @@ jobs:
       - run: PLAYWRIGHT_BROWSERS_PATH=0 npx playwright install chromium
       - run: npm run build
       - run: PLAYWRIGHT_BROWSERS_PATH=0 npm run test:e2e:preview
+      - name: Print Playwright failure context
+        if: failure()
+        run: |
+          found=0
+          while IFS= read -r -d '' file; do
+            found=1
+            echo "::group::${file}"
+            head -n 120 "${file}"
+            echo "::endgroup::"
+          done < <(find test-results -name 'error-context.md' -print0 2>/dev/null || true)
+          if [ "${found}" -eq 0 ]; then
+            echo "No Playwright error-context.md files found."
+          fi
