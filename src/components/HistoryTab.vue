@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { zip } from 'fflate'
 import {
   browserFileUrl,
@@ -25,7 +25,6 @@ import {
   type PublicFileMeta,
   type VideoStoryboardManifest,
 } from '../lib/api'
-import { useDialogFocusTrap } from '../lib/dialogFocus'
 import {
   encryptedShareUrl,
   getStoredEncryptedFile,
@@ -45,7 +44,7 @@ import {
 } from '../lib/filePayload'
 import { computeStoryboardTimestamps, formatMediaTime, prefersReducedMotion, supportsDesktopHover } from '../lib/mediaPreview'
 import { usePublicSettings } from '../lib/publicSettings'
-import { useShortcuts } from '../lib/shortcuts'
+import { hasOpenModalDialog, useShortcuts } from '../lib/shortcuts'
 import {
   HOVER_THUMB_CACHE_MAX_BYTES,
   STORYBOARD_CACHE_MAX_BYTES,
@@ -54,6 +53,7 @@ import {
 } from '../stores/history'
 import { useNotificationStore } from '../stores/notifications'
 import ActionConfirmDialog from './ActionConfirmDialog.vue'
+import BaseModal from './BaseModal.vue'
 import FilePreview from './FilePreview.vue'
 import ShareXBadge from './ShareXBadge.vue'
 import SortArrow from './SortArrow.vue'
@@ -127,6 +127,7 @@ const DIRECT_DOWNLOAD_SPACING_MS = 1_000
 const historyStore = useHistoryStore()
 const { files, pinnedFiles, fileMetaMap } = storeToRefs(historyStore)
 const notificationStore = useNotificationStore()
+const route = useRoute()
 const router = useRouter()
 const { refreshPublicSettings } = usePublicSettings()
 
@@ -179,7 +180,6 @@ const currentPage = ref(1)
 
 const passwordModalOpen = ref(false)
 const passwordModalFile = ref<PasteFile | null>(null)
-const passwordModalRef = ref<HTMLElement | null>(null)
 const passwordModalCurrentInputRef = ref<HTMLInputElement | null>(null)
 const currentPassword = ref('')
 const newPassword = ref('')
@@ -192,7 +192,6 @@ const passwordChangePercent = ref(0)
 
 const passwordPreviewOpen = ref(false)
 const passwordPreviewFile = ref<PasteFile | null>(null)
-const passwordPreviewModalRef = ref<HTMLElement | null>(null)
 const passwordPreviewInputRef = ref<HTMLInputElement | null>(null)
 const passwordPreviewValue = ref('')
 const showPasswordPreviewValue = ref(false)
@@ -202,7 +201,6 @@ const passwordPromptAction = ref<'preview' | 'download'>('preview')
 
 const keyPreviewOpen = ref(false)
 const keyPreviewFile = ref<PasteFile | null>(null)
-const keyPreviewModalRef = ref<HTMLElement | null>(null)
 const keyPreviewInputRef = ref<HTMLInputElement | null>(null)
 const keyPreviewValue = ref('')
 const showKeyPreviewValue = ref(false)
@@ -861,6 +859,7 @@ async function unpinDeleted(fileName: string) {
 
 function requestDeleteAll() {
   if (!deleteAllTargetFiles.value.length || bulkDeleting.value) return
+  hideHover()
   deleteConfirmMode.value = 'all'
   deleteAcknowledged.value = false
   deleteConfirmOpen.value = true
@@ -1042,6 +1041,7 @@ function closeRowMoreMenu(restoreFocus = false) {
 }
 
 async function toggleRowMore(name: string, event: MouseEvent) {
+  hideHover()
   if (rowMoreOpen.value === name) {
     closeRowMoreMenu(true)
     return
@@ -1084,6 +1084,7 @@ function onRowMenuKeydown(event: KeyboardEvent) {
 }
 
 function openPasswordModal(file: PasteFile) {
+  hideHover()
   if (!isPasswordEncryptedFile(file)) {
     showToast('Only password-encrypted files can change decryption password', 'error')
     return
@@ -1134,6 +1135,7 @@ function closePasswordPreviewModal() {
 }
 
 function openPasswordPreviewModal(file: PasteFile, action: 'preview' | 'download' = 'preview') {
+  hideHover()
   passwordPreviewOpen.value = true
   passwordPreviewFile.value = file
   passwordPreviewValue.value = ''
@@ -1157,6 +1159,7 @@ function closeKeyPreviewModal() {
 }
 
 function openKeyPreviewModal(file: PasteFile, action: 'preview' | 'download' = 'preview') {
+  hideHover()
   keyPreviewOpen.value = true
   keyPreviewFile.value = file
   keyPreviewValue.value = ''
@@ -1164,30 +1167,6 @@ function openKeyPreviewModal(file: PasteFile, action: 'preview' | 'download' = '
   keyPreviewError.value = ''
   keyPromptAction.value = action
 }
-
-useDialogFocusTrap({
-  open: passwordModalOpen,
-  containerRef: passwordModalRef,
-  busy: changingPassword,
-  initialFocusRef: passwordModalCurrentInputRef,
-  onClose: closePasswordModal,
-})
-
-useDialogFocusTrap({
-  open: passwordPreviewOpen,
-  containerRef: passwordPreviewModalRef,
-  busy: passwordPreviewBusy,
-  initialFocusRef: passwordPreviewInputRef,
-  onClose: closePasswordPreviewModal,
-})
-
-useDialogFocusTrap({
-  open: keyPreviewOpen,
-  containerRef: keyPreviewModalRef,
-  busy: keyPreviewBusy,
-  initialFocusRef: keyPreviewInputRef,
-  onClose: closeKeyPreviewModal,
-})
 
 function setPasswordChangeProgress(status: string, percent: number) {
   passwordChangeStatus.value = status
@@ -1512,6 +1491,7 @@ async function downloadSelectedAsZip() {
 
 function requestDeleteSelected() {
   if (!hasSelection.value || bulkDeleting.value) return
+  hideHover()
   deleteConfirmMode.value = 'selected'
   deleteAcknowledged.value = false
   deleteConfirmOpen.value = true
@@ -1882,18 +1862,42 @@ function onHoverVideoMetadata() {
   startHoverFrameCycle()
 }
 
-function onRowPointerEnter(event: PointerEvent) {
+function isHoverBlocked(): boolean {
+  return Boolean(
+    rowMoreOpen.value
+    || preview.value
+    || deleteConfirmOpen.value
+    || passwordModalOpen.value
+    || passwordPreviewOpen.value
+    || keyPreviewOpen.value
+    || hasOpenModalDialog(),
+  )
+}
+
+function onLinkPointerEnter(event: PointerEvent) {
   if (event.pointerType) lastPointerType = event.pointerType
   if (event.pointerType === 'touch') hideHover()
 }
 
-function onRowPointerMove(event: PointerEvent) {
+function onLinkPointerMove(event: PointerEvent) {
   if (event.pointerType) lastPointerType = event.pointerType
   if (event.pointerType === 'touch') {
     hideHover()
     return
   }
   moveHover(event)
+}
+
+function showHoverForFocus(f: PasteFile, event: FocusEvent) {
+  if (!supportsDesktopHover() || lastPointerType === 'touch' || isHoverBlocked()) return
+  const target = event.currentTarget
+  if (!(target instanceof HTMLElement) || !target.matches(':focus-visible')) return
+  const rect = target.getBoundingClientRect()
+  scheduleHover(f, rect.right, rect.top + rect.height / 2)
+}
+
+function onHistoryWindowKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') hideHover()
 }
 
 function moveHover(e: MouseEvent) {
@@ -2293,7 +2297,12 @@ async function loadVideoHoverState(
 }
 
 function showHover(f: PasteFile, e: MouseEvent) {
-  if (!supportsDesktopHover() || lastPointerType === 'touch') return
+  if (!supportsDesktopHover() || lastPointerType === 'touch' || isHoverBlocked()) return
+  scheduleHover(f, e.clientX, e.clientY)
+}
+
+function scheduleHover(f: PasteFile, clientX: number, clientY: number) {
+  if (!supportsDesktopHover() || lastPointerType === 'touch' || isHoverBlocked()) return
   if (hoverTimer) {
     clearTimeout(hoverTimer)
     hoverTimer = null
@@ -2313,13 +2322,13 @@ function showHover(f: PasteFile, e: MouseEvent) {
     if (!canInlinePreview(f) || f.file_size > HOVER_PREVIEW_MAX_BYTES) return
   }
 
-  hoverClientX = e.clientX
-  hoverClientY = e.clientY
+  hoverClientX = clientX
+  hoverClientY = clientY
   const token = ++hoverToken
 
   hoverTimer = setTimeout(async () => {
     hoverTimer = null
-    if (token !== hoverToken || isUnmounted) return
+    if (token !== hoverToken || isUnmounted || isHoverBlocked()) return
 
     const coords = clampHoverCoords(hoverClientX, hoverClientY)
     if (cachedDecrypted) {
@@ -2445,7 +2454,7 @@ function showHover(f: PasteFile, e: MouseEvent) {
         }
 
     const applyHoverState = (next: HoverPreviewState) => {
-      if (token !== hoverToken || isUnmounted) {
+      if (token !== hoverToken || isUnmounted || isHoverBlocked()) {
         clearPreviewObjectUrl(next)
         return
       }
@@ -2838,6 +2847,10 @@ function onCompactNamesMediaChange(event: MediaQueryListEvent) {
   compactFileNames.value = event.matches
 }
 
+watch(() => route.fullPath, () => {
+  hideHover()
+})
+
 onMounted(async () => {
   isUnmounted = false
   await refreshPublicSettings()
@@ -2857,6 +2870,7 @@ onMounted(async () => {
   compactFileNamesMediaQuery.addEventListener('change', onCompactNamesMediaChange)
   window.addEventListener('blur', hideHover)
   window.addEventListener('scroll', hideHover, true)
+  window.addEventListener('keydown', onHistoryWindowKeydown)
   window.addEventListener('resize', onWindowResize)
   window.addEventListener('wheel', closeMenusOnUserScroll, { passive: true, capture: true })
   window.addEventListener('touchmove', closeMenusOnUserScroll, { passive: true, capture: true })
@@ -2872,16 +2886,12 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   isUnmounted = true
-  if (hoverTimer) {
-    clearTimeout(hoverTimer)
-    hoverTimer = null
-  }
-  stopHoverFrameCycle()
-  hoverAbortController?.abort()
+  hideHover()
   compactFileNamesMediaQuery?.removeEventListener('change', onCompactNamesMediaChange)
   compactFileNamesMediaQuery = null
   window.removeEventListener('blur', hideHover)
   window.removeEventListener('scroll', hideHover, true)
+  window.removeEventListener('keydown', onHistoryWindowKeydown)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('wheel', closeMenusOnUserScroll, { capture: true })
   window.removeEventListener('touchmove', closeMenusOnUserScroll, { capture: true })
@@ -3139,11 +3149,6 @@ onBeforeUnmount(() => {
                   'active-row': activeRowName === f.file_name,
                 }"
                 :data-active-row="activeRowName === f.file_name ? 'true' : undefined"
-                @pointerenter="onRowPointerEnter"
-                @pointermove="onRowPointerMove"
-                @mouseenter="showHover(f, $event)"
-                @mousemove="moveHover"
-                @mouseleave="hideHover"
               >
                 <td class="select-col">
                   <input
@@ -3160,6 +3165,14 @@ onBeforeUnmount(() => {
                       type="button"
                       class="filename"
                       :title="previewName(f)"
+                      @pointerenter="onLinkPointerEnter"
+                      @pointermove="onLinkPointerMove"
+                      @pointerleave="hideHover"
+                      @mouseenter="showHover(f, $event)"
+                      @mousemove="moveHover"
+                      @mouseleave="hideHover"
+                      @focus="showHoverForFocus(f, $event)"
+                      @blur="hideHover"
                       @click="activeRowName = f.file_name; openPreview(f)"
                     >
                       <span class="file-icon" aria-hidden="true">
@@ -3219,7 +3232,7 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="size">{{ formatBytes(f.file_size) }}</td>
                 <td class="expiry">{{ f.expires_at ? formatTimestamp(f.expires_at) : 'Never' }}</td>
-                <td class="actions">
+                <td class="actions" @pointerenter="hideHover" @mouseenter="hideHover">
                   <div class="action-row">
                     <button
                       type="button"
@@ -3274,6 +3287,8 @@ onBeforeUnmount(() => {
                         aria-haspopup="menu"
                         :aria-controls="rowMoreMenuId(f.file_name)"
                         :aria-expanded="rowMoreOpen === f.file_name ? 'true' : 'false'"
+                        @pointerenter="hideHover"
+                        @mouseenter="hideHover"
                         @click.stop="toggleRowMore(f.file_name, $event)"
                       >
                         ⋯
@@ -3483,261 +3498,258 @@ onBeforeUnmount(() => {
       @confirm="confirmDelete"
     />
 
-    <Teleport to="body">
-      <div v-if="passwordModalOpen" class="modal-backdrop" @click.self="closePasswordModal">
-        <div
-          ref="passwordModalRef"
-          class="password-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="password-change-title"
-          aria-describedby="password-change-desc"
+    <BaseModal
+      :open="passwordModalOpen"
+      max-width="440px"
+      :z-index="430"
+      :busy="changingPassword"
+      :initial-focus-ref="passwordModalCurrentInputRef"
+      dialog-class="password-modal"
+      aria-labelledby="password-change-title"
+      aria-describedby="password-change-desc"
+      @close="closePasswordModal"
+    >
+      <div class="password-modal-header">
+        <strong id="password-change-title">Change decryption password</strong>
+        <button
+          type="button"
+          class="modal-close btn-ghost icon-close"
+          :disabled="changingPassword"
+          aria-label="Close password dialog"
+          @click="closePasswordModal"
         >
-          <div class="password-modal-header">
-            <strong id="password-change-title">Change decryption password</strong>
-            <button
-              type="button"
-              class="modal-close btn-ghost icon-close"
+          ✕
+        </button>
+      </div>
+      <div id="password-change-desc" class="password-modal-copy">
+        Re-encrypts the file and generates a new link.
+        <span v-if="passwordModalFile" class="password-modal-remaining">
+          {{ passwordChangesRemaining(passwordModalFile.file_name) }} / {{ PASSWORD_CHANGE_LIMIT }} changes remaining.
+        </span>
+      </div>
+      <form class="password-form" @submit.prevent="submitPasswordChange">
+        <div class="password-field">
+          <label for="history-pw-current">Current password</label>
+          <div class="input-with-toggle">
+            <input
+              id="history-pw-current"
+              ref="passwordModalCurrentInputRef"
+              v-model="currentPassword"
+              type="text"
+              :class="{ 'secret-masked': !showChangePasswords }"
+              autocomplete="off"
+              spellcheck="false"
+              autocapitalize="off"
+              autocorrect="off"
+              data-bwignore="true"
+              data-1p-ignore
+              data-lpignore="true"
+              data-protonpass-ignore="true"
+              data-form-type="other"
               :disabled="changingPassword"
-              aria-label="Close password dialog"
-              @click="closePasswordModal"
+            />
+            <button
+              type="button"
+              class="btn-ghost btn-xs password-toggle-btn"
+              :aria-label="showChangePasswords ? 'Hide passwords' : 'Show passwords'"
+              :aria-pressed="showChangePasswords"
+              :disabled="changingPassword"
+              @click="showChangePasswords = !showChangePasswords"
             >
-              ✕
+              {{ showChangePasswords ? 'Hide' : 'Show' }}
             </button>
           </div>
-          <div id="password-change-desc" class="password-modal-copy">
-            Re-encrypts the file and generates a new link.
-            <span v-if="passwordModalFile" class="password-modal-remaining">
-              {{ passwordChangesRemaining(passwordModalFile.file_name) }} / {{ PASSWORD_CHANGE_LIMIT }} changes remaining.
-            </span>
-          </div>
-          <form class="password-form" @submit.prevent="submitPasswordChange">
-            <div class="password-field">
-              <label for="history-pw-current">Current password</label>
-              <div class="input-with-toggle">
-                <input
-                  id="history-pw-current"
-                  ref="passwordModalCurrentInputRef"
-                  v-model="currentPassword"
-                  type="text"
-                  :class="{ 'secret-masked': !showChangePasswords }"
-                  autocomplete="off"
-                  spellcheck="false"
-                  autocapitalize="off"
-                  autocorrect="off"
-                  data-bwignore="true"
-                  data-1p-ignore
-                  data-lpignore="true"
-                  data-protonpass-ignore="true"
-                  data-form-type="other"
-                  :disabled="changingPassword"
-                />
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs password-toggle-btn"
-                  :aria-label="showChangePasswords ? 'Hide passwords' : 'Show passwords'"
-                  :aria-pressed="showChangePasswords"
-                  :disabled="changingPassword"
-                  @click="showChangePasswords = !showChangePasswords"
-                >
-                  {{ showChangePasswords ? 'Hide' : 'Show' }}
-                </button>
-              </div>
-            </div>
-            <div class="password-field">
-              <label for="history-pw-new">New password</label>
-              <input
-                id="history-pw-new"
-                v-model="newPassword"
-                type="text"
-                :class="{ 'secret-masked': !showChangePasswords }"
-                autocomplete="off"
-                spellcheck="false"
-                autocapitalize="off"
-                autocorrect="off"
-                data-bwignore="true"
-                data-1p-ignore
-                data-lpignore="true"
-                data-protonpass-ignore="true"
-                data-form-type="other"
-                :disabled="changingPassword"
-              />
-            </div>
-            <div class="password-field">
-              <label for="history-pw-confirm">Confirm new password</label>
-              <input
-                id="history-pw-confirm"
-                v-model="confirmPassword"
-                type="text"
-                :class="{ 'secret-masked': !showChangePasswords }"
-                autocomplete="off"
-                spellcheck="false"
-                autocapitalize="off"
-                autocorrect="off"
-                data-bwignore="true"
-                data-1p-ignore
-                data-lpignore="true"
-                data-protonpass-ignore="true"
-                data-form-type="other"
-                :disabled="changingPassword"
-              />
-            </div>
-            <div v-if="passwordChangeError" class="password-modal-error" role="alert">{{ passwordChangeError }}</div>
-            <div v-if="changingPassword" class="password-modal-status" aria-live="polite">
+        </div>
+        <div class="password-field">
+          <label for="history-pw-new">New password</label>
+          <input
+            id="history-pw-new"
+            v-model="newPassword"
+            type="text"
+            :class="{ 'secret-masked': !showChangePasswords }"
+            autocomplete="off"
+            spellcheck="false"
+            autocapitalize="off"
+            autocorrect="off"
+            data-bwignore="true"
+            data-1p-ignore
+            data-lpignore="true"
+            data-protonpass-ignore="true"
+            data-form-type="other"
+            :disabled="changingPassword"
+          />
+        </div>
+        <div class="password-field">
+          <label for="history-pw-confirm">Confirm new password</label>
+          <input
+            id="history-pw-confirm"
+            v-model="confirmPassword"
+            type="text"
+            :class="{ 'secret-masked': !showChangePasswords }"
+            autocomplete="off"
+            spellcheck="false"
+            autocapitalize="off"
+            autocorrect="off"
+            data-bwignore="true"
+            data-1p-ignore
+            data-lpignore="true"
+            data-protonpass-ignore="true"
+            data-form-type="other"
+            :disabled="changingPassword"
+          />
+        </div>
+        <div v-if="passwordChangeError" class="password-modal-error" role="alert">{{ passwordChangeError }}</div>
+        <div v-if="changingPassword" class="password-modal-status" aria-live="polite">
+          <span class="loading-spinner" aria-hidden="true"></span>
+          <span>{{ `${passwordChangeStatus || 'Updating…'} (${passwordChangePercent}%)` }}</span>
+        </div>
+        <div class="password-modal-actions">
+          <button type="button" class="btn-ghost" :disabled="changingPassword" @click="closePasswordModal">Cancel</button>
+          <button type="submit" class="btn-primary" :disabled="changingPassword">
+            <span v-if="changingPassword" class="busy-inline">
               <span class="loading-spinner" aria-hidden="true"></span>
-              <span>{{ `${passwordChangeStatus || 'Updating…'} (${passwordChangePercent}%)` }}</span>
-            </div>
-            <div class="password-modal-actions">
-              <button type="button" class="btn-ghost" :disabled="changingPassword" @click="closePasswordModal">Cancel</button>
-              <button type="submit" class="btn-primary" :disabled="changingPassword">
-                <span v-if="changingPassword" class="busy-inline">
-                  <span class="loading-spinner" aria-hidden="true"></span>
-                  <span>Updating…</span>
-                </span>
-                <span v-else>Save password</span>
-              </button>
-            </div>
-          </form>
+              <span>Updating…</span>
+            </span>
+            <span v-else>Save password</span>
+          </button>
         </div>
-      </div>
-    </Teleport>
+      </form>
+    </BaseModal>
 
-    <Teleport to="body">
-      <div v-if="passwordPreviewOpen" class="modal-backdrop" @click.self="closePasswordPreviewModal">
-        <div
-          ref="passwordPreviewModalRef"
-          class="password-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="password-preview-title"
+    <BaseModal
+      :open="passwordPreviewOpen"
+      max-width="440px"
+      :z-index="430"
+      :busy="passwordPreviewBusy"
+      :initial-focus-ref="passwordPreviewInputRef"
+      dialog-class="password-modal"
+      aria-labelledby="password-preview-title"
+      @close="closePasswordPreviewModal"
+    >
+      <div class="password-modal-header">
+        <strong id="password-preview-title">
+          {{ passwordPromptAction === 'download' ? 'Download password-encrypted file' : 'Preview password-encrypted file' }}
+        </strong>
+        <button
+          type="button"
+          class="modal-close btn-ghost icon-close"
+          :disabled="passwordPreviewBusy"
+          aria-label="Close password prompt"
+          @click="closePasswordPreviewModal"
         >
-          <div class="password-modal-header">
-            <strong id="password-preview-title">
-              {{ passwordPromptAction === 'download' ? 'Download password-encrypted file' : 'Preview password-encrypted file' }}
-            </strong>
-            <button
-              type="button"
-              class="modal-close btn-ghost icon-close"
+          ✕
+        </button>
+      </div>
+      <form class="password-form" @submit.prevent="submitPasswordPreview">
+        <div class="password-field">
+          <label for="history-preview-pw-input">Decryption password</label>
+          <div class="input-with-toggle">
+            <input
+              id="history-preview-pw-input"
+              ref="passwordPreviewInputRef"
+              v-model="passwordPreviewValue"
+              type="text"
+              :class="{ 'secret-masked': !showPasswordPreviewValue }"
+              autocomplete="off"
+              spellcheck="false"
+              autocapitalize="off"
+              autocorrect="off"
+              data-bwignore="true"
+              data-1p-ignore
+              data-lpignore="true"
+              data-protonpass-ignore="true"
+              data-form-type="other"
               :disabled="passwordPreviewBusy"
-              aria-label="Close password prompt"
-              @click="closePasswordPreviewModal"
-            >
-              ✕
-            </button>
-          </div>
-          <form class="password-form" @submit.prevent="submitPasswordPreview">
-            <div class="password-field">
-              <label for="history-preview-pw-input">Decryption password</label>
-              <div class="input-with-toggle">
-                <input
-                  id="history-preview-pw-input"
-                  ref="passwordPreviewInputRef"
-                  v-model="passwordPreviewValue"
-                  type="text"
-                  :class="{ 'secret-masked': !showPasswordPreviewValue }"
-                  autocomplete="off"
-                  spellcheck="false"
-                  autocapitalize="off"
-                  autocorrect="off"
-                  data-bwignore="true"
-                  data-1p-ignore
-                  data-lpignore="true"
-                  data-protonpass-ignore="true"
-                  data-form-type="other"
-                  :disabled="passwordPreviewBusy"
-                />
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs password-toggle-btn"
-                  :aria-label="showPasswordPreviewValue ? 'Hide password' : 'Show password'"
-                  :aria-pressed="showPasswordPreviewValue"
-                  :disabled="passwordPreviewBusy"
-                  @click="showPasswordPreviewValue = !showPasswordPreviewValue"
-                >
-                  {{ showPasswordPreviewValue ? 'Hide' : 'Show' }}
-                </button>
-              </div>
-            </div>
-            <div v-if="passwordPreviewError" class="password-modal-error" role="alert">{{ passwordPreviewError }}</div>
-            <div class="password-modal-actions">
-              <button type="button" class="btn-ghost" :disabled="passwordPreviewBusy" @click="closePasswordPreviewModal">Cancel</button>
-              <button type="submit" class="btn-primary" :disabled="passwordPreviewBusy || !passwordPreviewValue.trim()">
-                <span v-if="passwordPreviewBusy" class="busy-inline">
-                  <span class="loading-spinner" aria-hidden="true"></span>
-                  <span>Decrypting…</span>
-                </span>
-                <span v-else>{{ passwordPromptAction === 'download' ? 'Download file' : 'Preview file' }}</span>
-              </button>
-            </div>
-          </form>
-        </div>
-      </div>
-    </Teleport>
-
-    <Teleport to="body">
-      <div v-if="keyPreviewOpen" class="modal-backdrop" @click.self="closeKeyPreviewModal">
-        <div
-          ref="keyPreviewModalRef"
-          class="password-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="key-preview-title"
-        >
-          <div class="password-modal-header">
-            <strong id="key-preview-title">
-              {{ keyPromptAction === 'download' ? 'Download encrypted file' : 'Preview encrypted file' }}
-            </strong>
+            />
             <button
               type="button"
-              class="modal-close btn-ghost icon-close"
-              :disabled="keyPreviewBusy"
-              aria-label="Close key prompt"
-              @click="closeKeyPreviewModal"
+              class="btn-ghost btn-xs password-toggle-btn"
+              :aria-label="showPasswordPreviewValue ? 'Hide password' : 'Show password'"
+              :aria-pressed="showPasswordPreviewValue"
+              :disabled="passwordPreviewBusy"
+              @click="showPasswordPreviewValue = !showPasswordPreviewValue"
             >
-              ✕
+              {{ showPasswordPreviewValue ? 'Hide' : 'Show' }}
             </button>
           </div>
-          <form class="password-form" @submit.prevent="submitKeyPreview">
-            <div class="password-field">
-              <label for="history-preview-key-input">Decryption key</label>
-              <div class="input-with-toggle">
-                <input
-                  id="history-preview-key-input"
-                  ref="keyPreviewInputRef"
-                  v-model="keyPreviewValue"
-                  :type="showKeyPreviewValue ? 'text' : 'password'"
-                  autocomplete="off"
-                  autocapitalize="off"
-                  spellcheck="false"
-                  :disabled="keyPreviewBusy"
-                />
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs password-toggle-btn"
-                  :aria-label="showKeyPreviewValue ? 'Hide key' : 'Show key'"
-                  :aria-pressed="showKeyPreviewValue"
-                  :disabled="keyPreviewBusy"
-                  @click="showKeyPreviewValue = !showKeyPreviewValue"
-                >
-                  {{ showKeyPreviewValue ? 'Hide' : 'Show' }}
-                </button>
-              </div>
-            </div>
-            <div v-if="keyPreviewError" class="password-modal-error" role="alert">{{ keyPreviewError }}</div>
-            <div class="password-modal-actions">
-              <button type="button" class="btn-ghost" :disabled="keyPreviewBusy" @click="closeKeyPreviewModal">Cancel</button>
-              <button type="submit" class="btn-primary" :disabled="keyPreviewBusy || !keyPreviewValue.trim()">
-                <span v-if="keyPreviewBusy" class="busy-inline">
-                  <span class="loading-spinner" aria-hidden="true"></span>
-                  <span>Decrypting…</span>
-                </span>
-                <span v-else>{{ keyPromptAction === 'download' ? 'Download file' : 'Preview file' }}</span>
-              </button>
-            </div>
-          </form>
         </div>
+        <div v-if="passwordPreviewError" class="password-modal-error" role="alert">{{ passwordPreviewError }}</div>
+        <div class="password-modal-actions">
+          <button type="button" class="btn-ghost" :disabled="passwordPreviewBusy" @click="closePasswordPreviewModal">Cancel</button>
+          <button type="submit" class="btn-primary" :disabled="passwordPreviewBusy || !passwordPreviewValue.trim()">
+            <span v-if="passwordPreviewBusy" class="busy-inline">
+              <span class="loading-spinner" aria-hidden="true"></span>
+              <span>Decrypting…</span>
+            </span>
+            <span v-else>{{ passwordPromptAction === 'download' ? 'Download file' : 'Preview file' }}</span>
+          </button>
+        </div>
+      </form>
+    </BaseModal>
+
+    <BaseModal
+      :open="keyPreviewOpen"
+      max-width="440px"
+      :z-index="430"
+      :busy="keyPreviewBusy"
+      :initial-focus-ref="keyPreviewInputRef"
+      dialog-class="password-modal"
+      aria-labelledby="key-preview-title"
+      @close="closeKeyPreviewModal"
+    >
+      <div class="password-modal-header">
+        <strong id="key-preview-title">
+          {{ keyPromptAction === 'download' ? 'Download encrypted file' : 'Preview encrypted file' }}
+        </strong>
+        <button
+          type="button"
+          class="modal-close btn-ghost icon-close"
+          :disabled="keyPreviewBusy"
+          aria-label="Close key prompt"
+          @click="closeKeyPreviewModal"
+        >
+          ✕
+        </button>
       </div>
-    </Teleport>
+      <form class="password-form" @submit.prevent="submitKeyPreview">
+        <div class="password-field">
+          <label for="history-preview-key-input">Decryption key</label>
+          <div class="input-with-toggle">
+            <input
+              id="history-preview-key-input"
+              ref="keyPreviewInputRef"
+              v-model="keyPreviewValue"
+              :type="showKeyPreviewValue ? 'text' : 'password'"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              :disabled="keyPreviewBusy"
+            />
+            <button
+              type="button"
+              class="btn-ghost btn-xs password-toggle-btn"
+              :aria-label="showKeyPreviewValue ? 'Hide key' : 'Show key'"
+              :aria-pressed="showKeyPreviewValue"
+              :disabled="keyPreviewBusy"
+              @click="showKeyPreviewValue = !showKeyPreviewValue"
+            >
+              {{ showKeyPreviewValue ? 'Hide' : 'Show' }}
+            </button>
+          </div>
+        </div>
+        <div v-if="keyPreviewError" class="password-modal-error" role="alert">{{ keyPreviewError }}</div>
+        <div class="password-modal-actions">
+          <button type="button" class="btn-ghost" :disabled="keyPreviewBusy" @click="closeKeyPreviewModal">Cancel</button>
+          <button type="submit" class="btn-primary" :disabled="keyPreviewBusy || !keyPreviewValue.trim()">
+            <span v-if="keyPreviewBusy" class="busy-inline">
+              <span class="loading-spinner" aria-hidden="true"></span>
+              <span>Decrypting…</span>
+            </span>
+            <span v-else>{{ keyPromptAction === 'download' ? 'Download file' : 'Preview file' }}</span>
+          </button>
+        </div>
+      </form>
+    </BaseModal>
   </div>
 </template>
 
@@ -3945,17 +3957,6 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
-}
-
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 360;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 14px;
-  background: var(--modal-bg);
 }
 
 .row-item-menu {
@@ -4383,15 +4384,6 @@ onBeforeUnmount(() => {
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
   border-top: 1px solid var(--border);
-}
-
-.password-modal {
-  width: min(440px, calc(100vw - 24px));
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-lg);
-  background: var(--bg1);
-  padding: var(--space-5);
-  box-shadow: var(--shadow-lg), var(--card-inset);
 }
 
 .password-modal-header {

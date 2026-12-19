@@ -15,7 +15,6 @@ import {
   setPasteApiBase,
   type PasskeySummary,
 } from '../lib/api'
-import { useDialogFocusTrap } from '../lib/dialogFocus'
 import { credentialToJson, isPasskeySupported, passkeyErrorMessage, toCreationOptions } from '../lib/passkeys'
 import { useNotificationStore } from '../stores/notifications'
 import { isAuthEnabled } from '../lib/features'
@@ -24,6 +23,7 @@ import { useTheme, type ThemeMode } from '../lib/theme'
 import RepositoryLink from './RepositoryLink.vue'
 import { useAvatar } from '../lib/avatar'
 import AvatarTile from './AvatarTile.vue'
+import BaseModal from './BaseModal.vue'
 import InfoTip from './InfoTip.vue'
 
 const emit = defineEmits<{ close: [], login: [], register: [], 'open-account': [] }>()
@@ -49,7 +49,6 @@ const themeLabel = computed(() => `Theme, currently ${appliedTheme.value}`)
 const downloading = ref(false)
 const saved = ref(false)
 const passkeyModalOpen = ref(false)
-const passkeyModalRef = ref<HTMLElement | null>(null)
 const passkeys = ref<PasskeySummary[]>([])
 const passkeyBusy = ref(false)
 const passkeyLoading = ref(false)
@@ -59,18 +58,13 @@ const renameValue = ref('')
 const renameInput = ref<HTMLInputElement | null>(null)
 let saveResetTimer: number | undefined
 
-useDialogFocusTrap({
-  open: passkeyModalOpen,
-  containerRef: passkeyModalRef,
-  busy: passkeyBusy,
-  onClose: () => {
-    if (renameTargetId.value !== null) {
-      cancelRename()
-      return
-    }
-    closePasskeyModal()
-  },
-})
+function handlePasskeyModalClose() {
+  if (renameTargetId.value !== null) {
+    cancelRename()
+    return
+  }
+  closePasskeyModal()
+}
 
 watch(() => publicSettings.value.base_api_url, () => {
   if (!apiBaseEdited.value) apiBase.value = getPasteApiBase()
@@ -315,95 +309,95 @@ async function submitRename(item: PasskeySummary) {
     </div>
   </div>
 
-  <Teleport to="body">
-    <div v-if="passkeyModalOpen" class="modal-backdrop passkey-backdrop" data-testid="passkey-backdrop" @click.self="closePasskeyModal">
-      <div
-        ref="passkeyModalRef"
-        class="modal passkey-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="passkey-modal-title"
-        data-testid="passkey-modal"
-      >
-        <div class="passkey-header">
-          <h2 id="passkey-modal-title">Passkeys</h2>
-          <button class="btn-ghost icon-close" type="button" aria-label="Close passkeys dialog" @click="closePasskeyModal">✕</button>
+  <BaseModal
+    :open="passkeyModalOpen"
+    max-width="540px"
+    :z-index="1200"
+    :busy="passkeyBusy"
+    backdrop-class="passkey-backdrop"
+    dialog-class="passkey-modal"
+    backdrop-test-id="passkey-backdrop"
+    dialog-test-id="passkey-modal"
+    aria-labelledby="passkey-modal-title"
+    @close="handlePasskeyModalClose"
+  >
+    <div class="passkey-header">
+      <h2 id="passkey-modal-title">Passkeys</h2>
+      <button class="btn-ghost icon-close" type="button" aria-label="Close passkeys dialog" @click="closePasskeyModal">✕</button>
+    </div>
+
+    <button
+      v-if="publicSettings.passkeys_enabled"
+      class="btn-primary passkey-add-btn"
+      type="button"
+      data-testid="passkey-add-btn"
+      :disabled="passkeyBusy"
+      @click="registerPasskey"
+    >
+      {{ passkeyBusy ? 'Working…' : 'Add passkey' }}
+    </button>
+    <div v-else class="passkey-state">Passkey sign-in and registration are disabled.</div>
+
+    <div v-if="passkeyLoading" class="passkey-state" role="status" aria-live="polite">Loading passkeys…</div>
+    <div v-else-if="!passkeys.length" class="passkey-state">No passkeys yet.</div>
+    <div v-else class="passkey-list" data-testid="passkey-list">
+      <div v-for="item in passkeys" :key="item.id" class="passkey-row" data-testid="passkey-row">
+        <div class="passkey-info">
+          <template v-if="renameTargetId === item.id">
+            <input
+              ref="renameInput"
+              v-model="renameValue"
+              class="passkey-rename-input"
+              type="text"
+              maxlength="100"
+              placeholder="Passkey name"
+              aria-label="Passkey name"
+              :disabled="passkeyBusy"
+              data-testid="passkey-rename-input"
+              @keydown.enter.prevent="submitRename(item)"
+              @keydown.esc.prevent.stop="cancelRename"
+            />
+          </template>
+          <template v-else>
+            <div class="passkey-name" data-testid="passkey-name">{{ item.name?.trim() || 'Passkey' }}</div>
+            <div class="passkey-id">{{ item.credential_id.slice(0, 14) }}…</div>
+          </template>
+          <div class="passkey-meta">Created {{ formatTimestamp(item.created_at) }}</div>
+          <div v-if="item.last_used_at" class="passkey-meta">Last used {{ formatTimestamp(item.last_used_at) }}</div>
         </div>
-
-        <button
-          v-if="publicSettings.passkeys_enabled"
-          class="btn-primary passkey-add-btn"
-          type="button"
-          data-testid="passkey-add-btn"
-          :disabled="passkeyBusy"
-          @click="registerPasskey"
-        >
-          {{ passkeyBusy ? 'Working…' : 'Add passkey' }}
-        </button>
-        <div v-else class="passkey-state">Passkey sign-in and registration are disabled.</div>
-
-        <div v-if="passkeyLoading" class="passkey-state" role="status" aria-live="polite">Loading passkeys…</div>
-        <div v-else-if="!passkeys.length" class="passkey-state">No passkeys yet.</div>
-        <div v-else class="passkey-list" data-testid="passkey-list">
-          <div v-for="item in passkeys" :key="item.id" class="passkey-row" data-testid="passkey-row">
-            <div class="passkey-info">
-              <template v-if="renameTargetId === item.id">
-                <input
-                  ref="renameInput"
-                  v-model="renameValue"
-                  class="passkey-rename-input"
-                  type="text"
-                  maxlength="100"
-                  placeholder="Passkey name"
-                  aria-label="Passkey name"
-                  :disabled="passkeyBusy"
-                  data-testid="passkey-rename-input"
-                  @keydown.enter.prevent="submitRename(item)"
-                  @keydown.esc.prevent.stop="cancelRename"
-                />
-              </template>
-              <template v-else>
-                <div class="passkey-name" data-testid="passkey-name">{{ item.name?.trim() || 'Passkey' }}</div>
-                <div class="passkey-id">{{ item.credential_id.slice(0, 14) }}…</div>
-              </template>
-              <div class="passkey-meta">Created {{ formatTimestamp(item.created_at) }}</div>
-              <div v-if="item.last_used_at" class="passkey-meta">Last used {{ formatTimestamp(item.last_used_at) }}</div>
-            </div>
-            <div class="passkey-actions">
-              <template v-if="renameTargetId === item.id">
-                <button class="btn-primary btn-xs" type="button" :disabled="passkeyBusy" @click="submitRename(item)">Save</button>
-                <button class="btn-ghost btn-xs" type="button" :disabled="passkeyBusy" @click="cancelRename">Cancel</button>
-              </template>
-              <template v-else>
-                <button
-                  class="btn-ghost passkey-rename-btn"
-                  type="button"
-                  :disabled="passkeyBusy || renameTargetId !== null"
-                  :aria-label="`Rename passkey ${item.name?.trim() || 'Passkey'}`"
-                  title="Rename passkey"
-                  data-testid="passkey-rename-btn"
-                  @click="beginRename(item)"
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-                </button>
-                <button
-                  class="btn-red btn-xs"
-                  type="button"
-                  :disabled="passkeyBusy || renameTargetId !== null"
-                  :aria-label="`Delete passkey ${item.name?.trim() || 'Passkey'}`"
-                  @click="deletePasskey(item.id)"
-                >
-                  Delete
-                </button>
-              </template>
-            </div>
-          </div>
+        <div class="passkey-actions">
+          <template v-if="renameTargetId === item.id">
+            <button class="btn-primary btn-xs" type="button" :disabled="passkeyBusy" @click="submitRename(item)">Save</button>
+            <button class="btn-ghost btn-xs" type="button" :disabled="passkeyBusy" @click="cancelRename">Cancel</button>
+          </template>
+          <template v-else>
+            <button
+              class="btn-ghost passkey-rename-btn"
+              type="button"
+              :disabled="passkeyBusy || renameTargetId !== null"
+              :aria-label="`Rename passkey ${item.name?.trim() || 'Passkey'}`"
+              title="Rename passkey"
+              data-testid="passkey-rename-btn"
+              @click="beginRename(item)"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            </button>
+            <button
+              class="btn-red btn-xs"
+              type="button"
+              :disabled="passkeyBusy || renameTargetId !== null"
+              :aria-label="`Delete passkey ${item.name?.trim() || 'Passkey'}`"
+              @click="deletePasskey(item.id)"
+            >
+              Delete
+            </button>
+          </template>
         </div>
-
-        <div v-if="passkeyError" class="passkey-error" role="alert">{{ passkeyError }}</div>
       </div>
     </div>
-  </Teleport>
+
+    <div v-if="passkeyError" class="passkey-error" role="alert">{{ passkeyError }}</div>
+  </BaseModal>
 </template>
 
 <style scoped>
@@ -579,26 +573,8 @@ async function submitRename(item: PasskeySummary) {
   justify-content: center;
   gap: var(--space-2);
 }
-.passkey-backdrop {
-  pointer-events: auto;
-  position: fixed;
-  inset: 0;
-  background: var(--modal-bg);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1200;
-  padding: var(--space-4);
-}
 .passkey-modal {
-  width: min(540px, 100%);
   max-height: min(85dvh, 680px);
-  overflow: auto;
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-lg);
-  background: var(--bg1);
-  padding: var(--space-5);
-  box-shadow: var(--shadow-lg), var(--card-inset);
 }
 .passkey-header {
   display: flex;

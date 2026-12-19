@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue'
 import { applyAccent, DEFAULT_ACCENT, hexToHsl, hslToHex, hslToRgb, normalizeHex } from '../lib/branding'
-import { useDialogFocusTrap } from '../lib/dialogFocus'
+import BaseModal from './BaseModal.vue'
 
 const props = defineProps<{ open: boolean; initialHex: string | null }>()
 const emit = defineEmits<{ save: [hex: string]; cancel: [] }>()
 
-const dialogRef = ref<HTMLElement | null>(null)
 const closeButtonRef = ref<HTMLButtonElement | null>(null)
 const wheelCanvas = ref<HTMLCanvasElement | null>(null)
 const dragging = ref(false)
@@ -15,13 +14,6 @@ const sat = ref(0.85)
 const light = ref(0.55)
 const hexText = ref(DEFAULT_ACCENT)
 const hexValid = ref(true)
-
-useDialogFocusTrap({
-  open: () => props.open,
-  containerRef: dialogRef,
-  initialFocusRef: closeButtonRef,
-  onClose: cancel,
-})
 
 function currentHex(): string {
   return hslToHex(hue.value, sat.value, light.value)
@@ -195,100 +187,81 @@ watch(() => props.open, (open) => {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="modal-backdrop accent-dialog-backdrop" @click.self="cancel">
-      <div
-        ref="dialogRef"
-        class="modal accent-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Choose accent color"
-      >
-        <header class="accent-dialog-header">
-          <h2>Accent color</h2>
-          <button ref="closeButtonRef" class="btn-ghost icon-close" type="button" aria-label="Close color picker" @click="cancel">✕</button>
-        </header>
+  <BaseModal
+    :open="open"
+    max-width="420px"
+    :z-index="430"
+    backdrop-class="accent-dialog-backdrop"
+    dialog-class="accent-dialog"
+    aria-label="Choose accent color"
+    :initial-focus-ref="closeButtonRef"
+    @close="cancel"
+  >
+    <header class="accent-dialog-header">
+      <h2>Accent color</h2>
+      <button ref="closeButtonRef" class="btn-ghost icon-close" type="button" aria-label="Close color picker" @click="cancel">✕</button>
+    </header>
 
-        <div class="accent-dialog-body">
-          <div class="accent-wheel-wrap">
-            <canvas
-              ref="wheelCanvas"
-              class="accent-wheel"
-              width="180"
-              height="180"
-              tabindex="0"
-              role="img"
-              :aria-label="`Color wheel, current color ${hexText}. Use arrow keys to adjust hue and saturation.`"
-              @pointerdown="onPointerDown"
-              @pointermove="onPointerMove"
-              @pointerup="onPointerUp"
-              @pointercancel="onPointerUp"
-              @keydown="onWheelKeydown"
-            ></canvas>
-          </div>
-          <div class="accent-controls">
-            <label class="accent-range">
-              <span>Hue</span>
-              <input type="range" min="0" max="360" :value="Math.round(hue)" aria-label="Hue" @input="onHueChange" />
-            </label>
-            <label class="accent-range">
-              <span>Lightness</span>
-              <input type="range" min="0" max="100" :value="Math.round(light * 100)" aria-label="Lightness" @input="onLightChange" />
-            </label>
-            <label class="accent-hex" for="accent-hex-input">
-              <span>Hex</span>
-              <input
-                id="accent-hex-input"
-                v-model="hexText"
-                inputmode="text"
-                spellcheck="false"
-                aria-label="Hex color"
-                :aria-invalid="!hexValid"
-                :aria-describedby="!hexValid ? 'accent-hex-error' : undefined"
-                :class="{ 'is-invalid': !hexValid }"
-                @input="onHexInput"
-              />
-            </label>
-            <p v-if="!hexValid" id="accent-hex-error" class="accent-error" role="alert">Enter a 6-digit hex color like #f5b32e.</p>
-            <div class="accent-preview-row">
-              <span class="accent-preview-label">Preview</span>
-              <span class="accent-swatch" :style="{ background: hexText }"></span>
-            </div>
-          </div>
+    <div class="accent-dialog-body">
+      <div class="accent-wheel-wrap">
+        <canvas
+          ref="wheelCanvas"
+          class="accent-wheel"
+          width="180"
+          height="180"
+          tabindex="0"
+          role="img"
+          :aria-label="`Color wheel, current color ${hexText}. Use arrow keys to adjust hue and saturation.`"
+          @pointerdown="onPointerDown"
+          @pointermove="onPointerMove"
+          @pointerup="onPointerUp"
+          @pointercancel="onPointerUp"
+          @keydown="onWheelKeydown"
+        ></canvas>
+      </div>
+      <div class="accent-controls">
+        <label class="accent-range">
+          <span>Hue</span>
+          <input type="range" min="0" max="360" :value="Math.round(hue)" aria-label="Hue" @input="onHueChange" />
+        </label>
+        <label class="accent-range">
+          <span>Lightness</span>
+          <input type="range" min="0" max="100" :value="Math.round(light * 100)" aria-label="Lightness" @input="onLightChange" />
+        </label>
+        <label class="accent-hex" for="accent-hex-input">
+          <span>Hex</span>
+          <input
+            id="accent-hex-input"
+            v-model="hexText"
+            inputmode="text"
+            spellcheck="false"
+            aria-label="Hex color"
+            :aria-invalid="!hexValid"
+            :aria-describedby="!hexValid ? 'accent-hex-error' : undefined"
+            :class="{ 'is-invalid': !hexValid }"
+            @input="onHexInput"
+          />
+        </label>
+        <p v-if="!hexValid" id="accent-hex-error" class="accent-error" role="alert">Enter a 6-digit hex color like #f5b32e.</p>
+        <div class="accent-preview-row">
+          <span class="accent-preview-label">Preview</span>
+          <span class="accent-swatch" :style="{ background: hexText }"></span>
         </div>
-
-        <footer class="accent-dialog-actions">
-          <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
-          <button class="btn-primary" type="button" data-testid="accent-save" @click="save">Save</button>
-        </footer>
       </div>
     </div>
-  </Teleport>
+
+    <footer class="accent-dialog-actions">
+      <button class="btn-ghost" type="button" @click="cancel">Cancel</button>
+      <button class="btn-primary" type="button" data-testid="accent-save" @click="save">Save</button>
+    </footer>
+  </BaseModal>
 </template>
 
 <style scoped>
-.accent-dialog-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 360;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-4);
-  background: var(--modal-bg);
-}
 .accent-dialog {
-  width: min(420px, calc(100vw - 24px));
-  max-height: calc(100vh - 24px);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
-  overflow: auto;
-  padding: var(--space-5);
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-lg);
-  background: var(--bg1);
-  box-shadow: var(--shadow-lg), var(--card-inset);
 }
 .accent-dialog-header {
   display: flex;

@@ -224,12 +224,16 @@ test.describe('polish & audit verification', () => {
     await expect(deliveriesTable.getByText('Failed', { exact: true })).toBeVisible()
     await expect(deliveriesTable.getByText('Pending', { exact: true })).toBeVisible()
 
-    // Inline edit form updates URL & closes cleanly
+    // Edit opens in a centered modal dialog instead of expanding inline inside the card
     await disabledCard.getByRole('button', { name: 'Edit', exact: true }).click()
-    const urlInput = disabledCard.getByLabel('Endpoint URL')
+    await expect(disabledCard.locator('.webhook-edit-drawer')).toHaveCount(0)
+    const editDialog = page.getByRole('dialog', { name: 'Edit webhook' })
+    await expect(editDialog).toBeVisible()
+    const urlInput = editDialog.getByLabel('Endpoint URL')
     await expect(urlInput).toBeVisible()
     await urlInput.fill('https://hooks.updated.test/v2')
-    await disabledCard.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await editDialog.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await expect(editDialog).toHaveCount(0)
     await expect(page.locator('article.webhook-endpoint', { hasText: 'hooks.updated.test/v2' })).toBeVisible()
   })
 
@@ -998,7 +1002,7 @@ test.describe('polish & audit verification', () => {
     const fallbackRow = page.locator('tr.file-row', { hasText: 'fallback-demo.mp4' })
 
     // 1. Large 45 MiB photo hover uses lightweight thumbnail, never fetches raw
-    await photoRow.hover()
+    await photoRow.locator('.filename').hover()
     const hoverCard = page.locator('.hover-preview')
     await expect(hoverCard).toBeVisible()
     await expect(hoverCard).toHaveAttribute('data-hover-mode', 'image')
@@ -1010,7 +1014,7 @@ test.describe('polish & audit verification', () => {
     expect(await hoverCard.evaluate((el) => el.textContent?.includes('\u2014') ?? false)).toBe(false)
 
     // 2. Large 177.7 MiB video hover renders multi-frame storyboard and cycles frames smoothly
-    await videoRow.hover()
+    await videoRow.locator('.filename').hover()
     await expect(hoverCard).toHaveAttribute('data-hover-mode', 'storyboard')
     await expect(hoverCard).toHaveAttribute('data-frame-count', '6')
     await expect(hoverCard.locator('.hover-storyboard-sprite')).toBeVisible()
@@ -1026,11 +1030,11 @@ test.describe('polish & audit verification', () => {
       .not.toBe(initialIndex)
 
     // 3. Re-hovering video row hits in-memory storyboard cache (no duplicate API call)
-    await fallbackRow.hover()
+    await fallbackRow.locator('.filename').hover()
     await expect(hoverCard).toHaveAttribute('data-hover-mode', 'video-fallback')
     await expect(hoverCard.locator('video.hover-single-media')).toBeVisible()
     const storyboardCallsBeforeRehover = seenStoryboardRequests.length
-    await videoRow.hover()
+    await videoRow.locator('.filename').hover()
     await expect(hoverCard).toHaveAttribute('data-hover-mode', 'storyboard')
     expect(seenStoryboardRequests.length).toBe(storyboardCallsBeforeRehover)
 
@@ -1054,8 +1058,8 @@ test.describe('polish & audit verification', () => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: [] }) })
     })
     await mobilePage.goto('/history', { waitUntil: 'networkidle' })
-    await mobilePage.locator('tr.file-row').first().dispatchEvent('pointerenter', { pointerType: 'touch' })
-    await mobilePage.locator('tr.file-row').first().dispatchEvent('mouseenter')
+    await mobilePage.locator('tr.file-row .filename').first().dispatchEvent('pointerenter', { pointerType: 'touch' })
+    await mobilePage.locator('tr.file-row .filename').first().dispatchEvent('mouseenter')
     await mobilePage.waitForTimeout(250)
     await expect(mobilePage.locator('.hover-preview')).toHaveCount(0)
     await mobileCtx.close()
@@ -1473,7 +1477,7 @@ test.describe('polish & audit verification', () => {
 
     await page.goto('/history', { waitUntil: 'networkidle' })
     const historyRow = page.locator('tr.file-row', { hasText: 'split-origin-demo.mp4' })
-    await historyRow.hover()
+    await historyRow.locator('.filename').hover()
     const historyHover = page.locator('.hover-preview')
     await expect(historyHover).toBeVisible()
     await expect(historyHover).toHaveAttribute('data-hover-mode', 'storyboard')
@@ -1559,7 +1563,7 @@ test.describe('polish & audit verification', () => {
     const adminHover = page.locator('.upload-hover-preview')
 
     const bigPhotoRow = page.locator('.uploads-table tbody tr', { hasText: 'big-photo' })
-    await bigPhotoRow.hover()
+    await bigPhotoRow.locator('.upload-name-link').hover()
     await expect(adminHover).toBeVisible()
     await expect(adminHover).toHaveAttribute('data-hover-mode', 'image')
     await expect(adminHover.locator('img.hover-single-media')).toBeVisible()
@@ -1568,7 +1572,7 @@ test.describe('polish & audit verification', () => {
     expect(adminRawHits).toEqual([])
 
     const anonVideoRow = page.locator('.uploads-table tbody tr', { hasText: 'FdClxyO9' })
-    await anonVideoRow.hover()
+    await anonVideoRow.locator('.upload-name-link').hover()
     await expect(adminHover).toBeVisible()
     await expect(adminHover).toHaveAttribute('data-hover-mode', 'storyboard')
     await expect(adminHover).toHaveAttribute('data-frame-count', '10')
@@ -1599,8 +1603,8 @@ test.describe('polish & audit verification', () => {
       })
     })
     await mobilePage.goto('/admin/uploads', { waitUntil: 'networkidle' })
-    await mobilePage.locator('.uploads-table tbody tr').first().dispatchEvent('pointerenter', { pointerType: 'touch' })
-    await mobilePage.locator('.uploads-table tbody tr').first().dispatchEvent('mouseenter')
+    await mobilePage.locator('.uploads-table tbody tr .upload-name-link').first().dispatchEvent('pointerenter', { pointerType: 'touch' })
+    await mobilePage.locator('.uploads-table tbody tr .upload-name-link').first().dispatchEvent('mouseenter')
     await mobilePage.waitForTimeout(250)
     await expect(mobilePage.locator('.upload-hover-preview')).toHaveCount(0)
     await mobileCtx.close()
@@ -1660,7 +1664,7 @@ test.describe('polish & audit verification', () => {
 
     await page.goto('/history', { waitUntil: 'networkidle' })
     const historyRow = page.locator('tr.file-row', { hasText: '3hgXIEPF.mp4' })
-    await historyRow.hover()
+    await historyRow.locator('.filename').hover()
 
     // While storyboard generation is still pending, fast poster must render immediately instead of dead "Loading preview...".
     const historyHover = page.locator('.hover-preview')
@@ -1729,7 +1733,7 @@ test.describe('polish & audit verification', () => {
 
     await page.goto('/admin/uploads', { waitUntil: 'networkidle' })
     const adminRow = page.locator('.uploads-table tbody tr', { hasText: '3hgXIEPF' })
-    await adminRow.hover()
+    await adminRow.locator('.upload-name-link').hover()
 
     const adminHover = page.locator('.upload-hover-preview')
     await expect(adminHover).toBeVisible()
@@ -1744,5 +1748,301 @@ test.describe('polish & audit verification', () => {
     expect(adminSpriteAuth).toBeUndefined()
 
     await ctx.close()
+  })
+
+  test('13. Hover previews trigger only on file links and dismiss immediately on More button, non-link cells, and Escape', async ({ browser }) => {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, hasTouch: false })
+    const page = await ctx.newPage()
+    await signInUser(page, { isAdmin: true })
+    await setupBaseApiMocks(page, { isAdmin: true })
+
+    await page.route('**/api/list**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            file_name: 'link-scope-photo.png',
+            display_name: 'link-scope-photo.png',
+            file_size: 4096,
+            creation_date_utc: '2026-04-18T00:00:00Z',
+            expires_at_utc: null,
+          },
+        ]),
+      })
+    })
+    await page.route('**/api/pins', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ pins: [] }) })
+    })
+    await page.route('**/api/preview/thumb/**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
+    })
+
+    await page.goto('/history', { waitUntil: 'networkidle' })
+    const histRow = page.locator('tr.file-row', { hasText: 'link-scope-photo.png' })
+    const histHover = page.locator('.hover-preview')
+
+    // Non-link cells must never trigger hover preview
+    for (const target of [
+      histRow.locator('.select-col'),
+      histRow.locator('td.size'),
+      histRow.locator('td.expiry'),
+      histRow.getByRole('button', { name: /^Download/ }),
+      histRow.getByRole('button', { name: /^Copy link/ }),
+      histRow.getByRole('button', { name: /^More options/ }),
+    ]) {
+      await target.hover()
+      await page.waitForTimeout(160)
+      await expect(histHover).toHaveCount(0)
+    }
+
+    // Link area triggers preview with pointer-events: none
+    await histRow.locator('.filename').hover()
+    await expect(histHover).toBeVisible()
+    await expect(histHover).toHaveCSS('pointer-events', 'none')
+
+    // Moving to More hides preview immediately and opening menu never leaves it stuck
+    await histRow.getByRole('button', { name: /^More options/ }).hover()
+    await expect(histHover).toHaveCount(0)
+    await histRow.locator('.filename').hover()
+    await expect(histHover).toBeVisible()
+    await histRow.getByRole('button', { name: /^More options/ }).click()
+    await expect(page.getByRole('menu')).toBeVisible()
+    await expect(histHover).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('menu')).toHaveCount(0)
+
+    // Pressing Escape while hovering link dismisses preview immediately
+    await histRow.locator('.filename').hover()
+    await expect(histHover).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(histHover).toHaveCount(0)
+
+    // Repeat the same scoping assertions on Admin -> Uploads
+    const adminPath = 'tok/admin-scope-photo.png'
+    await page.route('**/auth/admin/uploads', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            path: adminPath,
+            owner: 'audit-admin',
+            file_name: 'admin-scope-photo.png',
+            display_name: 'admin-scope-photo.png',
+            uploader: 'audit-admin',
+            source: null,
+            size_bytes: 8192,
+            created_at: 1_775_100_000,
+            expires_at: null,
+            expired: false,
+            content_type: 'image/png',
+          },
+        ]),
+      })
+    })
+    await page.route('**/auth/admin/uploads/thumb**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
+    })
+
+    await page.goto('/admin/uploads', { waitUntil: 'networkidle' })
+    const uploadRow = page.locator('.uploads-table tbody tr', { hasText: 'admin-scope-photo' })
+    const uploadHover = page.locator('.upload-hover-preview')
+
+    for (const target of [
+      uploadRow.locator('.select-col'),
+      uploadRow.locator('.upload-owner-cell'),
+      uploadRow.locator('.upload-size'),
+      uploadRow.locator('td[data-label="Created"]'),
+      uploadRow.locator('.upload-expires'),
+      uploadRow.getByRole('link', { name: 'Download' }),
+      uploadRow.getByRole('button', { name: 'Copy preview link' }),
+      uploadRow.getByRole('button', { name: 'More' }),
+    ]) {
+      await target.hover()
+      await page.waitForTimeout(160)
+      await expect(uploadHover).toHaveCount(0)
+    }
+
+    await uploadRow.locator('.upload-name-link').hover()
+    await expect(uploadHover).toBeVisible()
+    await expect(uploadHover).toHaveCSS('pointer-events', 'none')
+
+    await uploadRow.getByRole('button', { name: 'More' }).hover()
+    await expect(uploadHover).toHaveCount(0)
+    await uploadRow.locator('.upload-name-link').hover()
+    await expect(uploadHover).toBeVisible()
+    await uploadRow.getByRole('button', { name: 'More' }).click()
+    await expect(page.getByRole('menu', { name: 'Upload actions' })).toBeVisible()
+    await expect(uploadHover).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('menu', { name: 'Upload actions' })).toHaveCount(0)
+
+    await uploadRow.locator('.upload-name-link').hover()
+    await expect(uploadHover).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(uploadHover).toHaveCount(0)
+
+    await ctx.close()
+  })
+
+  test('14. Webhooks Create and Edit use cohesive modal dialog with darkened backdrop and dirty-close guard', async ({ page }) => {
+    await signInUser(page, { isAdmin: true })
+    await setupBaseApiMocks(page, { isAdmin: true })
+
+    let webhooks = [
+      {
+        id: 1,
+        url: 'https://hooks.modal.test/events',
+        events: ['file.uploaded'],
+        enabled: true,
+        secret_configured: true,
+        secret_preview: 'whsec…1234',
+        created_at: 1_775_000_000,
+      },
+    ]
+
+    await page.route('**/auth/admin/webhooks/deliveries**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+    await page.route('**/auth/admin/webhooks/*', async (route) => {
+      const id = Number(new URL(route.request().url()).pathname.split('/').pop())
+      if (route.request().method() === 'PATCH') {
+        const patch = route.request().postDataJSON() as Record<string, unknown>
+        webhooks = webhooks.map((hook) => hook.id === id ? { ...hook, ...patch } : hook)
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(webhooks.find((h) => h.id === id)) })
+        return
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) })
+    })
+    await page.route('**/auth/admin/webhooks**', async (route) => {
+      if (!new URL(route.request().url()).pathname.endsWith('/webhooks')) return route.fallback()
+      if (route.request().method() === 'POST') {
+        const payload = route.request().postDataJSON() as { url: string; events: string[]; enabled?: boolean }
+        const created = {
+          id: webhooks.length + 1,
+          url: payload.url,
+          events: payload.events,
+          enabled: payload.enabled ?? true,
+          secret_configured: false,
+          secret_preview: null,
+          created_at: 1_775_000_100,
+        }
+        webhooks = [created, ...webhooks]
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) })
+        return
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(webhooks) })
+    })
+
+    await page.goto('/admin/webhooks', { waitUntil: 'networkidle' })
+    await expect(page.locator('.webhook-create')).toHaveCount(0)
+    await expect(page.locator('.webhook-edit-drawer')).toHaveCount(0)
+
+    const card = page.locator('article.webhook-endpoint', { hasText: 'hooks.modal.test/events' })
+    await card.getByRole('button', { name: 'Edit', exact: true }).click()
+    await expect(card.locator('.webhook-edit-drawer')).toHaveCount(0)
+
+    const editDialog = page.getByRole('dialog', { name: 'Edit webhook' })
+    const backdrop = page.getByTestId('webhook-modal-backdrop')
+    await expect(editDialog).toBeVisible()
+    const backdropBg = await backdrop.evaluate((el) => getComputedStyle(el).backgroundColor)
+    expect(backdropBg).not.toBe('rgba(0, 0, 0, 0)')
+    expect(backdropBg).not.toBe('transparent')
+
+    // Focus lands inside dialog
+    const focusInside = await editDialog.evaluate((el) => el.contains(document.activeElement))
+    expect(focusInside).toBe(true)
+
+    // Unchanged form closes on backdrop click
+    await backdrop.click({ position: { x: 16, y: 16 } })
+    await expect(editDialog).toHaveCount(0)
+
+    // Dirty form blocks backdrop close, allows Escape close without saving
+    await card.getByRole('button', { name: 'Edit', exact: true }).click()
+    await expect(editDialog).toBeVisible()
+    await editDialog.getByLabel('Endpoint URL').fill('https://hooks.unsaved.test/ignored')
+    await backdrop.click({ position: { x: 16, y: 16 } })
+    await expect(editDialog).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(editDialog).toHaveCount(0)
+    await expect(page.locator('article.webhook-endpoint', { hasText: 'hooks.unsaved.test' })).toHaveCount(0)
+
+    // Edit saves and closes modal
+    await card.getByRole('button', { name: 'Edit', exact: true }).click()
+    await editDialog.getByLabel('Endpoint URL').fill('https://hooks.modal.test/saved')
+    await editDialog.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await expect(editDialog).toHaveCount(0)
+    await expect(page.locator('article.webhook-endpoint', { hasText: 'hooks.modal.test/saved' })).toBeVisible()
+
+    // Create webhook opens in same modal
+    await page.getByTestId('webhook-create-open').click()
+    const createDialog = page.getByRole('dialog', { name: 'Create webhook' })
+    await expect(createDialog).toBeVisible()
+    await createDialog.getByLabel('Endpoint URL').fill('https://hooks.created.test/new')
+    await createDialog.getByRole('button', { name: 'Create webhook', exact: true }).click()
+    await expect(createDialog).toHaveCount(0)
+    await expect(page.locator('article.webhook-endpoint', { hasText: 'hooks.created.test/new' })).toBeVisible()
+  })
+
+  test('15. Admin Users Token tab aligns label, expiration, and submit button with zero offset and right-aligns Actions header', async ({ page }) => {
+    await signInUser(page, { isAdmin: true })
+    await setupBaseApiMocks(page, { isAdmin: true })
+
+    await page.route('**/auth/admin/users', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { username: 'audit-admin', is_admin: true, upload_token_preview: 'tok…1111', upload_count: 3, disk_usage_bytes: 1024, suspended_at: null },
+          { username: 'member-one', is_admin: false, upload_token_preview: null, upload_count: 0, disk_usage_bytes: 0, suspended_at: null },
+        ]),
+      })
+    })
+    await page.route('**/auth/admin/registration-tokens**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+    })
+
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.goto('/admin/users', { waitUntil: 'networkidle' })
+    await expect(page.getByRole('heading', { name: 'Create user' })).toBeVisible()
+
+    await page.locator('.create-mode-tabs').getByRole('tab', { name: 'Token' }).click()
+    await expect(page.getByRole('heading', { name: 'Registration token', exact: true })).toBeVisible()
+    await page.waitForFunction(() => !document.querySelector('.panel-fade-enter-active, .panel-fade-leave-active'))
+
+    const labelInput = page.locator('#create-token-label')
+    const expiryBtn = page.getByRole('button', { name: 'Token expiration' })
+    const submitBtn = page.getByRole('button', { name: 'Generate token' })
+    await expect(labelInput).toBeVisible()
+    await expect(expiryBtn).toBeVisible()
+    await expect(submitBtn).toBeVisible()
+
+    const labelBox = await labelInput.boundingBox()
+    const expiryBox = await expiryBtn.boundingBox()
+    const submitBox = await submitBtn.boundingBox()
+    expect(labelBox).not.toBeNull()
+    expect(expiryBox).not.toBeNull()
+    expect(submitBox).not.toBeNull()
+    if (labelBox && expiryBox && submitBox) {
+      expect(Math.abs(labelBox.y - expiryBox.y)).toBe(0)
+      expect(Math.abs(labelBox.height - expiryBox.height)).toBe(0)
+      expect(Math.abs(submitBox.y - labelBox.y)).toBe(0)
+      expect(Math.abs(submitBox.height - labelBox.height)).toBe(0)
+    }
+
+    const actionsThAlign = await page.locator('.users-table th.actions-col').evaluate((el) => getComputedStyle(el).textAlign)
+    expect(actionsThAlign).toBe('right')
+
+    // Mobile 390x844 has zero horizontal overflow on both Token and User tabs
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.waitForTimeout(100)
+    const tokenOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+    expect(tokenOverflow).toBeLessThanOrEqual(0)
+
+    await page.locator('.create-mode-tabs').getByRole('tab', { name: 'User' }).click()
+    await expect(page.getByRole('heading', { name: 'Create user' })).toBeVisible()
+    const userOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+    expect(userOverflow).toBeLessThanOrEqual(0)
   })
 })

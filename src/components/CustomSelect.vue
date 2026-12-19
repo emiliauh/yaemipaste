@@ -13,6 +13,7 @@ const props = defineProps<{
   options: SelectOption[]
   label: string
   disabled?: boolean
+  variant?: 'stacked' | 'field'
 }>()
 
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
@@ -195,7 +196,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="custom-select" :class="{ open, disabled }">
+  <div ref="rootRef" class="custom-select" :class="{ open, disabled, 'variant-field': variant === 'field' }">
     <button
       ref="triggerRef"
       class="custom-select-trigger"
@@ -210,7 +211,7 @@ onUnmounted(() => {
       @keydown="onKeydown"
     >
       <span class="select-copy">
-        <span :id="labelId" class="select-label">{{ label }}</span>
+        <span :id="labelId" :class="variant === 'field' ? 'sr-only' : 'select-label'">{{ label }}</span>
         <span :id="valueId" class="select-value">{{ selected?.label ?? 'Select' }}</span>
       </span>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
@@ -253,6 +254,7 @@ onUnmounted(() => {
 
 <style scoped>
 .custom-select { position: relative; min-width: 190px; }
+.custom-select.variant-field { min-width: 0; width: 100%; }
 .custom-select-trigger {
   width: 100%;
   min-height: 44px;
@@ -267,13 +269,22 @@ onUnmounted(() => {
   color: var(--text);
   text-align: left;
 }
+.custom-select.variant-field .custom-select-trigger {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 12px;
+  background: var(--bg);
+  box-sizing: border-box;
+}
 .custom-select-trigger:hover, .custom-select.open .custom-select-trigger {
   border-color: var(--accent);
   background: var(--surface2);
 }
 .select-copy { min-width: 0; display: grid; gap: 3px; }
+.custom-select.variant-field .select-copy { display: block; }
 .select-label { color: var(--text2); font-size: 11px; line-height: 1; }
 .select-value { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }
+.custom-select.variant-field .select-value { display: block; font-size: var(--fs-body); font-weight: 500; line-height: 1.25; }
 .custom-select svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; color: var(--text2); transition: transform .15s ease; }
 .custom-select.open > .custom-select-trigger svg { transform: rotate(180deg); }
 .custom-select-menu {
