@@ -42,7 +42,12 @@ import {
   sniffPayload,
   startDirectDownload,
 } from '../lib/filePayload'
-import { computeStoryboardTimestamps, formatMediaTime, prefersReducedMotion, supportsDesktopHover } from '../lib/mediaPreview'
+import {
+  isAbortError,
+  useHoverMediaPreview,
+  type HoverLoadContext,
+  type HoverPreviewState,
+} from '../composables/useHoverMediaPreview'
 import { usePublicSettings } from '../lib/publicSettings'
 import { hasOpenModalDialog, useShortcuts } from '../lib/shortcuts'
 import {
@@ -55,6 +60,7 @@ import { useNotificationStore } from '../stores/notifications'
 import ActionConfirmDialog from './ActionConfirmDialog.vue'
 import BaseModal from './BaseModal.vue'
 import FilePreview from './FilePreview.vue'
+import HoverPreviewCard from './HoverPreviewCard.vue'
 import ShareXBadge from './ShareXBadge.vue'
 import SortArrow from './SortArrow.vue'
 
@@ -79,24 +85,6 @@ interface PreviewState {
   loading: boolean
 }
 
-interface HoverPreviewState {
-  file: PasteFile
-  mode: 'loading' | 'image' | 'storyboard' | 'video-fallback'
-  url: string
-  ownsUrl: boolean
-  name: string
-  sizeLabel: string
-  x: number
-  y: number
-  duration: number | null
-  frameCount: number
-  frameIndex: number
-  frameWidth: number
-  frameHeight: number
-  timestamps: number[]
-  loadingStoryboard?: boolean
-}
-
 type DeleteConfirmMode = 'all' | 'selected'
 type PageSize = 15 | 30 | 45
 type SortKey = 'file_name' | 'file_size' | 'expires_at' | 'created_at'
@@ -106,10 +94,6 @@ const HISTORY_REFRESH_EVENT = 'rp:history-refresh'
 const AUTO_REFRESH_MS = 20_000
 const AUTO_REFRESH_MAX_MS = 60_000
 const FOCUS_REFRESH_COOLDOWN_MS = 3_000
-const HOVER_DEBOUNCE_MS = 100
-const HOVER_FRAME_CYCLE_MS = 750
-const HOVER_STAGE_WIDTH = 248
-const HOVER_STAGE_HEIGHT = 148
 const STORYBOARD_NEGATIVE_TTL_MS = 60_000
 const SEARCH_DEBOUNCE_MS = 150
 const PASSWORD_CHANGE_LIMIT = 3
@@ -160,8 +144,6 @@ const searchInputRef = ref<HTMLInputElement | null>(null)
 const sortKey = ref<SortKey>('created_at')
 const sortDir = ref<1 | -1>(-1)
 const preview = ref<PreviewState | null>(null)
-const hoverPreview = ref<HoverPreviewState | null>(null)
-const hoverVideoRef = ref<HTMLVideoElement | null>(null)
 const deleting = ref<Set<string>>(new Set())
 const selectedFiles = ref<Set<string>>(new Set())
 const activeRowName = ref<string | null>(null)
@@ -214,13 +196,6 @@ const deleteAcknowledged = ref(false)
 const wsConnected = ref(false)
 const compactFileNames = ref(typeof window !== 'undefined' ? window.matchMedia('(max-width: 820px)').matches : false)
 
-let lastPointerType = 'mouse'
-let hoverToken = 0
-let hoverTimer: ReturnType<typeof setTimeout> | null = null
-let hoverCycleTimer: ReturnType<typeof setInterval> | null = null
-let hoverClientX = 0
-let hoverClientY = 0
-let hoverAbortController: AbortController | null = null
 let previewToken = 0
 let compactFileNamesMediaQuery: MediaQueryList | null = null
 let historyRequestSequence = 0
@@ -239,11 +214,6 @@ const inflightMeta = new Set<string>()
 // stale server snapshot. Keep the row hidden until a snapshot confirms that
 // the server has removed it, so the UI never resurrects deleted history.
 const optimisticDeletedFiles = new Set<string>()
-
-function isAbortError(value: unknown): boolean {
-  return (value instanceof DOMException && value.name === 'AbortError')
-    || (typeof value === 'object' && value !== null && 'name' in value && (value as { name?: unknown }).name === 'AbortError')
-}
 
 function showToast(msg: string, type: 'success' | 'error' = 'success') {
   notificationStore.push(msg, type)
@@ -763,7 +733,7 @@ async function del(f: PasteFile) {
   if (passwordModalOpen.value && passwordModalFile.value?.file_name === f.file_name) closePasswordModal()
   if (passwordPreviewOpen.value && passwordPreviewFile.value?.file_name === f.file_name) closePasswordPreviewModal()
   if (keyPreviewOpen.value && keyPreviewFile.value?.file_name === f.file_name) closeKeyPreviewModal()
-  if (hoverPreview.value?.file.file_name === f.file_name) hideHover()
+  if (hoverPreview.value?.item.file_name === f.file_name) hideHover()
   if (preview.value?.file.file_name === f.file_name) closePreview()
   deleting.value.add(f.file_name)
   try {
@@ -1771,97 +1741,6 @@ async function buildPreview(f: PasteFile, x = 0, y = 0, signal?: AbortSignal): P
   }
 }
 
-function clampHoverCoords(clientX: number, clientY: number): { x: number; y: number } {
-  if (typeof window === 'undefined') return { x: clientX, y: clientY }
-  const cardW = 264
-  const cardH = 224
-  const gutter = 12
-  const offset = 18
-  const preferredX = clientX + offset
-  const x = preferredX + cardW <= window.innerWidth - gutter
-    ? preferredX
-    : Math.max(gutter, Math.min(clientX - cardW - 12, window.innerWidth - cardW - gutter))
-  const preferredY = clientY + offset
-  const y = preferredY + cardH <= window.innerHeight - gutter
-    ? preferredY
-    : Math.max(gutter, Math.min(clientY - cardH - 12, window.innerHeight - cardH - gutter))
-  return { x, y }
-}
-
-const hoverFrameViewportStyle = computed<Record<string, string>>(() => {
-  const hp = hoverPreview.value
-  if (!hp || hp.mode !== 'storyboard' || hp.frameWidth <= 0 || hp.frameHeight <= 0) {
-    return { width: `${HOVER_STAGE_WIDTH}px`, height: `${HOVER_STAGE_HEIGHT}px` }
-  }
-  const scale = Math.min(HOVER_STAGE_WIDTH / hp.frameWidth, HOVER_STAGE_HEIGHT / hp.frameHeight)
-  const width = Math.max(48, Math.round(hp.frameWidth * scale))
-  const height = Math.max(36, Math.round(hp.frameHeight * scale))
-  return { width: `${width}px`, height: `${height}px` }
-})
-
-const hoverActiveTimeLabel = computed(() => {
-  const hp = hoverPreview.value
-  if (!hp || hp.frameCount <= 0) return ''
-  const currentTs = hp.timestamps[hp.frameIndex]
-  const currentLabel = formatMediaTime(currentTs)
-  const totalLabel = formatMediaTime(hp.duration)
-  if (currentLabel && totalLabel) return `${currentLabel} / ${totalLabel}`
-  return totalLabel || currentLabel
-})
-
-function stopHoverFrameCycle() {
-  if (hoverCycleTimer) {
-    clearInterval(hoverCycleTimer)
-    hoverCycleTimer = null
-  }
-}
-
-function startHoverFrameCycle() {
-  stopHoverFrameCycle()
-  const hp = hoverPreview.value
-  if (!hp || hp.frameCount <= 1 || prefersReducedMotion()) return
-  hoverCycleTimer = setInterval(() => {
-    const current = hoverPreview.value
-    if (!current || current.frameCount <= 1) {
-      stopHoverFrameCycle()
-      return
-    }
-    const nextIndex = (current.frameIndex + 1) % current.frameCount
-    current.frameIndex = nextIndex
-    if (current.mode === 'video-fallback' && hoverVideoRef.value) {
-      const targetTs = current.timestamps[nextIndex]
-      if (typeof targetTs === 'number' && Number.isFinite(targetTs) && hoverVideoRef.value.readyState >= 1) {
-        try {
-          hoverVideoRef.value.currentTime = targetTs
-        } catch {
-          // Ignore transient seek errors on partially buffered metadata.
-        }
-      }
-    }
-  }, HOVER_FRAME_CYCLE_MS)
-}
-
-function onHoverVideoMetadata() {
-  const video = hoverVideoRef.value
-  const hp = hoverPreview.value
-  if (!video || !hp || hp.mode !== 'video-fallback') return
-  const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null
-  if (dur === null) return
-  const stamps = computeStoryboardTimestamps(dur)
-  hp.duration = dur
-  hp.timestamps = stamps
-  hp.frameCount = stamps.length
-  hp.frameIndex = 0
-  if (typeof stamps[0] === 'number' && stamps[0] > 0) {
-    try {
-      video.currentTime = stamps[0]
-    } catch {
-      // Ignore initial seek failure before frame decode.
-    }
-  }
-  startHoverFrameCycle()
-}
-
 function isHoverBlocked(): boolean {
   return Boolean(
     rowMoreOpen.value
@@ -1874,61 +1753,18 @@ function isHoverBlocked(): boolean {
   )
 }
 
-function onLinkPointerEnter(event: PointerEvent) {
-  if (event.pointerType) lastPointerType = event.pointerType
-  if (event.pointerType === 'touch') hideHover()
-}
-
-function onLinkPointerMove(event: PointerEvent) {
-  if (event.pointerType) lastPointerType = event.pointerType
-  if (event.pointerType === 'touch') {
-    hideHover()
-    return
-  }
-  moveHover(event)
-}
-
-function showHoverForFocus(f: PasteFile, event: FocusEvent) {
-  if (!supportsDesktopHover() || lastPointerType === 'touch' || isHoverBlocked()) return
-  const target = event.currentTarget
-  if (!(target instanceof HTMLElement) || !target.matches(':focus-visible')) return
-  const rect = target.getBoundingClientRect()
-  scheduleHover(f, rect.right, rect.top + rect.height / 2)
-}
-
-function onHistoryWindowKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') hideHover()
-}
-
-function moveHover(e: MouseEvent) {
-  hoverClientX = e.clientX
-  hoverClientY = e.clientY
-  if (!hoverPreview.value) return
-  const clamped = clampHoverCoords(e.clientX, e.clientY)
-  hoverPreview.value.x = clamped.x
-  hoverPreview.value.y = clamped.y
-}
-
-function applyHoverCoords(state: HoverPreviewState) {
-  const latest = clampHoverCoords(hoverClientX, hoverClientY)
-  state.x = latest.x
-  state.y = latest.y
-}
-
-async function loadImageHoverState(
+function getCachedHistoryHoverState(
   f: PasteFile,
-  token: number,
+  kind: 'image' | 'video',
   coords: { x: number; y: number },
-  signal: AbortSignal,
-): Promise<HoverPreviewState | null> {
+): HoverPreviewState<PasteFile> | null {
   const name = previewName(f)
   const sizeLabel = formatBytes(f.file_size)
-
   const cachedDecrypted = historyStore.getCachedPreview(f.file_name)
   if (cachedDecrypted) {
     return {
-      file: f,
-      mode: 'image',
+      item: f,
+      mode: kind === 'image' ? 'image' : 'video-fallback',
       url: URL.createObjectURL(cachedDecrypted.blob),
       ownsUrl: true,
       name: cachedDecrypted.metadata.name || name,
@@ -1936,18 +1772,86 @@ async function loadImageHoverState(
       x: coords.x,
       y: coords.y,
       duration: null,
-      frameCount: 1,
+      frameCount: kind === 'image' ? 1 : 0,
       frameIndex: 0,
       frameWidth: 0,
       frameHeight: 0,
       timestamps: [],
     }
   }
+  if (kind === 'image') {
+    const cachedThumb = historyStore.getCachedHoverThumb(f.file_name)
+    if (cachedThumb) {
+      return {
+        item: f,
+        mode: 'image',
+        url: cachedThumb.url,
+        ownsUrl: false,
+        name,
+        sizeLabel,
+        x: coords.x,
+        y: coords.y,
+        duration: null,
+        frameCount: 1,
+        frameIndex: 0,
+        frameWidth: 0,
+        frameHeight: 0,
+        timestamps: [],
+      }
+    }
+    return null
+  }
+  const cachedBoard = getFreshCachedStoryboard(f.file_name)
+  if (!cachedBoard) return null
+  if (cachedBoard.manifest.supported && cachedBoard.manifest.frame_count > 0 && cachedBoard.spriteUrl) {
+    return {
+      item: f,
+      mode: 'storyboard',
+      url: cachedBoard.spriteUrl,
+      ownsUrl: false,
+      name,
+      sizeLabel,
+      x: coords.x,
+      y: coords.y,
+      duration: cachedBoard.manifest.duration,
+      frameCount: cachedBoard.manifest.frame_count,
+      frameIndex: 0,
+      frameWidth: cachedBoard.manifest.frame_width,
+      frameHeight: cachedBoard.manifest.frame_height,
+      timestamps: cachedBoard.manifest.timestamps,
+    }
+  }
+  return {
+    item: f,
+    mode: 'video-fallback',
+    url: fileUrl(f.file_name),
+    ownsUrl: false,
+    name,
+    sizeLabel,
+    x: coords.x,
+    y: coords.y,
+    duration: null,
+    frameCount: 0,
+    frameIndex: 0,
+    frameWidth: 0,
+    frameHeight: 0,
+    timestamps: [],
+  }
+}
+
+async function loadImageHoverState(
+  f: PasteFile,
+  isActive: () => boolean,
+  coords: { x: number; y: number },
+  signal: AbortSignal,
+): Promise<HoverPreviewState<PasteFile> | null> {
+  const name = previewName(f)
+  const sizeLabel = formatBytes(f.file_size)
 
   if (isEncryptedFile(f)) {
     const built = await buildPreview(f, coords.x, coords.y, signal)
     return {
-      file: f,
+      item: f,
       mode: 'image',
       url: built.url,
       ownsUrl: built.ownsUrl,
@@ -1955,26 +1859,6 @@ async function loadImageHoverState(
       sizeLabel,
       x: built.x,
       y: built.y,
-      duration: null,
-      frameCount: 1,
-      frameIndex: 0,
-      frameWidth: 0,
-      frameHeight: 0,
-      timestamps: [],
-    }
-  }
-
-  const cachedThumb = historyStore.getCachedHoverThumb(f.file_name)
-  if (cachedThumb) {
-    return {
-      file: f,
-      mode: 'image',
-      url: cachedThumb.url,
-      ownsUrl: false,
-      name,
-      sizeLabel,
-      x: coords.x,
-      y: coords.y,
       duration: null,
       frameCount: 1,
       frameIndex: 0,
@@ -1993,7 +1877,7 @@ async function loadImageHoverState(
       const thumbRes = await fetch(previewThumbUrl(f.file_name), { cache: 'default', headers, signal })
       if (thumbRes.ok) {
         const blob = await thumbRes.blob()
-        if (token !== hoverToken || isUnmounted) return null
+        if (!isActive()) return null
         if (blob.size > 0) {
           const url = URL.createObjectURL(blob)
           const saved = blob.size <= HOVER_THUMB_CACHE_MAX_BYTES
@@ -2004,7 +1888,7 @@ async function loadImageHoverState(
               })
             : null
           return {
-            file: f,
+            item: f,
             mode: 'image',
             url: saved ? saved.url : url,
             ownsUrl: !saved,
@@ -2030,7 +1914,7 @@ async function loadImageHoverState(
     const resp = await fetch(fileUrl(f.file_name), { cache: 'no-store', headers, signal })
     if (!resp.ok) throw new Error('Image hover fallback failed')
     const blob = await resp.blob()
-    if (token !== hoverToken || isUnmounted) return null
+    if (!isActive()) return null
     const url = URL.createObjectURL(blob)
     const saved = blob.size <= HOVER_THUMB_CACHE_MAX_BYTES
       ? historyStore.setCachedHoverThumb(f.file_name, {
@@ -2040,7 +1924,7 @@ async function loadImageHoverState(
         })
       : null
     return {
-      file: f,
+      item: f,
       mode: 'image',
       url: saved ? saved.url : url,
       ownsUrl: !saved,
@@ -2058,7 +1942,7 @@ async function loadImageHoverState(
   }
 
   return {
-    file: f,
+    item: f,
     mode: 'image',
     url: fileUrl(f.file_name),
     ownsUrl: false,
@@ -2077,38 +1961,18 @@ async function loadImageHoverState(
 
 async function loadVideoHoverState(
   f: PasteFile,
-  token: number,
+  isActive: () => boolean,
   coords: { x: number; y: number },
   signal: AbortSignal,
-  onPosterReady?: (state: HoverPreviewState) => void,
-): Promise<HoverPreviewState | null> {
+  onPosterReady: (state: HoverPreviewState<PasteFile>) => void,
+): Promise<HoverPreviewState<PasteFile> | null> {
   const name = previewName(f)
   const sizeLabel = formatBytes(f.file_size)
-
-  const cachedDecrypted = historyStore.getCachedPreview(f.file_name)
-  if (cachedDecrypted) {
-    return {
-      file: f,
-      mode: 'video-fallback',
-      url: URL.createObjectURL(cachedDecrypted.blob),
-      ownsUrl: true,
-      name: cachedDecrypted.metadata.name || name,
-      sizeLabel,
-      x: coords.x,
-      y: coords.y,
-      duration: null,
-      frameCount: 0,
-      frameIndex: 0,
-      frameWidth: 0,
-      frameHeight: 0,
-      timestamps: [],
-    }
-  }
 
   if (isEncryptedFile(f)) {
     const built = await buildPreview(f, coords.x, coords.y, signal)
     return {
-      file: f,
+      item: f,
       mode: 'video-fallback',
       url: built.url,
       ownsUrl: built.ownsUrl,
@@ -2125,49 +1989,11 @@ async function loadVideoHoverState(
     }
   }
 
-  const cachedBoard = getFreshCachedStoryboard(f.file_name)
-  if (cachedBoard) {
-    if (cachedBoard.manifest.supported && cachedBoard.manifest.frame_count > 0 && cachedBoard.spriteUrl) {
-      return {
-        file: f,
-        mode: 'storyboard',
-        url: cachedBoard.spriteUrl,
-        ownsUrl: false,
-        name,
-        sizeLabel,
-        x: coords.x,
-        y: coords.y,
-        duration: cachedBoard.manifest.duration,
-        frameCount: cachedBoard.manifest.frame_count,
-        frameIndex: 0,
-        frameWidth: cachedBoard.manifest.frame_width,
-        frameHeight: cachedBoard.manifest.frame_height,
-        timestamps: cachedBoard.manifest.timestamps,
-      }
-    }
-    return {
-      file: f,
-      mode: 'video-fallback',
-      url: fileUrl(f.file_name),
-      ownsUrl: false,
-      name,
-      sizeLabel,
-      x: coords.x,
-      y: coords.y,
-      duration: null,
-      frameCount: 0,
-      frameIndex: 0,
-      frameWidth: 0,
-      frameHeight: 0,
-      timestamps: [],
-    }
-  }
-
   const headers = authHeaders()
   let storyboardSettled = false
   let posterController: AbortController | null = null
   const cachedPoster = historyStore.getCachedHoverThumb(f.file_name)
-  if (!cachedPoster && onPosterReady) {
+  if (!cachedPoster) {
     const localController = new AbortController()
     posterController = localController
     const onOuterAbort = () => localController.abort()
@@ -2179,9 +2005,9 @@ async function loadVideoHoverState(
           headers,
           signal: localController.signal,
         })
-        if (!thumbResp.ok || storyboardSettled || token !== hoverToken || isUnmounted) return
+        if (!thumbResp.ok || storyboardSettled || !isActive()) return
         const blob = await thumbResp.blob()
-        if (blob.size <= 0 || storyboardSettled || token !== hoverToken || isUnmounted) return
+        if (blob.size <= 0 || storyboardSettled || !isActive()) return
         const objectUrl = URL.createObjectURL(blob)
         const saved = blob.size <= HOVER_THUMB_CACHE_MAX_BYTES
           ? historyStore.setCachedHoverThumb(f.file_name, {
@@ -2190,12 +2016,12 @@ async function loadVideoHoverState(
               sizeBytes: blob.size,
             })
           : null
-        if (storyboardSettled || token !== hoverToken || isUnmounted) {
+        if (storyboardSettled || !isActive()) {
           if (!saved) URL.revokeObjectURL(objectUrl)
           return
         }
         onPosterReady({
-          file: f,
+          item: f,
           mode: 'image',
           url: saved ? saved.url : objectUrl,
           ownsUrl: !saved,
@@ -2223,7 +2049,7 @@ async function loadVideoHoverState(
     const manifestResp = await fetch(previewStoryboardUrl(f.file_name), { cache: 'no-store', headers, signal })
     if (manifestResp.ok) {
       const manifest = await manifestResp.json() as VideoStoryboardManifest
-      if (token !== hoverToken || isUnmounted) return null
+      if (!isActive()) return null
       if (manifest.supported && manifest.frame_count > 0 && manifest.sprite_path) {
         posterController?.abort()
         const spriteUrl = resolvePreviewPath(manifest.sprite_path)
@@ -2233,7 +2059,7 @@ async function loadVideoHoverState(
         const spriteResp = await fetch(spriteUrl, spriteInit)
         if (spriteResp.ok) {
           const spriteBlob = await spriteResp.blob()
-          if (token !== hoverToken || isUnmounted) return null
+          if (!isActive()) return null
           if (spriteBlob.size > 0) {
             const spriteUrlObj = URL.createObjectURL(spriteBlob)
             const saved = spriteBlob.size <= STORYBOARD_CACHE_MAX_BYTES
@@ -2245,7 +2071,7 @@ async function loadVideoHoverState(
               : null
             storyboardSettled = true
             return {
-              file: f,
+              item: f,
               mode: 'storyboard',
               url: saved?.spriteUrl ?? spriteUrlObj,
               ownsUrl: !saved,
@@ -2279,7 +2105,7 @@ async function loadVideoHoverState(
   }
 
   return {
-    file: f,
+    item: f,
     mode: 'video-fallback',
     url: fileUrl(f.file_name),
     ownsUrl: false,
@@ -2296,206 +2122,62 @@ async function loadVideoHoverState(
   }
 }
 
-function showHover(f: PasteFile, e: MouseEvent) {
-  if (!supportsDesktopHover() || lastPointerType === 'touch' || isHoverBlocked()) return
-  scheduleHover(f, e.clientX, e.clientY)
-}
-
-function scheduleHover(f: PasteFile, clientX: number, clientY: number) {
-  if (!supportsDesktopHover() || lastPointerType === 'touch' || isHoverBlocked()) return
-  if (hoverTimer) {
-    clearTimeout(hoverTimer)
-    hoverTimer = null
-  }
-  stopHoverFrameCycle()
-  hoverAbortController?.abort()
-  hoverAbortController = null
-  hoverToken += 1
-  clearPreviewObjectUrl(hoverPreview.value)
-  hoverPreview.value = null
-
-  const kind = previewKind(f)
-  if (kind !== 'image' && kind !== 'video') return
-
-  const cachedDecrypted = historyStore.getCachedPreview(f.file_name)
-  if (isEncryptedFile(f) && !cachedDecrypted) {
-    if (!canInlinePreview(f) || f.file_size > HOVER_PREVIEW_MAX_BYTES) return
-  }
-
-  hoverClientX = clientX
-  hoverClientY = clientY
-  const token = ++hoverToken
-
-  hoverTimer = setTimeout(async () => {
-    hoverTimer = null
-    if (token !== hoverToken || isUnmounted || isHoverBlocked()) return
-
-    const coords = clampHoverCoords(hoverClientX, hoverClientY)
-    if (cachedDecrypted) {
-      hoverPreview.value = {
-        file: f,
-        mode: kind === 'image' ? 'image' : 'video-fallback',
-        url: URL.createObjectURL(cachedDecrypted.blob),
-        ownsUrl: true,
-        name: cachedDecrypted.metadata.name || previewName(f),
-        sizeLabel: formatBytes(f.file_size),
-        x: coords.x,
-        y: coords.y,
-        duration: null,
-        frameCount: 0,
-        frameIndex: 0,
-        frameWidth: 0,
-        frameHeight: 0,
-        timestamps: [],
-      }
-      return
+const {
+  hoverPreview,
+  frameViewportStyle: hoverFrameViewportStyle,
+  activeTimeLabel: hoverActiveTimeLabel,
+  showHover,
+  showHoverForFocus,
+  moveHover,
+  hideHover,
+  onLinkPointerEnter,
+  onLinkPointerMove,
+  onVideoMetadata: onHoverVideoMetadata,
+} = useHoverMediaPreview<PasteFile>({
+  getKind: (f) => {
+    const kind = previewKind(f)
+    return kind === 'image' || kind === 'video' ? kind : 'none'
+  },
+  getName: (f) => previewName(f),
+  getSizeLabel: (f) => formatBytes(f.file_size),
+  getLoadingLabel: (f) => (isEncryptedFile(f) ? 'Decrypting…' : 'Loading preview…'),
+  canSchedule: (f) => {
+    const cachedDecrypted = historyStore.getCachedPreview(f.file_name)
+    if (isEncryptedFile(f) && !cachedDecrypted) {
+      return canInlinePreview(f) && f.file_size <= HOVER_PREVIEW_MAX_BYTES
     }
-
-    if (kind === 'image') {
-      const cachedThumb = historyStore.getCachedHoverThumb(f.file_name)
-      if (cachedThumb) {
-        hoverPreview.value = {
-          file: f,
-          mode: 'image',
-          url: cachedThumb.url,
-          ownsUrl: false,
-          name: previewName(f),
-          sizeLabel: formatBytes(f.file_size),
-          x: coords.x,
-          y: coords.y,
-          duration: null,
-          frameCount: 1,
-          frameIndex: 0,
-          frameWidth: 0,
-          frameHeight: 0,
-          timestamps: [],
-        }
-        return
-      }
-    } else {
-      const cachedBoard = getFreshCachedStoryboard(f.file_name)
-      if (cachedBoard) {
-        if (cachedBoard.manifest.supported && cachedBoard.manifest.frame_count > 0 && cachedBoard.spriteUrl) {
-          hoverPreview.value = {
-            file: f,
-            mode: 'storyboard',
-            url: cachedBoard.spriteUrl,
-            ownsUrl: false,
-            name: previewName(f),
-            sizeLabel: formatBytes(f.file_size),
-            x: coords.x,
-            y: coords.y,
-            duration: cachedBoard.manifest.duration,
-            frameCount: cachedBoard.manifest.frame_count,
-            frameIndex: 0,
-            frameWidth: cachedBoard.manifest.frame_width,
-            frameHeight: cachedBoard.manifest.frame_height,
-            timestamps: cachedBoard.manifest.timestamps,
-          }
-          startHoverFrameCycle()
-        } else {
-          hoverPreview.value = {
-            file: f,
-            mode: 'video-fallback',
-            url: fileUrl(f.file_name),
-            ownsUrl: false,
-            name: previewName(f),
-            sizeLabel: formatBytes(f.file_size),
-            x: coords.x,
-            y: coords.y,
-            duration: null,
-            frameCount: 0,
-            frameIndex: 0,
-            frameWidth: 0,
-            frameHeight: 0,
-            timestamps: [],
-          }
-        }
-        return
-      }
+    return true
+  },
+  isBlocked: isHoverBlocked,
+  getCachedState: getCachedHistoryHoverState,
+  getCachedVideoPoster: (f, coords) => {
+    if (isEncryptedFile(f)) return null
+    const cachedVideoPoster = historyStore.getCachedHoverThumb(f.file_name)
+    if (!cachedVideoPoster) return null
+    return {
+      item: f,
+      mode: 'image',
+      url: cachedVideoPoster.url,
+      ownsUrl: false,
+      name: previewName(f),
+      sizeLabel: formatBytes(f.file_size),
+      x: coords.x,
+      y: coords.y,
+      duration: null,
+      frameCount: 1,
+      frameIndex: 0,
+      frameWidth: 0,
+      frameHeight: 0,
+      timestamps: [],
+      loadingStoryboard: true,
     }
-
-    const controller = new AbortController()
-    hoverAbortController = controller
-    const cachedVideoPoster = kind === 'video' && !isEncryptedFile(f) ? historyStore.getCachedHoverThumb(f.file_name) : undefined
-    hoverPreview.value = cachedVideoPoster
-      ? {
-          file: f,
-          mode: 'image',
-          url: cachedVideoPoster.url,
-          ownsUrl: false,
-          name: previewName(f),
-          sizeLabel: formatBytes(f.file_size),
-          x: coords.x,
-          y: coords.y,
-          duration: null,
-          frameCount: 1,
-          frameIndex: 0,
-          frameWidth: 0,
-          frameHeight: 0,
-          timestamps: [],
-          loadingStoryboard: true,
-        }
-      : {
-          file: f,
-          mode: 'loading',
-          url: '',
-          ownsUrl: false,
-          name: previewName(f),
-          sizeLabel: formatBytes(f.file_size),
-          x: coords.x,
-          y: coords.y,
-          duration: null,
-          frameCount: 0,
-          frameIndex: 0,
-          frameWidth: 0,
-          frameHeight: 0,
-          timestamps: [],
-        }
-
-    const applyHoverState = (next: HoverPreviewState) => {
-      if (token !== hoverToken || isUnmounted || isHoverBlocked()) {
-        clearPreviewObjectUrl(next)
-        return
-      }
-      applyHoverCoords(next)
-      clearPreviewObjectUrl(hoverPreview.value)
-      hoverPreview.value = next
-      if (next.mode === 'storyboard' && next.frameCount > 1) {
-        startHoverFrameCycle()
-      }
-    }
-
-    try {
-      const next = kind === 'image'
-        ? await loadImageHoverState(f, token, coords, controller.signal)
-        : await loadVideoHoverState(f, token, coords, controller.signal, applyHoverState)
-      if (!next) return
-      applyHoverState(next)
-    } catch (err) {
-      if (isAbortError(err)) return
-      if (token === hoverToken) {
-        clearPreviewObjectUrl(hoverPreview.value)
-        hoverPreview.value = null
-      }
-    } finally {
-      if (hoverAbortController === controller) hoverAbortController = null
-    }
-  }, HOVER_DEBOUNCE_MS)
-}
-
-function hideHover() {
-  if (hoverTimer) {
-    clearTimeout(hoverTimer)
-    hoverTimer = null
-  }
-  stopHoverFrameCycle()
-  hoverAbortController?.abort()
-  hoverAbortController = null
-  hoverToken += 1
-  clearPreviewObjectUrl(hoverPreview.value)
-  hoverPreview.value = null
-}
+  },
+  loadState: (ctx: HoverLoadContext<PasteFile>) => (
+    ctx.kind === 'image'
+      ? loadImageHoverState(ctx.item, ctx.isActive, ctx.coords, ctx.signal)
+      : loadVideoHoverState(ctx.item, ctx.isActive, ctx.coords, ctx.signal, ctx.onPosterReady)
+  ),
+})
 
 async function openPreview(f: PasteFile) {
   hideHover()
@@ -2653,8 +2335,8 @@ useShortcuts(() => [
 
 watch(filtered, (nextFiles) => {
   if (!hoverPreview.value) return
-  const stillVisible = nextFiles.some((item) => item.file_name === hoverPreview.value?.file.file_name)
-    || pinnedFiltered.value.some((item) => item.file_name === hoverPreview.value?.file.file_name)
+  const stillVisible = nextFiles.some((item) => item.file_name === hoverPreview.value?.item.file_name)
+    || pinnedFiltered.value.some((item) => item.file_name === hoverPreview.value?.item.file_name)
   if (!stillVisible) hideHover()
 })
 
@@ -2868,9 +2550,6 @@ onMounted(async () => {
   compactFileNamesMediaQuery = window.matchMedia('(max-width: 820px)')
   compactFileNames.value = compactFileNamesMediaQuery.matches
   compactFileNamesMediaQuery.addEventListener('change', onCompactNamesMediaChange)
-  window.addEventListener('blur', hideHover)
-  window.addEventListener('scroll', hideHover, true)
-  window.addEventListener('keydown', onHistoryWindowKeydown)
   window.addEventListener('resize', onWindowResize)
   window.addEventListener('wheel', closeMenusOnUserScroll, { passive: true, capture: true })
   window.addEventListener('touchmove', closeMenusOnUserScroll, { passive: true, capture: true })
@@ -2889,9 +2568,6 @@ onBeforeUnmount(() => {
   hideHover()
   compactFileNamesMediaQuery?.removeEventListener('change', onCompactNamesMediaChange)
   compactFileNamesMediaQuery = null
-  window.removeEventListener('blur', hideHover)
-  window.removeEventListener('scroll', hideHover, true)
-  window.removeEventListener('keydown', onHistoryWindowKeydown)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('wheel', closeMenusOnUserScroll, { capture: true })
   window.removeEventListener('touchmove', closeMenusOnUserScroll, { capture: true })
@@ -2902,7 +2578,6 @@ onBeforeUnmount(() => {
   closeHistorySocket()
   clearRefreshTimer()
   clearPreviewObjectUrl(preview.value)
-  clearPreviewObjectUrl(hoverPreview.value)
   if (copiedFileTimer) clearTimeout(copiedFileTimer)
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
 })
@@ -3388,86 +3063,12 @@ onBeforeUnmount(() => {
       </Transition>
     </Teleport>
 
-    <div
-      v-if="hoverPreview"
-      class="hover-preview"
-      :data-hover-mode="hoverPreview.mode"
-      :data-frame-index="hoverPreview.frameIndex"
-      :data-frame-count="hoverPreview.frameCount"
-      :data-storyboard-loading="hoverPreview.loadingStoryboard ? 'true' : undefined"
-      :style="{ left: `${hoverPreview.x}px`, top: `${hoverPreview.y}px` }"
-    >
-      <div class="hover-stage">
-        <div v-if="hoverPreview.mode === 'loading'" class="hover-loading">
-          <span class="loading-spinner" aria-hidden="true"></span>
-          <span>{{ isEncryptedFile(hoverPreview.file) ? 'Decrypting…' : 'Loading preview…' }}</span>
-        </div>
-        <div
-          v-else-if="hoverPreview.mode === 'storyboard'"
-          class="hover-storyboard-viewport"
-          :style="hoverFrameViewportStyle"
-        >
-          <img
-            class="hover-storyboard-sprite"
-            :src="hoverPreview.url"
-            :alt="hoverPreview.name"
-            :style="{
-              width: `${hoverPreview.frameCount * 100}%`,
-              transform: `translate3d(-${(hoverPreview.frameIndex / hoverPreview.frameCount) * 100}%, 0, 0)`,
-            }"
-          />
-        </div>
-        <img
-          v-else-if="hoverPreview.mode === 'image'"
-          class="hover-single-media"
-          :src="hoverPreview.url"
-          :alt="hoverPreview.name"
-        />
-        <video
-          v-else
-          ref="hoverVideoRef"
-          class="hover-single-media"
-          :src="hoverPreview.url"
-          muted
-          playsinline
-          preload="metadata"
-          @loadedmetadata="onHoverVideoMetadata"
-        />
-        <span
-          v-if="hoverPreview.loadingStoryboard"
-          class="hover-storyboard-shimmer"
-          aria-hidden="true"
-        ></span>
-        <div
-          v-if="hoverPreview.mode !== 'loading' && hoverPreview.frameCount > 1"
-          class="hover-progress-overlay"
-          aria-hidden="true"
-        >
-          <span v-if="hoverActiveTimeLabel" class="hover-time-badge">{{ hoverActiveTimeLabel }}</span>
-          <div class="hover-progress-track">
-            <span
-              v-for="idx in hoverPreview.frameCount"
-              :key="idx"
-              class="hover-progress-segment"
-              :class="{
-                active: idx - 1 === hoverPreview.frameIndex,
-                passed: idx - 1 < hoverPreview.frameIndex,
-              }"
-            ></span>
-          </div>
-        </div>
-      </div>
-      <div class="hover-footer">
-        <div class="hover-name">{{ hoverPreview.name }}</div>
-        <div class="hover-meta">
-          <span>{{ hoverPreview.sizeLabel }}</span>
-          <template v-if="hoverPreview.duration != null">
-            <span aria-hidden="true">·</span>
-            <span>{{ formatMediaTime(hoverPreview.duration) }}</span>
-          </template>
-        </div>
-      </div>
-    </div>
+    <HoverPreviewCard
+      :preview="hoverPreview"
+      :frame-viewport-style="hoverFrameViewportStyle"
+      :active-time-label="hoverActiveTimeLabel"
+      @video-metadata="onHoverVideoMetadata"
+    />
 
     <FilePreview
       v-if="preview"
@@ -4484,175 +4085,6 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-}
-
-.hover-preview {
-  position: fixed;
-  z-index: 300;
-  width: 264px;
-  max-width: calc(100vw - 24px);
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-md);
-  background: var(--bg1);
-  padding: 7px;
-  pointer-events: none;
-  box-shadow: var(--shadow-lg);
-}
-
-.hover-stage {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 248px;
-  height: 148px;
-  overflow: hidden;
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-}
-
-.hover-single-media {
-  display: block;
-  width: 100%;
-  height: 100%;
-  max-width: 100%;
-  max-height: 148px;
-  object-fit: contain;
-}
-
-.hover-storyboard-viewport {
-  position: relative;
-  overflow: hidden;
-  border-radius: calc(var(--radius-sm) - 2px);
-  background: var(--bg);
-}
-
-.hover-storyboard-sprite {
-  display: block;
-  height: 100%;
-  max-width: none;
-  object-fit: fill;
-  will-change: transform;
-}
-
-.hover-progress-overlay {
-  position: absolute;
-  right: 6px;
-  bottom: 6px;
-  left: 6px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-  pointer-events: none;
-}
-
-.hover-time-badge {
-  padding: 1px 6px;
-  border-radius: var(--radius-xs);
-  background: rgba(15, 13, 12, 0.78);
-  color: #f5f2ed;
-  font-size: 10px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.35;
-}
-
-.hover-progress-track {
-  display: flex;
-  width: 100%;
-  gap: 3px;
-}
-
-.hover-progress-segment {
-  flex: 1 1 0;
-  height: 3px;
-  border-radius: var(--radius-full);
-  background: rgba(255, 255, 255, 0.28);
-  transition: background 120ms var(--ease-out);
-}
-
-.hover-progress-segment.passed {
-  background: rgba(255, 255, 255, 0.65);
-}
-
-.hover-progress-segment.active {
-  background: var(--accent);
-}
-
-.hover-loading {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
-  width: 100%;
-  height: 100%;
-  color: var(--text2);
-  font-size: var(--fs-xs);
-}
-
-.loading-spinner {
-  width: 12px;
-  height: 12px;
-  border-radius: var(--radius-full);
-  border: 2px solid var(--border2);
-  border-top-color: var(--text2);
-  animation: spin 0.8s linear infinite;
-}
-
-.hover-storyboard-shimmer {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  height: 2px;
-  background: linear-gradient(90deg, transparent, var(--accent), transparent);
-  background-size: 60% 100%;
-  background-repeat: no-repeat;
-  animation: hover-shimmer-slide 1.1s var(--ease-out) infinite;
-  pointer-events: none;
-}
-
-@keyframes hover-shimmer-slide {
-  from { background-position: -60% 0; }
-  to { background-position: 160% 0; }
-}
-
-.hover-footer {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
-  margin-top: 7px;
-  padding: 0 2px 1px;
-}
-
-.hover-name {
-  min-width: 0;
-  flex: 1 1 auto;
-  overflow: hidden;
-  color: var(--text);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.hover-meta {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--text3);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-@media (hover: none) and (any-hover: none) {
-  .hover-preview {
-    display: none;
-  }
 }
 
 @media (max-width: 820px) {

@@ -5,7 +5,7 @@ import {
   authChangePassword,
   authLogoutAllDevices,
   authLogout,
-  authMe,
+  getSessionMe,
   getAuthUsername,
   isAuthAdmin,
 } from '../lib/api'
@@ -139,7 +139,7 @@ async function confirmLogoutAction() {
 
 onMounted(async () => {
   try {
-    const me = (await authMe()) as { created_at?: number }
+    const me = (await getSessionMe()) as { created_at?: number } | null
     if (me?.created_at) {
       memberSince.value = new Date(me.created_at * 1000).toLocaleDateString(undefined, {
         year: 'numeric',

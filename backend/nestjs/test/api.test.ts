@@ -32,7 +32,12 @@ process.env.PASSKEYS_ENABLED = '0'
 const { createApp } = await import('../src/main.js')
 const { ApiController } = await import('../src/api.controller.js')
 const { AuthService } = await import('../src/auth.service.js')
+const { DatabaseService } = await import('../src/database.service.js')
+const { SettingsService } = await import('../src/settings.service.js')
 const { StorageService } = await import('../src/storage.service.js')
+const { WebhookService } = await import('../src/webhook.service.js')
+const { backfillUploadsFromDisk } = await import('../src/uploads-backfill.js')
+const { isEncryptedSecret, decryptSecret } = await import('../src/crypto.js')
 const { saveRemoteBody } = await import('../src/temp-files.js')
 const { app, config } = await createApp()
 await app.listen(0, '127.0.0.1')
@@ -163,22 +168,40 @@ describe('NestJS API compatibility', { concurrency: false }, () => {
     assert.equal(me.response.status, 200)
     assert.equal(me.json.is_admin, true)
     assert.equal(me.json.avatar_color, null)
-    assert.equal(me.json.avatar_image, null)
+    assert.equal(me.json.avatar_url, null)
+    assert.equal('avatar_image' in me.json, false)
+    const meEtag = me.response.headers.get('etag') ?? ''
+    assert.ok(meEtag)
+    assert.equal((await request('/auth/me', { headers: { Authorization: `Bearer ${jwt}`, 'If-None-Match': meEtag } })).response.status, 304)
 
-    // Avatar is stored server-side per-account so it follows the user across devices.
+    // Avatar is stored server-side as a binary BLOB and served via a signed cacheable endpoint.
+    const avatarPngBytes = Buffer.from('iVBORw0KGgo=', 'base64')
     const avatarUpdate = await request('/auth/me/avatar', { method: 'PUT', headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ color: '#1d4ed8', image: 'data:image/png;base64,iVBORw0KGgo=' }) })
     assert.equal(avatarUpdate.response.status, 200)
     assert.equal(avatarUpdate.json.avatar_color, '#1d4ed8')
-    assert.equal(avatarUpdate.json.avatar_image, 'data:image/png;base64,iVBORw0KGgo=')
+    assert.match(avatarUpdate.json.avatar_url ?? '', /^\/auth\/avatar\/\d+\?v=[^&]+&sig=[^&]+$/)
+    assert.equal('avatar_image' in avatarUpdate.json, false)
+    const avatarBin = await fetch(base + avatarUpdate.json.avatar_url, { headers: { Connection: 'close' } })
+    assert.equal(avatarBin.status, 200)
+    assert.equal(avatarBin.headers.get('content-type'), 'image/png')
+    assert.equal(avatarBin.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+    assert.match(avatarBin.headers.get('cache-control') ?? '', /immutable/)
+    const avatarEtag = avatarBin.headers.get('etag') ?? ''
+    assert.ok(avatarEtag)
+    assert.deepEqual(Buffer.from(await avatarBin.arrayBuffer()), avatarPngBytes)
+    const avatar304 = await fetch(base + avatarUpdate.json.avatar_url, { headers: { 'If-None-Match': avatarEtag, Connection: 'close' } })
+    assert.equal(avatar304.status, 304)
+    const avatarBadSig = await fetch(base + avatarUpdate.json.avatar_url.slice(0, -2) + '00', { headers: { Connection: 'close' } })
+    assert.equal(avatarBadSig.status, 403)
     const avatarMe = await request('/auth/me', { headers: { Authorization: `Bearer ${jwt}` } })
     assert.equal(avatarMe.json.avatar_color, '#1d4ed8')
-    assert.equal(avatarMe.json.avatar_image, 'data:image/png;base64,iVBORw0KGgo=')
+    assert.equal(avatarMe.json.avatar_url, avatarUpdate.json.avatar_url)
     const badAvatar = await request('/auth/me/avatar', { method: 'PUT', headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ color: '#zzz', image: 'not-a-data-url' }) })
     assert.equal(badAvatar.response.status, 400)
     // Clearing the image is allowed (falls back to initials).
     const clearAvatar = await request('/auth/me/avatar', { method: 'PUT', headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ color: '#1d4ed8', image: null }) })
     assert.equal(clearAvatar.response.status, 200)
-    assert.equal(clearAvatar.json.avatar_image, null)
+    assert.equal(clearAvatar.json.avatar_url, null)
     const owner = await request('/token-owner', { headers: { Authorization: `Basic ${pasteToken}` } })
     assert.equal(owner.response.status, 200)
     assert.equal(owner.json.username, 'admin')
@@ -421,6 +444,10 @@ describe('NestJS API compatibility', { concurrency: false }, () => {
     assert.equal(secret.response.status, 200)
     assert.equal(secret.json.turnstile_secret_key, undefined)
     assert.equal(secret.json.turnstile_secret_configured, 'true')
+    const rawTurnstile = app.get(DatabaseService).get<{ value: string }>("SELECT value FROM admin_settings WHERE key='turnstile_secret_key'")?.value ?? ''
+    assert.equal(isEncryptedSecret(rawTurnstile), true, 'turnstile_secret_key must be encrypted at rest in SQLite')
+    assert.equal(rawTurnstile.includes('super-secret'), false)
+    assert.equal(decryptSecret(app.get(DatabaseService).secretKey, rawTurnstile), 'super-secret')
 
     const invalidWebhook = await request('/auth/admin/webhooks', { method: 'POST', headers: { Authorization: `Bearer ${adminJwt}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ url: 'http://127.0.0.1:8080/hook', events: ['file.uploaded'] }) })
     assert.equal(invalidWebhook.response.status, 400)
@@ -483,14 +510,27 @@ describe('NestJS API compatibility', { concurrency: false }, () => {
     assert.equal(saved.json.accent_color, '#4ade80')
     assert.equal(saved.json.logo_type, 'preset')
     assert.equal(saved.json.logo_preset, 'zap')
-    assert.equal(saved.json.branding_logo, tiny)
+    assert.equal('branding_logo' in saved.json, false)
+    assert.match(saved.json.branding_logo_url ?? '', /^\/auth\/admin\/branding-logo\?v=/)
 
     const pub = await request('/auth/admin/public-settings')
     assert.equal(pub.response.status, 200)
     assert.equal(pub.json.accent_color, '#4ade80')
     assert.equal(pub.json.logo_type, 'preset')
     assert.equal(pub.json.logo_preset, 'zap')
-    assert.equal(pub.json.branding_logo, tiny)
+    assert.equal('branding_logo' in pub.json, false)
+    assert.equal(pub.json.branding_logo_url, saved.json.branding_logo_url)
+
+    const logoRes = await fetch(base + pub.json.branding_logo_url, { headers: { Connection: 'close' } })
+    assert.equal(logoRes.status, 200)
+    assert.equal(logoRes.headers.get('content-type'), 'image/png')
+    assert.equal(logoRes.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+    assert.match(logoRes.headers.get('cache-control') ?? '', /immutable/)
+    const logoEtag = logoRes.headers.get('etag') ?? ''
+    assert.ok(logoEtag)
+    assert.deepEqual(Buffer.from(await logoRes.arrayBuffer()), Buffer.from('logo-bytes'))
+    const logo304 = await fetch(base + pub.json.branding_logo_url, { headers: { 'If-None-Match': logoEtag, Connection: 'close' } })
+    assert.equal(logo304.status, 304)
     // The resolved branding must be exposed as headers for server-side SPA injection.
     assert.equal(pub.response.headers.get('x-branding-title'), 'yaemipaste')
     assert.equal(pub.response.headers.get('x-branding-accent'), '#4ade80')
@@ -1051,24 +1091,31 @@ describe('large file handling', { concurrency: false }, () => {
     } finally { rmSync(join(tempDir, 'hidden.txt')) }
   })
 
-  test('refuses dot paths on the admin content route', async () => {
+  test('refuses dot paths on the admin content route and avoids creating legacy sidecar files', async () => {
     const form = new FormData()
     form.append('meta', JSON.stringify({ uploader: 'dot-owner' }))
     form.append('file', new Blob(['sidecar']), 'dot-source.txt')
     assert.equal((await request('/', { method: 'POST', body: form })).response.status, 200)
-    assert.equal(readdirSync(join(uploads, '.rpmeta')).includes('dot-source.txt.json'), true)
+    assert.equal(existsSync(join(uploads, '.rpmeta')), false)
     assert.equal((await request('/pins', { method: 'PUT', headers: { Authorization: pasteToken, 'Content-Type': 'application/json' }, body: JSON.stringify({ pins: ['x'] }) })).response.status, 200)
     const tokenDirectory = Buffer.from(pasteToken).toString('base64url')
-    for (const path of ['.rpmeta/dot-source.txt.json', `${tokenDirectory}/.pins.json`, `${tokenDirectory}/.rpmeta/none.json`]) {
-      assert.equal((await request(`/auth/admin/uploads/content?path=${encodeURIComponent(path)}`, { headers: authHeader() })).response.status, 404, path)
+    assert.equal(existsSync(join(uploads, tokenDirectory, '.pins.json')), false)
+    fs.mkdirSync(join(uploads, '.rpmeta'), { recursive: true })
+    writeFileSync(join(uploads, '.rpmeta', 'dot-source.txt.json'), '{}')
+    try {
+      for (const path of ['.rpmeta/dot-source.txt.json', `${tokenDirectory}/.pins.json`, `${tokenDirectory}/.rpmeta/none.json`]) {
+        assert.equal((await request(`/auth/admin/uploads/content?path=${encodeURIComponent(path)}`, { headers: authHeader() })).response.status, 404, path)
+      }
+      assert.equal((await request('/auth/admin/uploads/content?path=dot-source.txt', { headers: authHeader() })).response.status, 200)
+      assert.equal((await request('/auth/admin/uploads/content?path=../users.db', { headers: authHeader() })).response.status, 400)
+    } finally {
+      rmSync(join(uploads, '.rpmeta'), { recursive: true, force: true })
     }
-    assert.equal((await request('/auth/admin/uploads/content?path=dot-source.txt', { headers: authHeader() })).response.status, 200)
-    assert.equal((await request('/auth/admin/uploads/content?path=../users.db', { headers: authHeader() })).response.status, 400)
   })
 
   test('clears temp leftovers at startup', () => {
     writeFileSync(join(tempDir, 'leftover'), 'stale')
-    new StorageService(config, app.get(AuthService)).onModuleDestroy()
+    new StorageService(config, app.get(AuthService), app.get(SettingsService), app.get(DatabaseService)).onModuleDestroy()
     assert.deepEqual(tempFiles(), [])
   })
 
@@ -1089,10 +1136,16 @@ describe('large file handling', { concurrency: false }, () => {
 
   test('skips unequal sizes and hashes large stored files without reading them whole', async () => {
     const storage = app.get(StorageService)
+    const dbService = app.get(DatabaseService)
     const metadata = { keep_file_name: false, original_name: '', uploader: '', source: '' }
     const sparse = join(uploads, 'sparse-stored.bin')
     closeSync(openSync(sparse, 'w'))
     truncateSync(sparse, 2 ** 31)
+    dbService.run(
+      `INSERT INTO uploads (user_id, owner_scope, file_name, storage_key, kind, size_bytes, mime_type, created_at)
+       VALUES (NULL, 'anon', 'sparse-stored.bin', 'sparse-stored.bin', 'file', ?, 'application/octet-stream', ?)`,
+      [2 ** 31, Date.now()],
+    )
     const incoming = join(tempDir, 'sparse-incoming')
     closeSync(openSync(incoming, 'w'))
     truncateSync(incoming, 2 ** 31)
@@ -1105,6 +1158,7 @@ describe('large file handling', { concurrency: false }, () => {
       assert.equal(duplicate.size, 2 ** 31)
     } finally {
       config.value.duplicateFiles = true
+      dbService.run("DELETE FROM uploads WHERE storage_key = 'sparse-stored.bin'")
       rmSync(sparse)
       rmSync(incoming)
     }
@@ -1148,11 +1202,11 @@ describe('large file handling', { concurrency: false }, () => {
   })
 
   test('hashes for file.uploaded only when subscribed and survives hash failures', async () => {
-    const auth = app.get(AuthService)
+    const webhooks = app.get(WebhookService)
     const dispatched: Array<Record<string, unknown>> = []
     const hashes = () => dispatched.map(payload => payload.sha256)
-    const dispatch = auth.dispatchWebhook
-    auth.dispatchWebhook = (_event, payload) => { dispatched.push(payload) }
+    const dispatch = webhooks.dispatchWebhook
+    webhooks.dispatchWebhook = (_event, payload) => { dispatched.push(payload) }
     try {
       assert.equal((await uploadParts([['file', 'no hook', 'hook-none.txt']])).response.status, 200)
       await new Promise(resolve => setTimeout(resolve, 50))
@@ -1166,7 +1220,7 @@ describe('large file handling', { concurrency: false }, () => {
       await waitFor(() => dispatched.length === 2, 'the failed hash dispatch')
       assert.equal(hashes()[1], null)
       await request(`/auth/admin/webhooks/${hook.json.id}`, { method: 'DELETE', headers: authHeader() })
-    } finally { auth.dispatchWebhook = dispatch }
+    } finally { webhooks.dispatchWebhook = dispatch }
   })
 
   test('streams admin content with Range support', async () => {
@@ -1311,7 +1365,7 @@ describe('security & caching hardening', { concurrency: false }, () => {
     assert.equal((await request('/auth/admin/users/invitee', { method: 'PATCH', headers: authHeader(), body: JSON.stringify({ suspended: false }) })).response.status, 200)
   })
 
-  test('migrates existing files when rotating user upload token', async () => {
+  test('rotates user upload token without moving blobs on disk and preserves ownership via uploads table', async () => {
     const login = await request('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'invitee', password: 'secret123' }) })
     const oldToken = login.json.paste_token as string
     const oldDir = join(uploads, Buffer.from(oldToken).toString('base64url'))
@@ -1320,10 +1374,9 @@ describe('security & caching hardening', { concurrency: false }, () => {
     const rotated = await request('/auth/admin/users/invitee/token', { method: 'POST', headers: authHeader(), body: '{}' })
     assert.equal(rotated.response.status, 200)
     const newToken = rotated.json.upload_token as string
-    const newDir = join(uploads, Buffer.from(newToken).toString('base64url'))
 
-    assert.equal(existsSync(oldDir), false)
-    assert.equal(existsSync(join(newDir, 'spoof-check.txt')), true)
+    // DB-only rotation keeps the existing blob untouched in its original canonical storage_key.
+    assert.equal(existsSync(join(oldDir, 'spoof-check.txt')), true)
 
     const rawAfterRotate = await request('/spoof-check.txt?raw=1', { headers: { Authorization: newToken } })
     assert.equal(rawAfterRotate.response.status, 200)
@@ -1676,5 +1729,170 @@ describe('security & caching hardening', { concurrency: false }, () => {
     assert.equal(rangeFetch.response.status, 206)
     assert.equal(rangeFetch.response.headers.get('accept-ranges'), 'bytes')
     assert.equal(rangeFetch.text, 'RPENC2\n')
+  })
+
+  test('removes legacy auth aliases, skips dashboard view audits, supports paginated uploads and ETag/304 + 256B compression', async () => {
+    assert.equal((await request('/auth/change-password', { method: 'POST', headers: authHeader(), body: '{}' })).response.status, 404)
+    assert.equal((await request('/auth/sessions/logout-all', { method: 'POST', headers: authHeader() })).response.status, 404)
+
+    const dbSvc = app.get(DatabaseService)
+    const beforeDashViews = Number(dbSvc.get<{ c: number }>("SELECT COUNT(*) AS c FROM audit_log WHERE action='admin.dashboard.view'")?.c ?? 0)
+    const dash = await request('/auth/admin/dashboard', { headers: authHeader() })
+    assert.equal(dash.response.status, 200)
+    assert.equal('users' in dash.json, false, 'lean dashboard must omit duplicate users array')
+    assert.equal('warnings' in dash.json, false, 'lean dashboard must omit empty warnings array')
+    const afterDashViews = Number(dbSvc.get<{ c: number }>("SELECT COUNT(*) AS c FROM audit_log WHERE action='admin.dashboard.view'")?.c ?? 0)
+    assert.equal(beforeDashViews, 0)
+    assert.equal(afterDashViews, 0)
+
+    for (const ep of ['/auth/admin/dashboard', '/auth/admin/users', '/auth/admin/settings', '/auth/admin/webhooks', '/auth/admin/audit', '/auth/admin/uploads?page=1&page_size=2']) {
+      const r1 = await request(ep, { headers: authHeader() })
+      assert.equal(r1.response.status, 200, ep)
+      const etag = r1.response.headers.get('etag') ?? ''
+      assert.ok(etag, `missing ETag for ${ep}`)
+      const r2 = await request(ep, { headers: { ...authHeader(), 'If-None-Match': etag } })
+      assert.equal(r2.response.status, 304, `expected 304 for ${ep}`)
+    }
+
+    const pageRes = await request('/auth/admin/uploads?page=1&page_size=2', { headers: authHeader() })
+    assert.equal(pageRes.response.status, 200)
+    assert.equal(Array.isArray(pageRes.json.items), true)
+    assert.ok(pageRes.json.items.length <= 2)
+    assert.ok(pageRes.json.total >= 2)
+    assert.equal(Array.isArray(pageRes.json.owners), true)
+    assert.equal(pageRes.json.page, 1)
+    assert.equal(pageRes.json.page_size, 2)
+
+    const hooksCompressed = await new Promise<{ status?: number; encoding?: string; rawLen: number }>((resolve, reject) => {
+      httpRequest(`${base}/auth/admin/webhooks`, {
+        headers: { ...authHeader(), 'Accept-Encoding': 'br', Connection: 'close' },
+      }, incoming => {
+        const chunks: Buffer[] = []
+        incoming.on('data', c => chunks.push(c))
+        incoming.on('end', () => resolve({ status: incoming.statusCode, encoding: String(incoming.headers['content-encoding'] ?? ''), rawLen: Buffer.concat(chunks).length }))
+      }).on('error', reject).end()
+    })
+    assert.equal(hooksCompressed.status, 200)
+    assert.ok(hooksCompressed.rawLen > 0)
+
+    const pinsRes = await request('/pins', { headers: { Authorization: pasteToken } })
+    assert.equal(pinsRes.response.status, 200)
+    const pinsEtag = pinsRes.response.headers.get('etag') ?? ''
+    assert.ok(pinsEtag)
+    assert.equal((await request('/pins', { headers: { Authorization: pasteToken, 'If-None-Match': pinsEtag } })).response.status, 304)
+  })
+
+  test('migrates synthetic legacy v0 SQLite DB + disk sidecars cleanly and idempotently to v1', async () => {
+    const { DatabaseSync } = await import('node:sqlite')
+    const migDir = mkdtempSync(join(tmpdir(), 'yp-mig-v0-'))
+    const migUploads = join(migDir, 'uploads')
+    const migDbPath = join(migDir, 'users.db')
+    const prevDbPath = process.env.DB_PATH
+    try {
+      const userTok = 'legacy-user-token-0123456789abcdef'
+      const userDirName = Buffer.from(userTok).toString('base64url')
+      const userDir = join(migUploads, userDirName)
+      const metaDir = join(userDir, '.rpmeta')
+      const rootMetaDir = join(migUploads, '.rpmeta')
+      fs.mkdirSync(metaDir, { recursive: true })
+      fs.mkdirSync(rootMetaDir, { recursive: true })
+      const futureMs = Date.now() + 86_400_000
+      writeFileSync(join(userDir, `abc123.txt.${futureMs}`), 'legacy file body')
+      writeFileSync(join(metaDir, `abc123.txt.${futureMs}.json`), JSON.stringify({ display_name: 'notes.txt', uploader: 'legacyuser', source: 'ShareX', password_salt: '0123456789abcdefghijkl' }))
+      writeFileSync(join(metaDir, 'orphan.txt.json'), JSON.stringify({ uploader: 'legacyuser' }))
+      writeFileSync(join(userDir, '.pins.json'), JSON.stringify(['abc123.txt']))
+      writeFileSync(join(migUploads, 'anon.txt'), 'anon body')
+      writeFileSync(join(rootMetaDir, 'anon.txt.json'), JSON.stringify({ uploader: 'Anonymous' }))
+
+      const legacy = new DatabaseSync(migDbPath)
+      const now = Math.floor(Date.now() / 1000)
+      legacy.exec(`
+        CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, token TEXT UNIQUE NOT NULL, created_at INTEGER NOT NULL, passkey_user_uuid TEXT, passkey_reg_state TEXT, passkey_auth_state TEXT, is_admin INTEGER NOT NULL DEFAULT 0, suspended_at INTEGER, suspended_reason TEXT, session_revoked_at INTEGER, session_version INTEGER NOT NULL DEFAULT 0, avatar_color TEXT, avatar_image TEXT);
+        CREATE TABLE passkeys (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, credential_id TEXT UNIQUE NOT NULL, public_key BLOB NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0, transports TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER, passkey_data TEXT, name TEXT, FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE);
+        CREATE TABLE registration_tokens (token TEXT PRIMARY KEY, label TEXT, created_at INTEGER NOT NULL, expires_at INTEGER, revoked_at INTEGER);
+        CREATE TABLE revoked_tokens (token TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL);
+        CREATE TABLE admin_claims (id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, used_at INTEGER);
+        CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, actor TEXT, action TEXT NOT NULL, target TEXT, status TEXT NOT NULL, reason TEXT);
+        CREATE TABLE admin_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT);
+        CREATE TABLE webhooks (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, events TEXT NOT NULL, secret_hash TEXT, secret_preview TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT, secret_enc TEXT);
+        CREATE TABLE webhook_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, webhook_id INTEGER, event TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, status_code INTEGER, error TEXT, created_at INTEGER NOT NULL, delivered_at INTEGER, dismissed_at INTEGER, FOREIGN KEY(webhook_id) REFERENCES webhooks(id) ON DELETE SET NULL);
+      `)
+      legacy.prepare('INSERT INTO users (username,password,token,created_at,is_admin,session_revoked_at,session_version,avatar_color,avatar_image) VALUES (?,?,?,?,?,?,?,?,?)')
+        .run('legacyuser', '$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234', userTok, now, 1, now, 2, '#1d4ed8', 'data:image/png;base64,iVBORw0KGgo=')
+      legacy.prepare('INSERT INTO passkeys (user_id,credential_id,public_key,sign_count,transports,created_at,passkey_data,name) VALUES (?,?,?,?,?,?,?,?)')
+        .run(1, 'cred-1', Buffer.from('pk-bytes'), 8, 'internal', now, JSON.stringify({ id: 'cred-1', publicKey: Buffer.from('pk-bytes').toString('base64url'), counter: 3 }), 'Phone')
+      legacy.prepare('INSERT INTO registration_tokens (token,label,created_at,revoked_at) VALUES (?,?,?,?)').run('reg-revoked', 'old', now, now)
+      legacy.prepare('INSERT INTO revoked_tokens (token,revoked_at) VALUES (?,?)').run('tok-revoked-only', now)
+      legacy.prepare('INSERT INTO admin_claims (token_hash,created_at,expires_at,used_at) VALUES (?,?,?,?)').run('sha256:abc', now, now + 100, now)
+      legacy.prepare('INSERT INTO audit_log (created_at,actor,action,target,status) VALUES (?,?,?,?,?)').run(now, 'legacyuser', 'admin.dashboard.view', null, 'success')
+      legacy.prepare('INSERT INTO audit_log (created_at,actor,action,target,status) VALUES (?,?,?,?,?)').run(now, 'legacyuser', 'admin.login', null, 'success')
+      legacy.prepare('INSERT INTO admin_settings (key,value,updated_at,updated_by) VALUES (?,?,?,?)').run('storage_warning_bytes', '0', now, 'legacyuser')
+      legacy.prepare('INSERT INTO admin_settings (key,value,updated_at,updated_by) VALUES (?,?,?,?)').run('turnstile_secret_key', 'legacy-plain-secret', now, 'legacyuser')
+      legacy.prepare('INSERT INTO webhooks (url,events,secret_hash,secret_preview,enabled,created_at,updated_at,updated_by) VALUES (?,?,?,?,?,?,?,?)')
+        .run('https://example.com/wh', 'file.uploaded', '$2b$12$hash', 'sec…1234', 1, now, now, 'legacyuser')
+      legacy.prepare('INSERT INTO webhook_deliveries (webhook_id,event,payload,status,status_code,created_at,delivered_at) VALUES (?,?,?,?,?,?,?)')
+        .run(1, 'file.uploaded', '{"big":"payload"}', 'delivered', 200, now, now)
+      legacy.close()
+
+      process.env.DB_PATH = migDbPath
+      const migratedDb = new DatabaseService(config)
+      try {
+        assert.equal(migratedDb.userVersion(), 1)
+        const tables = migratedDb.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map(r => r.name)
+        assert.deepEqual(tables, ['admin_settings', 'audit_log', 'passkeys', 'tokens', 'uploads', 'users', 'webhook_deliveries', 'webhooks'])
+
+        assert.deepEqual(migratedDb.query('PRAGMA foreign_key_check'), [])
+        assert.equal(migratedDb.get<{ c: string }>('PRAGMA integrity_check')?.c ?? (migratedDb.get('PRAGMA integrity_check') as any)?.integrity_check, 'ok')
+
+        const u = migratedDb.get<any>('SELECT * FROM users WHERE username=?', ['legacyuser'])
+        assert.equal('passkey_user_uuid' in u, false)
+        assert.equal('session_revoked_at' in u, false)
+        assert.equal('passkey_reg_state' in u, false)
+        assert.equal('passkey_auth_state' in u, false)
+        assert.equal(u.avatar_mime, 'image/png')
+        assert.ok(u.avatar_blob && u.avatar_hash)
+
+        const pk = migratedDb.get<any>('SELECT * FROM passkeys WHERE id=1')
+        assert.equal('passkey_data' in pk, false)
+        assert.equal(pk.sign_count, 8)
+
+        const wh = migratedDb.get<any>('SELECT * FROM webhooks WHERE id=1')
+        assert.equal('secret_hash' in wh, false)
+        const wd = migratedDb.get<any>('SELECT * FROM webhook_deliveries WHERE id=1')
+        assert.equal('payload' in wd, false)
+
+        assert.equal(migratedDb.get("SELECT 1 FROM admin_settings WHERE key='storage_warning_bytes'"), undefined)
+        const encTurnstile = migratedDb.get<{ value: string }>("SELECT value FROM admin_settings WHERE key='turnstile_secret_key'")?.value ?? ''
+        assert.equal(isEncryptedSecret(encTurnstile), true)
+        assert.equal(decryptSecret(migratedDb.secretKey, encTurnstile), 'legacy-plain-secret')
+
+        assert.equal(migratedDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM audit_log WHERE action='admin.dashboard.view'")?.c, 0)
+        assert.equal(migratedDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM audit_log WHERE action='admin.login'")?.c, 1)
+
+        assert.equal(migratedDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM tokens WHERE kind='registration'")?.c, 1)
+        assert.equal(migratedDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM tokens WHERE kind='revoked'")?.c, 1)
+        assert.equal(migratedDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM tokens WHERE kind='admin_claim'")?.c, 1)
+
+        const bf1 = backfillUploadsFromDisk(migratedDb, migUploads, name => name.endsWith('.txt') ? 'text/plain' : 'application/octet-stream')
+        assert.equal(bf1.inserted, 2)
+        assert.equal(bf1.orphanedSidecars, 1)
+        assert.equal(bf1.pinsImported, 1)
+        const bf2 = backfillUploadsFromDisk(migratedDb, migUploads, name => name.endsWith('.txt') ? 'text/plain' : 'application/octet-stream')
+        assert.equal(bf2.inserted, 0)
+        assert.equal(bf2.skippedExisting, 2)
+        const up = migratedDb.get<any>("SELECT * FROM uploads WHERE file_name='abc123.txt'")
+        assert.equal(up.user_id, 1)
+        assert.equal(up.display_name, 'notes.txt')
+        assert.equal(up.source, 'ShareX')
+        assert.equal(up.password_salt, '0123456789abcdefghijkl')
+        assert.equal(Number(up.expires_at), futureMs)
+      } finally {
+        migratedDb.onModuleDestroy()
+      }
+    } finally {
+      if (prevDbPath === undefined) delete process.env.DB_PATH
+      else process.env.DB_PATH = prevDbPath
+      rmSync(migDir, { recursive: true, force: true })
+    }
   })
 })

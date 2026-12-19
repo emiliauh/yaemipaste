@@ -1,12 +1,18 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Req, Res } from '@nestjs/common'
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Query, Req, Res } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { AuthService } from './auth.service.js'
 import { ConfigService } from './config.service.js'
 import { apiError } from './errors.js'
+import { PasskeyService } from './passkey.service.js'
+import { matchesIfNoneMatch, sendJsonWithEtag } from './serve-file.js'
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly auth: AuthService, private readonly config: ConfigService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly passkeys: PasskeyService,
+    private readonly config: ConfigService,
+  ) {}
 
   @Post('register')
   @HttpCode(200)
@@ -43,37 +49,61 @@ export class AuthController {
     return { status: this.auth.tokenStatus(token) }
   }
 
-  @Get('me') me(@Req() request: Request) { return this.auth.userData(this.auth.currentUserWithAvatar(request)) }
+  @Get('me')
+  me(@Req() request: Request, @Res() response: Response) {
+    return sendJsonWithEtag(request, response, this.auth.userData(this.auth.currentUser(request)))
+  }
+
+  @Get('avatar/:id')
+  avatar(
+    @Req() request: Request,
+    @Res() response: Response,
+    @Param('id') id: string,
+    @Query('v') version?: string,
+    @Query('sig') sig?: string,
+  ) {
+    const userId = Number(id)
+    const result = this.auth.getAvatarBinary(userId, String(version ?? ''), String(sig ?? ''))
+    response.set({
+      'Content-Type': result.mime,
+      ETag: result.etag,
+      'Cache-Control': 'private, max-age=31536000, immutable',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    })
+    if (matchesIfNoneMatch(request.headers['if-none-match'], result.etag)) {
+      return response.status(304).end()
+    }
+    response.setHeader('Content-Length', String(result.buffer.length))
+    return response.end(result.buffer)
+  }
 
   @Put('me/avatar')
   @HttpCode(200)
   updateAvatar(@Req() request: Request, @Body() body: { color?: unknown; image?: unknown }) {
     const user = this.auth.currentUser(request)
-    if (body?.color !== undefined && body.color !== null && typeof body.color !== 'string') throw apiError(400, 'Invalid avatar color')
-    const color = typeof body?.color === 'string' && /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(body.color.trim()) ? body.color.trim().toLowerCase() : null
-    let image: string | null = null
-    if (body?.image !== null && body?.image !== undefined) {
-      if (typeof body.image !== 'string') throw apiError(400, 'Avatar image must be a compact base64 image data URL')
-      const value = body.image.trim()
-      if (value) {
-        const match = value.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/)
-        if (!match || value.length > 1_000_000) throw apiError(400, 'Avatar image must be a PNG, JPEG, or WebP base64 data URL')
-        const b64 = match[2]
-        if (b64.length % 4 !== 0 || Buffer.from(b64, 'base64').toString('base64') !== b64) {
-          throw apiError(400, 'Avatar image has invalid base64 payload')
-        }
-        image = value
-      }
-    }
-    return this.auth.updateAvatar(user, color, image)
+    return this.auth.updateAvatar(user, body?.color, body?.image)
   }
 
-  @Get('sharex') sharex(@Req() request: Request, @Res() response: Response) {
+  @Get('sharex')
+  sharex(@Req() request: Request, @Res() response: Response) {
     if (!this.config.value.sharexEnabled) throw apiError(400, 'ShareX support is disabled')
     const user = this.auth.currentUser(request)
     const uploadApi = (process.env.PASTE_API?.trim() || `${this.config.value.publicUrl}/api`).replace(/\/+$/, '') + '/'
     const body = {
-      Version: '15.0.0', Name: `yaemipaste (${user.username})`, DestinationType: 'ImageUploader, FileUploader, TextUploader', RequestMethod: 'POST', RequestURL: uploadApi, Headers: { Authorization: user.token }, Body: 'MultipartFormData', FileFormName: 'file', URL: '{regex:^(.+)$|1}', ThumbnailURL: '', DeletionURL: '', ErrorMessage: '{response}',
+      Version: '15.0.0',
+      Name: `yaemipaste (${user.username})`,
+      DestinationType: 'ImageUploader, FileUploader, TextUploader',
+      RequestMethod: 'POST',
+      RequestURL: uploadApi,
+      Headers: { Authorization: user.token },
+      Body: 'MultipartFormData',
+      FileFormName: 'file',
+      URL: '{regex:^(.+)$|1}',
+      ThumbnailURL: '',
+      DeletionURL: '',
+      ErrorMessage: '{response}',
     }
     response.setHeader('Content-Disposition', 'attachment; filename="yaemipaste.sxcu"')
     response.setHeader('Content-Type', 'application/json')
@@ -90,10 +120,11 @@ export class AuthController {
     return await this.auth.changePassword(request, body.old_password, body.new_password)
   }
 
-  @Post('change-password') @HttpCode(200) async changePasswordLegacy(@Req() request: Request, @Body() body: { old_password?: unknown; new_password?: unknown }) { return await this.changePassword(request, body) }
-
-  @Post('logout-all-devices') @HttpCode(200) logoutAll(@Req() request: Request) { return this.auth.logoutAllDevices(request) }
-  @Post('sessions/logout-all') @HttpCode(200) logoutAllLegacy(@Req() request: Request) { return this.logoutAll(request) }
+  @Post('logout-all-devices')
+  @HttpCode(200)
+  logoutAll(@Req() request: Request) {
+    return this.auth.logoutAllDevices(request)
+  }
 
   private parsePasskeyId(id: string): number {
     const parsed = Number(id)
@@ -101,11 +132,32 @@ export class AuthController {
     return parsed
   }
 
-  @Get('passkeys') passkeys(@Req() request: Request) { this.auth.currentUser(request); return this.auth.passkeyList(request) }
-  @Post('passkeys/register/begin') @HttpCode(200) passkeyRegisterBegin(@Req() request: Request) { return this.auth.passkeyRegisterBegin(request) }
-  @Post('passkeys/register/finish') @HttpCode(200) passkeyRegisterFinish(@Req() request: Request, @Body() body: { credential?: unknown }) { return this.auth.passkeyRegisterFinish(request, body?.credential) }
-  @Delete('passkeys/:id') passkeyDelete(@Req() request: Request, @Param('id') id: string) { return this.auth.passkeyDelete(request, this.parsePasskeyId(id)) }
-  @Patch('passkeys/:id') passkeyRename(@Req() request: Request, @Param('id') id: string, @Body() body: { name?: unknown }) { return this.auth.passkeyRename(request, this.parsePasskeyId(id), typeof body?.name === 'string' ? body.name : '') }
+  @Get('passkeys')
+  listPasskeys(@Req() request: Request, @Res() response: Response) {
+    return sendJsonWithEtag(request, response, this.passkeys.list(request))
+  }
+
+  @Post('passkeys/register/begin')
+  @HttpCode(200)
+  passkeyRegisterBegin(@Req() request: Request) {
+    return this.passkeys.registerBegin(request)
+  }
+
+  @Post('passkeys/register/finish')
+  @HttpCode(200)
+  passkeyRegisterFinish(@Req() request: Request, @Body() body: { credential?: unknown }) {
+    return this.passkeys.registerFinish(request, body?.credential)
+  }
+
+  @Delete('passkeys/:id')
+  passkeyDelete(@Req() request: Request, @Param('id') id: string) {
+    return this.passkeys.delete(request, this.parsePasskeyId(id))
+  }
+
+  @Patch('passkeys/:id')
+  passkeyRename(@Req() request: Request, @Param('id') id: string, @Body() body: { name?: unknown }) {
+    return this.passkeys.rename(request, this.parsePasskeyId(id), typeof body?.name === 'string' ? body.name : '')
+  }
 
   @Post('passkeys/auth/begin')
   @HttpCode(200)
@@ -115,7 +167,7 @@ export class AuthController {
     if (!this.auth.rateLimit(`passkey-begin-ip:${request.ip}`, 20, 60_000) || !this.auth.rateLimit(`passkey-begin-user:${normUser}`, 10, 60_000)) {
       throw apiError(429, 'Too many passkey authentication attempts')
     }
-    return this.auth.passkeyAuthBegin(body.username)
+    return this.passkeys.authBegin(body.username)
   }
 
   @Post('passkeys/auth/finish')
@@ -126,7 +178,7 @@ export class AuthController {
     if (!this.auth.rateLimit(`passkey-finish-ip:${request.ip}`, 20, 60_000) || !this.auth.rateLimit(`passkey-finish-user:${normUser}`, 10, 60_000)) {
       throw apiError(429, 'Too many passkey authentication attempts')
     }
-    return this.auth.passkeyAuthFinish(body.username, body?.credential)
+    return this.passkeys.authFinish(body.username, body?.credential)
   }
 
   private requireAdminBearer(request: Request) {
@@ -158,5 +210,10 @@ export class AuthController {
     }
     return { token: this.auth.createRegistrationToken(body?.label ?? 'generated', ttlSeconds) }
   }
-  @Delete('admin/tokens/:token') revokeToken(@Req() request: Request, @Param('token') token: string) { this.requireAdminBearer(request); return this.auth.revokeToken(token) }
+
+  @Delete('admin/tokens/:token')
+  revokeToken(@Req() request: Request, @Param('token') token: string) {
+    this.requireAdminBearer(request)
+    return this.auth.revokeToken(token)
+  }
 }

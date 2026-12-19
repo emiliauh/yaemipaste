@@ -1,7 +1,7 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { computeStoryboardTimestamps, formatMediaTime, supportsDesktopHover } from '../../src/lib/mediaPreview.ts'
-import { resolveAdminPreviewPath, resolvePreviewPath } from '../../src/lib/api.ts'
+import { resolveAdminPreviewPath, resolvePreviewPath } from '../../src/lib/api/index.ts'
 
 describe('mediaPreview helpers', () => {
   test('computeStoryboardTimestamps handles degenerate and sub-second durations', () => {

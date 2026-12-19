@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { authUpdateAvatar, getSessionMe, hasAccountAuth, registerSessionClearHook } from './api'
+import { authUpdateAvatar, getSessionMe, hasAccountAuth, registerSessionClearHook, resolveAuthAssetUrl } from './api'
 
 export interface AvatarPrefs {
   /** Background color used while no picture is set (and behind it). */
@@ -81,10 +81,14 @@ export async function loadAvatarFromServer() {
     // Only override the local cache when the server actually has avatar
     // data. A fresh account (or a mock without avatar fields) must not
     // clobber a picture the user already chose in this browser.
-    if (typeof me.avatar_color === 'string' && me.avatar_color && typeof me.avatar_image === 'string' && me.avatar_image) {
-      applyAvatar({ color: me.avatar_color, image: me.avatar_image })
+    const serverAvatarUrl = typeof me.avatar_url === 'string' && me.avatar_url.trim()
+      ? resolveAuthAssetUrl(me.avatar_url)
+      : (typeof me.avatar_image === 'string' && me.avatar_image.trim() ? me.avatar_image : null)
+    if (typeof me.avatar_color === 'string' && me.avatar_color && serverAvatarUrl) {
+      applyAvatar({ color: me.avatar_color, image: serverAvatarUrl })
+    } else if (serverAvatarUrl) {
+      applyAvatar({ color: avatarPrefs.value.color, image: serverAvatarUrl })
     } else if (typeof me.avatar_color === 'string' && me.avatar_color) {
-      // Only a server-side color is set; keep any locally cached image.
       applyAvatar({ color: me.avatar_color, image: avatarPrefs.value.image })
     }
   } catch {
@@ -97,7 +101,11 @@ export function useAvatar() {
     applyAvatar(next)
     if (hasAccountAuth()) {
       try {
-        await authUpdateAvatar({ color: next.color, image: next.image })
+        const updated = await authUpdateAvatar({ color: next.color, image: next.image })
+        const url = typeof updated?.avatar_url === 'string' && updated.avatar_url.trim()
+          ? resolveAuthAssetUrl(updated.avatar_url)
+          : null
+        if (url) applyAvatar({ color: next.color, image: url })
       } catch {
         // Non-fatal: the local copy is already updated; a later load re-syncs.
       }

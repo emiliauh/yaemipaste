@@ -1258,7 +1258,7 @@ test.describe('polish & audit verification', () => {
     await page.route('**/auth/admin/registration-tokens', async (route) => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
     })
-    await page.route('**/auth/admin/uploads', async (route) => {
+    await page.route(/\/auth\/admin\/uploads(?:\?.*)?$/, async (route) => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ path: 'tok/sample.txt', owner: 'audit-admin', size_bytes: 42, created_at: 1_775_000_000, expires_at: null, expired: false }]) })
     })
     await page.route('**/auth/admin/settings', async (route) => {
@@ -1496,7 +1496,7 @@ test.describe('polish & audit verification', () => {
     const adminRawHits: string[] = []
     const anonVideoPath = 'FdClxyO9.mp4.1798674775631'
     const bigPhotoPath = 'tok/big-photo.png'
-    await page.route('**/auth/admin/uploads', async (route) => {
+    await page.route(/\/auth\/admin\/uploads(?:\?.*)?$/, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -1593,7 +1593,7 @@ test.describe('polish & audit verification', () => {
     const mobilePage = await mobileCtx.newPage()
     await signInUser(mobilePage, { isAdmin: true })
     await setupBaseApiMocks(mobilePage, { isAdmin: true })
-    await mobilePage.route('**/auth/admin/uploads', async (route) => {
+    await mobilePage.route(/\/auth\/admin\/uploads(?:\?.*)?$/, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -1686,7 +1686,7 @@ test.describe('polish & audit verification', () => {
     let adminSpriteAuth: string | undefined = 'unset'
     const adminVidPath = 'tok/3hgXIEPF.mp4'
 
-    await page.route('**/auth/admin/uploads', async (route) => {
+    await page.route(/\/auth\/admin\/uploads(?:\?.*)?$/, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -1820,7 +1820,7 @@ test.describe('polish & audit verification', () => {
 
     // Repeat the same scoping assertions on Admin -> Uploads
     const adminPath = 'tok/admin-scope-photo.png'
-    await page.route('**/auth/admin/uploads', async (route) => {
+    await page.route(/\/auth\/admin\/uploads(?:\?.*)?$/, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',

@@ -260,10 +260,12 @@ export function effectiveLogo(settings: {
   logo_type?: string
   logo_preset?: string
   branding_logo?: string
+  branding_logo_url?: string
 }, override: BrandingLogo | null = logoOverride.value): BrandingLogo {
   if (override) return override
-  if (settings.logo_type === 'upload' && settings.branding_logo) {
-    return { type: 'upload', dataUrl: settings.branding_logo }
+  const uploadedUrl = settings.branding_logo_url || settings.branding_logo
+  if (settings.logo_type === 'upload' && uploadedUrl) {
+    return { type: 'upload', dataUrl: uploadedUrl }
   }
   if (settings.logo_type === 'preset' && settings.logo_preset) {
     return { type: 'preset', preset: settings.logo_preset }
@@ -349,6 +351,7 @@ export function applyBranding(settings: {
   logo_type?: string
   logo_preset?: string
   branding_logo?: string
+  branding_logo_url?: string
 }) {
   applyAccent(settings.accent_color ?? null)
   if (settings.logo_type === 'upload' || settings.logo_type === 'preset') {

@@ -43,34 +43,6 @@ services:
       retries: 3
       start_period: 15s
 
-  resolver:
-    image: node:22-alpine
-    restart: unless-stopped
-    profiles:
-      - with-resolver
-    command: ["node", "/app/resolver-server/server.mjs"]
-    working_dir: /app
-    environment:
-      RESOLVER_PORT: ${RESOLVER_PORT:-3101}
-      RESOLVER_UPLOAD_DIR: /var/lib/yaemipaste/upload
-      RESOLVER_USERS_DB_PATH: ${DB_PATH:-/var/lib/yaemipaste-auth/users.db}
-      RESOLVER_PUBLIC_ORIGIN: ${RESOLVER_PUBLIC_ORIGIN:-http://localhost:8080}
-      RESOLVER_CACHE_TTL_MS: ${RESOLVER_CACHE_TTL_MS:-30000}
-    volumes:
-      - ./resolver-server:/app/resolver-server:ro
-      - yaemipaste-upload:/var/lib/yaemipaste/upload:ro
-      - yaemipaste-auth:/var/lib/yaemipaste-auth:ro
-    ports:
-      - "127.0.0.1:${RESOLVER_PORT:-3101}:${RESOLVER_PORT:-3101}"
-    networks:
-      - yaemipaste
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.RESOLVER_PORT || 3101) + '/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-
   ui:
     profiles: ["ui"]
     image: ${YAEMIPASTE_UI_IMAGE:-ghcr.io/emiliauh/yaemipaste-ui}:${YAEMIPASTE_IMAGE_TAG:?YAEMIPASTE_IMAGE_TAG must be set to an immutable release tag}
